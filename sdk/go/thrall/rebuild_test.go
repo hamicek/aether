@@ -3,6 +3,7 @@ package thrall
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -277,5 +278,161 @@ func TestRebuildPreservesOrder(t *testing.T) {
 	}
 	if want := []int{0, 1, 2, 3, 4}; !reflect.DeepEqual(got, want) {
 		t.Errorf("replay order = %v, want %v", got, want)
+	}
+}
+
+// collectN is a fold that records the "n" field of every replayed event, in order.
+func collectN(payload json.RawMessage, acc []int) ([]int, error) {
+	var e struct {
+		N int `json:"n"`
+	}
+	if err := json.Unmarshal(payload, &e); err != nil {
+		return acc, err
+	}
+	return append(acc, e.N), nil
+}
+
+// TestAppendRejectDuplicate proves RejectDuplicate turns a deduplicated Append into ErrDuplicate
+// while the log keeps only the first event, and that a fresh key still succeeds with the option.
+func TestAppendRejectDuplicate(t *testing.T) {
+	ctx := embeddedCtx(t, "es", "reject")
+	if err := ctx.Append(map[string]int{"n": 1}, DedupKey("cmd-1"), RejectDuplicate()); err != nil {
+		t.Fatalf("first Append: %v", err)
+	}
+	err := ctx.Append(map[string]int{"n": 2}, DedupKey("cmd-1"), RejectDuplicate())
+	if !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("duplicate Append err = %v, want ErrDuplicate", err)
+	}
+	if err := ctx.Append(map[string]int{"n": 3}, DedupKey("cmd-2"), RejectDuplicate()); err != nil {
+		t.Fatalf("Append with a fresh key: %v", err)
+	}
+
+	got, err := Rebuild(ctx, []int{}, collectN)
+	if err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	if want := []int{1, 3}; !reflect.DeepEqual(got, want) {
+		t.Errorf("log = %v, want %v (the rejected duplicate must not be stored)", got, want)
+	}
+}
+
+// TestRebuildDeletedMessages checks that messages deleted from the log (DeleteMsg) are skipped:
+// the remaining ones are folded and the replay ends at once, even when the deleted message was
+// the last sequence of the log, which the replay can therefore never reach.
+func TestRebuildDeletedMessages(t *testing.T) {
+	cases := []struct {
+		name    string
+		deleted []uint64
+		want    []int
+	}{
+		{name: "tail", deleted: []uint64{5}, want: []int{1, 2, 3, 4}},
+		{name: "middle", deleted: []uint64{3}, want: []int{1, 2, 4, 5}},
+		{name: "middle and tail", deleted: []uint64{3, 5}, want: []int{1, 2, 4}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := embeddedCtx(t, "es", "deleted")
+			for n := 1; n <= 5; n++ {
+				if err := ctx.Append(map[string]int{"n": n}); err != nil {
+					t.Fatalf("Append: %v", err)
+				}
+			}
+			js, err := ctx.NATS.JetStream()
+			if err != nil {
+				t.Fatalf("JetStream: %v", err)
+			}
+			for _, seq := range tc.deleted {
+				if err := js.DeleteMsg(wire.EventLogStream(ctx.App, ctx.Name), seq); err != nil {
+					t.Fatalf("DeleteMsg(%d): %v", seq, err)
+				}
+			}
+
+			start := time.Now()
+			got, err := Rebuild(ctx, []int{}, collectN)
+			if err != nil {
+				t.Fatalf("Rebuild: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("rebuild = %v, want %v", got, tc.want)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Errorf("rebuild took %s - it must end at the last remaining message, not on the fetch wait", elapsed)
+			}
+		})
+	}
+}
+
+// TestRebuildPurgedLogReturnsInitial checks that a log whose every message was purged rebuilds
+// to the initial state, although its last sequence is still non-zero.
+func TestRebuildPurgedLogReturnsInitial(t *testing.T) {
+	ctx := embeddedCtx(t, "es", "purged")
+	for n := 1; n <= 3; n++ {
+		if err := ctx.Append(map[string]int{"n": n}); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}
+	js, err := ctx.NATS.JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	if err := js.PurgeStream(wire.EventLogStream(ctx.App, ctx.Name)); err != nil {
+		t.Fatalf("PurgeStream: %v", err)
+	}
+	got, err := Rebuild(ctx, []int{}, collectN)
+	if err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("purged log rebuild = %v, want the empty initial state", got)
+	}
+}
+
+// TestRebuildIncompleteReplay makes the replay lose its consumer mid-log: a log longer than one
+// fetch batch, whose fold deletes the replay consumer on the first event, so the batch already
+// fetched is folded and the next fetch fails. Rebuild must report ErrReplayIncomplete instead of
+// returning the partial state as if it were the whole log.
+func TestRebuildIncompleteReplay(t *testing.T) {
+	// The fetch after the deleted consumer can only time out; keep that wait short.
+	defaultWait := replayFetchWait
+	replayFetchWait = 300 * time.Millisecond
+	t.Cleanup(func() { replayFetchWait = defaultWait })
+
+	ctx := embeddedCtx(t, "es", "incomplete")
+	const total = replayBatch + 44
+	for n := 1; n <= total; n++ {
+		if err := ctx.Append(map[string]int{"n": n}); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}
+	js, err := ctx.NATS.JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	stream := wire.EventLogStream(ctx.App, ctx.Name)
+	deleteConsumers := func() error {
+		for name := range js.ConsumerNames(stream) {
+			if err := js.DeleteConsumer(stream, name); err != nil {
+				return fmt.Errorf("DeleteConsumer(%q): %w", name, err)
+			}
+		}
+		return nil
+	}
+
+	folded := 0
+	fold := func(_ json.RawMessage, state int) (int, error) {
+		folded++
+		if folded == 1 {
+			if err := deleteConsumers(); err != nil {
+				t.Errorf("delete replay consumer: %v", err)
+			}
+		}
+		return state + 1, nil
+	}
+	_, err = Rebuild(ctx, 0, fold)
+	if !errors.Is(err, ErrReplayIncomplete) {
+		t.Fatalf("Rebuild err = %v, want ErrReplayIncomplete", err)
+	}
+	if folded != replayBatch {
+		t.Errorf("folded %d events, want %d (the batch fetched before the consumer was deleted)", folded, replayBatch)
 	}
 }
