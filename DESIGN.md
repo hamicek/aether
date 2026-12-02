@@ -1227,6 +1227,24 @@ Two honest limits, both inherent to JetStream dedup rather than worked around:
   events - correctly, since the runtime cannot know they were meant to be one. For client-driven
   idempotence, derive the key from a domain idempotency key the client supplies instead.
 
+**Knowing a write was dropped as a duplicate.** For the command-key pattern a duplicate is a
+success: the event is already in the log, which is all the handler wanted. A thrall that keeps
+state derived from the *stored bytes* (a hash chain over its log, a running offset) needs to know
+the difference, because the bytes it just sent were not stored - the earlier message with that key
+was. `Append` therefore takes an opt-in **reject-duplicate** option (`RejectDuplicate()` /
+`{ rejectDuplicate: true }` / `reject_duplicate=True`): JetStream reports the drop in the publish
+ack, and the SDK turns it into a recognizable error (`ErrDuplicate` / `DuplicateAppendError` /
+`DuplicateAppend`). Without the option a duplicate stays a silent success, and without a dedup key
+no duplicate can occur, so the option only matters together with one.
+
+**Replay is complete or it fails.** `Rebuild` replays up to the last sequence the stream reported
+when it started, and also stops as soon as the replay consumer has nothing pending, so a deleted
+message (in the middle or at the tail) is simply skipped and does not make the replay wait for a
+message that will never come. If the replay stalls or fails *before* the end (a fetch timeout, the
+consumer gone), `Rebuild` returns an error (`ErrReplayIncomplete` / `ReplayIncompleteError` /
+`ReplayIncomplete`) rather than the partial state: a projection silently built from part of the log
+contradicts "the log is truth", while a failed `init` restarts the thrall under supervision.
+
 ### Handler-level idempotence (dedup the processing, not just the log)
 
 The command-key above deduplicates the **event-log write**, but the handler still runs on every
