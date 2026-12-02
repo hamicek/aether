@@ -1,7 +1,7 @@
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { connect, type NatsConnection, RetentionPolicy, StorageType } from "nats";
 import { subjects } from "./subjects";
-import { rebuild, appendEvent } from "./rebuild";
+import { rebuild, appendEvent, replayEventLog, DuplicateAppendError, ReplayIncompleteError } from "./rebuild";
 import type { Ctx } from "./thrall";
 
 type Proc = ReturnType<typeof Bun.spawn>;
@@ -120,3 +120,159 @@ test.skipIf(!hasServer)("rebuild of a bounded (purged) log folds only the retain
   expect(got).toEqual([4, 5]);
   expect(Date.now() - start).toBeLessThan(3000); // must not hang on the fetch/consume wait
 });
+
+test.skipIf(!hasServer)("append with rejectDuplicate rejects a duplicate and the log keeps the first", async () => {
+  const jsm = await nc!.jetstreamManager();
+  await jsm.streams.add({
+    name: subjects.eventLogStream(app, "strict"),
+    subjects: [subjects.eventLog(app, "strict")],
+    retention: RetentionPolicy.Limits,
+    storage: StorageType.Memory,
+    duplicate_window: 60 * 1_000_000_000,
+  });
+  await appendEvent(nc!, app, "strict", { delta: 10 }, { dedupKey: "cmd-1", rejectDuplicate: true });
+  const dup = appendEvent(nc!, app, "strict", { delta: 99 }, { dedupKey: "cmd-1", rejectDuplicate: true });
+  await expect(dup).rejects.toBeInstanceOf(DuplicateAppendError);
+  await expect(dup).rejects.toMatchObject({ dedupKey: "cmd-1" });
+  // Without the option a duplicate still resolves (the command-key pattern relies on it).
+  await appendEvent(nc!, app, "strict", { delta: 99 }, { dedupKey: "cmd-1" });
+  // A new key is not a duplicate, with or without the option.
+  await appendEvent(nc!, app, "strict", { delta: 5 }, { dedupKey: "cmd-2", rejectDuplicate: true });
+
+  const info = await jsm.streams.info(subjects.eventLogStream(app, "strict"));
+  expect(info.state.messages).toBe(2);
+  const got = await rebuild(ctxFor("strict"), 0, (event, sum: number) => sum + (event as { delta: number }).delta);
+  expect(got).toBe(15);
+});
+
+// A deleted message must not stall the replay: the consumer skips it, and when it is the tail
+// the replay has to end on the last remaining message instead of waiting for the old last_seq.
+// Each test has its own timeout so a regression fails instead of hanging the suite.
+test.skipIf(!hasServer)(
+  "rebuild of a log with a deleted last message folds the rest and ends at once",
+  async () => {
+    await provision("deltail");
+    for (let n = 1; n <= 5; n++) {
+      await appendEvent(nc!, app, "deltail", { n });
+    }
+    const jsm = await nc!.jetstreamManager();
+    await jsm.streams.deleteMessage(subjects.eventLogStream(app, "deltail"), 5);
+    const start = Date.now();
+    const got = await rebuild(ctxFor("deltail"), [] as number[], (event, acc: number[]) => [...acc, (event as { n: number }).n]);
+    expect(got).toEqual([1, 2, 3, 4]);
+    expect(Date.now() - start).toBeLessThan(2000);
+  },
+  10_000,
+);
+
+test.skipIf(!hasServer)(
+  "rebuild of a log with a deleted middle message folds the rest and ends at once",
+  async () => {
+    await provision("delmid");
+    for (let n = 1; n <= 5; n++) {
+      await appendEvent(nc!, app, "delmid", { n });
+    }
+    const jsm = await nc!.jetstreamManager();
+    await jsm.streams.deleteMessage(subjects.eventLogStream(app, "delmid"), 3);
+    const start = Date.now();
+    const got = await rebuild(ctxFor("delmid"), [] as number[], (event, acc: number[]) => [...acc, (event as { n: number }).n]);
+    expect(got).toEqual([1, 2, 4, 5]);
+    expect(Date.now() - start).toBeLessThan(2000);
+  },
+  10_000,
+);
+
+test.skipIf(!hasServer)("rebuild of a log whose every message was purged returns initial", async () => {
+  await provision("purged");
+  for (let n = 1; n <= 3; n++) {
+    await appendEvent(nc!, app, "purged", { n });
+  }
+  const jsm = await nc!.jetstreamManager();
+  await jsm.streams.purge(subjects.eventLogStream(app, "purged"));
+  const got = await rebuild(ctxFor("purged"), "initial", () => "folded");
+  expect(got).toBe("initial");
+});
+
+// 300 events are more than one pull (256), so the replay still needs the consumer after the
+// first event; the fold deletes it there, and the replay must fail rather than return the
+// events folded so far as the whole log.
+test.skipIf(!hasServer)(
+  "rebuild whose replay consumer is deleted mid-replay rejects with ReplayIncompleteError",
+  async () => {
+    await provision("lost");
+    for (let n = 1; n <= 300; n++) {
+      await appendEvent(nc!, app, "lost", { n });
+    }
+    const stream = subjects.eventLogStream(app, "lost");
+    const jsm = await nc!.jetstreamManager();
+    let folded = 0;
+    const replay = rebuild(ctxFor("lost"), 0, async (_event, count: number) => {
+      if (folded++ === 0) {
+        for await (const ci of jsm.consumers.list(stream)) {
+          await jsm.consumers.delete(stream, ci.name);
+        }
+      }
+      return count + 1;
+    });
+    const err = await replay.then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ReplayIncompleteError);
+    const incomplete = err as ReplayIncompleteError;
+    expect(incomplete.lastSeq).toBe(300);
+    expect(incomplete.replayedSeq).toBeLessThan(300);
+  },
+  10_000,
+);
+
+// The watchdog: delivery stops without the client being told (here the server process is
+// frozen with SIGSTOP once the first event is folded, on a server of its own so the other tests
+// are unaffected). consume() alone would wait forever; the replay must give up after the idle
+// timeout. The timeout is the internal replayEventLog parameter, to keep the test short.
+test.skipIf(!hasServer)(
+  "rebuild whose delivery stalls rejects with ReplayIncompleteError after the idle timeout",
+  async () => {
+    const own = await startServer();
+    const conn = await connect({ servers: own.url });
+    try {
+      const jsm = await conn.jetstreamManager();
+      await jsm.streams.add({
+        name: subjects.eventLogStream(app, "stall"),
+        subjects: [subjects.eventLog(app, "stall")],
+        retention: RetentionPolicy.Limits,
+        storage: StorageType.Memory,
+      });
+      for (let n = 1; n <= 300; n++) {
+        await appendEvent(conn, app, "stall", { n });
+      }
+      const ctx = { nats: conn, app, name: "stall" } as unknown as Ctx;
+      let frozen = false;
+      const start = Date.now();
+      const err = await replayEventLog(
+        ctx,
+        0,
+        (_event, count: number) => {
+          if (!frozen) {
+            frozen = true;
+            own.proc.kill("SIGSTOP");
+          }
+          return count + 1;
+        },
+        300,
+      ).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(ReplayIncompleteError);
+      expect((err as ReplayIncompleteError).replayedSeq).toBeLessThan(300);
+      expect((err as Error).message).toContain("no message for 300 ms");
+      expect(Date.now() - start).toBeLessThan(3000);
+    } finally {
+      own.proc.kill("SIGCONT");
+      await conn.close();
+      own.proc.kill();
+    }
+  },
+  10_000,
+);

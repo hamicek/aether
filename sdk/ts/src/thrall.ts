@@ -142,7 +142,8 @@ export interface Ctx {
   castConfirmed: (target: string, op: string, payload?: unknown, opts?: Omit<CastConfirmedOpts, "trace">) => Promise<void>;
   // append persists a domain event to this thrall's event log (opt-in event_log). Rebuild
   // replays it in init. Mirrors the Go SDK ctx.Append. Pass dedupKey to deduplicate the event
-  // within the stream's duplicate window (Nats-Msg-Id).
+  // within the stream's duplicate window (Nats-Msg-Id); a duplicate still resolves unless
+  // rejectDuplicate is set, then it rejects with DuplicateAppendError (see AppendOpts).
   append: (event: unknown, opts?: AppendOpts) => Promise<void>;
   // Dynamic supervisor: ask the lord to spawn/stop a child at runtime. Mirrors the Go
   // SDK ctx.StartChild/StopChild; the lord supervises a dynamic child one_for_one,
