@@ -16,7 +16,8 @@ export type { EventManagerDef, EventHandler, EventMsg, EventBus } from "./event"
 export { defEdge, startEdge } from "./edge";
 export type { EdgeDef } from "./edge";
 export { SSEStream } from "./stream";
-export { rebuild, appendEvent } from "./rebuild";
+export { rebuild, appendEvent, DuplicateAppendError, ReplayIncompleteError } from "./rebuild";
+export type { AppendOpts } from "./rebuild";
 export { heartbeatIntervalMs } from "./heartbeat";
 export { startFencing, fenceConfigFromEnv } from "./fencing";
 export type { FenceConfig, FenceOptions } from "./fencing";

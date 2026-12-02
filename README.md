@@ -713,7 +713,14 @@ order). Because the mailbox is at-least-once, **the fold must be idempotent** (a
 replayed). A *non-idempotent* event (a signed delta, not "set to X") needs more: pass a dedup key
 to `Append` - typically `ctx.MsgID`, the id of the message being handled - so a redelivered
 command does not write the event twice (within the stream's duplicate window). See the
-**command-key pattern** in [DESIGN §13c](./DESIGN.md). With a persistent JetStream (`store_dir` or
+**command-key pattern** in [DESIGN §13c](./DESIGN.md). If the thrall keeps state derived from the
+stored bytes (a hash chain over its log), add the reject-duplicate option (`RejectDuplicate()` /
+`{ rejectDuplicate: true }` / `reject_duplicate=True` in Go / TS / Python) and a duplicate becomes
+an error (`ErrDuplicate` / `DuplicateAppendError` / `DuplicateAppend`) instead of a silent success.
+`Rebuild` is complete or it fails: deleted messages are skipped, even a deleted tail or a log
+purged while it replays, but a replay that stalls before the end fails with
+`ErrReplayIncomplete` / `ReplayIncompleteError` / `ReplayIncomplete` rather than returning
+partial state. With a persistent JetStream (`store_dir` or
 external), the rebuilt state survives stopping and starting `aether up`. Mirrored in all three
 SDKs (`ctx.append` + `rebuild` in TS/Python). Snapshots and compaction are future work. Runnable
 demo: `examples/eventsourced/` (a bank account whose balance survives a restart).
