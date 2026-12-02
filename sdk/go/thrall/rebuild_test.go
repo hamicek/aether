@@ -281,6 +281,10 @@ func TestRebuildPreservesOrder(t *testing.T) {
 	}
 }
 
+// testFetchWait stands in for the production fetch wait in tests whose replay has to sit out a
+// fetch that gets no events, so they stay fast.
+const testFetchWait = 300 * time.Millisecond
+
 // collectN is a fold that records the "n" field of every replayed event, in order.
 func collectN(payload json.RawMessage, acc []int) ([]int, error) {
 	var e struct {
@@ -392,11 +396,6 @@ func TestRebuildPurgedLogReturnsInitial(t *testing.T) {
 // fetched is folded and the next fetch fails. Rebuild must report ErrReplayIncomplete instead of
 // returning the partial state as if it were the whole log.
 func TestRebuildIncompleteReplay(t *testing.T) {
-	// The fetch after the deleted consumer can only time out; keep that wait short.
-	defaultWait := replayFetchWait
-	replayFetchWait = 300 * time.Millisecond
-	t.Cleanup(func() { replayFetchWait = defaultWait })
-
 	ctx := embeddedCtx(t, "es", "incomplete")
 	const total = replayBatch + 44
 	for n := 1; n <= total; n++ {
@@ -428,11 +427,87 @@ func TestRebuildIncompleteReplay(t *testing.T) {
 		}
 		return state + 1, nil
 	}
-	_, err = Rebuild(ctx, 0, fold)
+	// The fetch after the deleted consumer can only time out; keep that wait short.
+	_, err = rebuild(ctx, 0, fold, testFetchWait)
 	if !errors.Is(err, ErrReplayIncomplete) {
 		t.Fatalf("Rebuild err = %v, want ErrReplayIncomplete", err)
 	}
 	if folded != replayBatch {
 		t.Errorf("folded %d events, want %d (the batch fetched before the consumer was deleted)", folded, replayBatch)
+	}
+}
+
+// TestRebuildLogPurgedDuringReplay purges the log from inside the fold, on the first event of a
+// log longer than one fetch batch. The events of the batch already fetched still report the
+// purged ones as pending, so the replay waits for more; when the fetch times out, the replay
+// consumer has nothing left to deliver, so the replay is complete with the batch folded.
+func TestRebuildLogPurgedDuringReplay(t *testing.T) {
+	ctx := embeddedCtx(t, "es", "purgedmid")
+	const total = 600
+	for n := 1; n <= total; n++ {
+		if err := ctx.Append(map[string]int{"n": n}); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}
+	js, err := ctx.NATS.JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	stream := wire.EventLogStream(ctx.App, ctx.Name)
+
+	purged := false
+	fold := func(payload json.RawMessage, acc []int) ([]int, error) {
+		if !purged {
+			purged = true
+			if err := js.PurgeStream(stream); err != nil {
+				return acc, fmt.Errorf("PurgeStream: %w", err)
+			}
+		}
+		return collectN(payload, acc)
+	}
+	start := time.Now()
+	got, err := rebuild(ctx, []int{}, fold, testFetchWait)
+	if err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	want := make([]int, replayBatch) // events 1..replayBatch: the batch fetched before the purge
+	for i := range want {
+		want[i] = i + 1
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("folded %d events, want events 1..%d (the batch fetched before the purge)", len(got), replayBatch)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("rebuild took %s - it should end after a single fetch wait", elapsed)
+	}
+}
+
+// TestRebuildReplayConsumerOutlivesSlowFold checks the replay consumer's inactive threshold from
+// inside the fold. Without one the server deletes an ephemeral consumer after 5 s without a
+// fetch, which a slow fold of a whole batch can exceed, and the replay then fails. Proving that
+// end to end would make the test sit out the server's 5 s, so it asserts the configuration.
+func TestRebuildReplayConsumerOutlivesSlowFold(t *testing.T) {
+	ctx := embeddedCtx(t, "es", "slowfold")
+	if err := ctx.Append(map[string]int{"n": 1}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	js, err := ctx.NATS.JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	stream := wire.EventLogStream(ctx.App, ctx.Name)
+
+	var thresholds []time.Duration
+	fold := func(_ json.RawMessage, state int) (int, error) {
+		for ci := range js.ConsumersInfo(stream) {
+			thresholds = append(thresholds, ci.Config.InactiveThreshold)
+		}
+		return state + 1, nil
+	}
+	if _, err := Rebuild(ctx, 0, fold); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	if want := []time.Duration{replayInactiveThreshold}; !reflect.DeepEqual(thresholds, want) {
+		t.Errorf("replay consumer inactive thresholds = %v, want %v", thresholds, want)
 	}
 }

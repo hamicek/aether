@@ -18,6 +18,10 @@ import aether
 
 NATS_SERVER = shutil.which("nats-server")
 
+# Stands in for the production fetch timeout in tests whose replay has to sit out a fetch that
+# gets no events, so they stay fast.
+FETCH_TIMEOUT = 0.3
+
 
 @unittest.skipUnless(NATS_SERVER, "nats-server not on PATH")
 class RebuildTest(unittest.IsolatedAsyncioTestCase):
@@ -41,6 +45,7 @@ class RebuildTest(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.nc.close()
         self.proc.terminate()
+        self.proc.wait()
 
     async def _provision(self, name, **config):
         js = self.nc.jetstream()
@@ -169,11 +174,56 @@ class RebuildTest(unittest.IsolatedAsyncioTestCase):
             return count + 1
 
         with self.assertRaises(aether.ReplayIncomplete) as caught:
-            await aether.rebuild(self._ctx("broken"), 0, fold)
+            await aether._replay_event_log(self._ctx("broken"), 0, fold, FETCH_TIMEOUT)
         self.assertTrue(consumers_deleted)
         self.assertEqual(caught.exception.replayed, 256)
         self.assertEqual(caught.exception.last, 300)
         self.assertIsNotNone(caught.exception.__cause__)
+
+    async def test_rebuild_log_purged_during_replay(self):
+        # The fold purges the log on the first event of a log larger than one fetch batch. The
+        # events already fetched still count the purged ones as pending, so the replay waits for
+        # more; when the fetch times out the replay consumer has nothing left to deliver, so the
+        # replay is complete with the batch fetched before the purge.
+        await self._provision("purgedmid")
+        ctx = self._ctx("purgedmid")
+        for n in range(1, 601):
+            await ctx.append({"n": n})
+        js = self.nc.jetstream()
+        stream = aether._stream_evt("es", "purgedmid")
+        purged = False
+
+        async def fold(ev, acc):
+            nonlocal purged
+            if not purged:
+                purged = True
+                await js.purge_stream(stream)
+            return acc + [ev["n"]]
+
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        got = await aether._replay_event_log(self._ctx("purgedmid"), [], fold, FETCH_TIMEOUT)
+        self.assertEqual(got, list(range(1, 257)))
+        self.assertLess(loop.time() - start, 3.0)  # a single fetch wait, not more
+
+    async def test_replay_consumer_outlives_slow_fold(self):
+        # Without an inactive threshold the server deletes the ephemeral replay consumer after
+        # 5 s without a fetch, which a slow fold of a whole batch can exceed, and the replay then
+        # fails. Proving that end to end would sit out the server's 5 s, so the fold checks the
+        # replay consumer's configuration instead.
+        await self._provision("slowfold")
+        ctx = self._ctx("slowfold")
+        await ctx.append({"n": 1})
+        js = self.nc.jetstream()
+        stream = aether._stream_evt("es", "slowfold")
+        thresholds = []
+
+        async def fold(ev, count):
+            thresholds.extend(ci.config.inactive_threshold for ci in await js.consumers_info(stream))
+            return count + 1
+
+        self.assertEqual(await aether.rebuild(self._ctx("slowfold"), 0, fold), 1)
+        self.assertEqual(thresholds, [aether._REPLAY_INACTIVE_THRESHOLD])
 
     async def test_rebuild_bounded_log(self):
         # A stream that keeps only the last 2 events: rebuild folds the retained tail, fast.

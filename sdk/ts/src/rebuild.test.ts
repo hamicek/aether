@@ -1,38 +1,64 @@
 import { test, expect, beforeAll, afterAll } from "bun:test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { connect, type NatsConnection, RetentionPolicy, StorageType } from "nats";
 import { subjects } from "./subjects";
 import { rebuild, appendEvent, replayEventLog, DuplicateAppendError, ReplayIncompleteError } from "./rebuild";
 import type { Ctx } from "./thrall";
 
 type Proc = ReturnType<typeof Bun.spawn>;
+type Server = { proc: Proc; url: string; dir: string };
 
 // These tests need a real JetStream server; they spawn `nats-server` if present and skip
 // otherwise (so CI without the binary stays green).
 const serverBin = Bun.which("nats-server");
 const hasServer = serverBin !== null;
 
-let proc: Proc | undefined;
+// Every server a test started, so afterAll stops the ones a failed or timed-out test left
+// running (or frozen with SIGSTOP).
+const servers = new Set<Server>();
 let nc: NatsConnection | undefined;
 const app = "es";
 
-async function startServer(): Promise<{ proc: Proc; url: string }> {
-  const port = 14000 + Math.floor(Math.random() * 1000);
-  const dir = `/tmp/aether-js-test-${port}`;
-  const p = Bun.spawn([serverBin!, "-js", "-a", "127.0.0.1", "-p", String(port), "-sd", dir], {
+// startServer runs a nats-server of its own on a port the server picks itself (-p -1), so it
+// cannot collide with another server, and reads the port back from the ports file the server
+// writes for its own pid: the URL returned is certainly this process.
+async function startServer(): Promise<Server> {
+  const dir = mkdtempSync(join(tmpdir(), "aether-js-test-"));
+  const proc = Bun.spawn([serverBin!, "-js", "-a", "127.0.0.1", "-p", "-1", "-sd", dir, "--ports_file_dir", dir], {
     stdout: "ignore",
     stderr: "ignore",
   });
-  const url = `nats://127.0.0.1:${port}`;
+  const server: Server = { proc, url: "", dir };
+  servers.add(server);
+  const portsFile = `_${proc.pid}.ports`;
   for (let i = 0; i < 50; i++) {
-    try {
-      const c = await connect({ servers: url });
-      await c.close();
-      return { proc: p, url };
-    } catch {
-      await Bun.sleep(100);
+    const name = readdirSync(dir).find((f) => f.endsWith(portsFile));
+    if (name) {
+      const ports = JSON.parse(readFileSync(join(dir, name), "utf8")) as { nats: string[] };
+      server.url = ports.nats[0];
+      try {
+        const c = await connect({ servers: server.url });
+        await c.close();
+        return server;
+      } catch {
+        // listening is announced before it accepts; retry below
+      }
     }
+    await Bun.sleep(100);
   }
+  await stopServer(server);
   throw new Error("nats-server did not start");
+}
+
+// stopServer kills the server even when it is frozen (SIGKILL needs no SIGCONT) and removes its
+// storage directory.
+async function stopServer(server: Server): Promise<void> {
+  servers.delete(server);
+  server.proc.kill("SIGKILL");
+  await server.proc.exited;
+  rmSync(server.dir, { recursive: true, force: true });
 }
 
 // provisions the retention event log stream for `name` (as the lord would).
@@ -52,14 +78,13 @@ function ctxFor(name: string): Ctx {
 
 beforeAll(async () => {
   if (!hasServer) return;
-  const started = await startServer();
-  proc = started.proc;
-  nc = await connect({ servers: started.url });
+  const shared = await startServer();
+  nc = await connect({ servers: shared.url });
 });
 
 afterAll(async () => {
   await nc?.close();
-  proc?.kill();
+  await Promise.all([...servers].map(stopServer));
 });
 
 test.skipIf(!hasServer)("rebuild of an empty log returns initial", async () => {
@@ -195,7 +220,8 @@ test.skipIf(!hasServer)("rebuild of a log whose every message was purged returns
 
 // 300 events are more than one pull (256), so the replay still needs the consumer after the
 // first event; the fold deletes it there, and the replay must fail rather than return the
-// events folded so far as the whole log.
+// events folded so far as the whole log. Servers that do not report the deleted consumer to
+// consume() leave it to the idle watchdog, so the test uses a short idle timeout.
 test.skipIf(!hasServer)(
   "rebuild whose replay consumer is deleted mid-replay rejects with ReplayIncompleteError",
   async () => {
@@ -206,14 +232,19 @@ test.skipIf(!hasServer)(
     const stream = subjects.eventLogStream(app, "lost");
     const jsm = await nc!.jetstreamManager();
     let folded = 0;
-    const replay = rebuild(ctxFor("lost"), 0, async (_event, count: number) => {
-      if (folded++ === 0) {
-        for await (const ci of jsm.consumers.list(stream)) {
-          await jsm.consumers.delete(stream, ci.name);
+    const replay = replayEventLog(
+      ctxFor("lost"),
+      0,
+      async (_event, count: number) => {
+        if (folded++ === 0) {
+          for await (const ci of jsm.consumers.list(stream)) {
+            await jsm.consumers.delete(stream, ci.name);
+          }
         }
-      }
-      return count + 1;
-    });
+        return count + 1;
+      },
+      300,
+    );
     const err = await replay.then(
       () => undefined,
       (e: unknown) => e,
@@ -229,12 +260,16 @@ test.skipIf(!hasServer)(
 // The watchdog: delivery stops without the client being told (here the server process is
 // frozen with SIGSTOP once the first event is folded, on a server of its own so the other tests
 // are unaffected). consume() alone would wait forever; the replay must give up after the idle
-// timeout. The timeout is the internal replayEventLog parameter, to keep the test short.
+// timeout. The timeout is the internal replayEventLog parameter, to keep the test short. The
+// log is several pulls long: consume() pulls ahead of the fold, and a log it could receive
+// whole before the server freezes would end complete instead of stalling.
 test.skipIf(!hasServer)(
   "rebuild whose delivery stalls rejects with ReplayIncompleteError after the idle timeout",
   async () => {
+    const total = 2_000;
     const own = await startServer();
     const conn = await connect({ servers: own.url });
+    let frozen = false;
     try {
       const jsm = await conn.jetstreamManager();
       await jsm.streams.add({
@@ -243,11 +278,10 @@ test.skipIf(!hasServer)(
         retention: RetentionPolicy.Limits,
         storage: StorageType.Memory,
       });
-      for (let n = 1; n <= 300; n++) {
+      for (let n = 1; n <= total; n++) {
         await appendEvent(conn, app, "stall", { n });
       }
       const ctx = { nats: conn, app, name: "stall" } as unknown as Ctx;
-      let frozen = false;
       const start = Date.now();
       const err = await replayEventLog(
         ctx,
@@ -255,7 +289,8 @@ test.skipIf(!hasServer)(
         (_event, count: number) => {
           if (!frozen) {
             frozen = true;
-            own.proc.kill("SIGSTOP");
+            // process.kill, not proc.kill: some Bun releases silently drop SIGSTOP in the latter.
+            process.kill(own.proc.pid, "SIGSTOP");
           }
           return count + 1;
         },
@@ -265,14 +300,51 @@ test.skipIf(!hasServer)(
         (e: unknown) => e,
       );
       expect(err).toBeInstanceOf(ReplayIncompleteError);
-      expect((err as ReplayIncompleteError).replayedSeq).toBeLessThan(300);
+      expect((err as ReplayIncompleteError).replayedSeq).toBeLessThan(total);
       expect((err as Error).message).toContain("no message for 300 ms");
+      // The idle timeout, then the consumer check against the frozen server with the same budget.
       expect(Date.now() - start).toBeLessThan(3000);
     } finally {
-      own.proc.kill("SIGCONT");
+      if (frozen) process.kill(own.proc.pid, "SIGCONT");
       await conn.close();
-      own.proc.kill();
+      await stopServer(own);
     }
+  },
+  10_000,
+);
+
+// The log is purged from inside the fold, on the first event of a log larger than one pull. The
+// events already delivered still count the purged ones as pending, so the replay waits for more;
+// after the idle timeout the replay consumer has nothing left to deliver, so the replay is
+// complete with what was delivered before the purge. How many events that is depends on how far
+// consume() had pulled ahead, so the test checks the result is exactly what was folded.
+test.skipIf(!hasServer)(
+  "rebuild of a log purged during the replay resolves with the events delivered before the purge",
+  async () => {
+    await provision("purgedmid");
+    for (let n = 1; n <= 600; n++) {
+      await appendEvent(nc!, app, "purgedmid", { n });
+    }
+    const jsm = await nc!.jetstreamManager();
+    const stream = subjects.eventLogStream(app, "purgedmid");
+    const folded: number[] = [];
+    const start = Date.now();
+    const got = await replayEventLog(
+      ctxFor("purgedmid"),
+      [] as number[],
+      async (event, acc: number[]) => {
+        if (folded.length === 0) await jsm.streams.purge(stream);
+        const n = (event as { n: number }).n;
+        folded.push(n);
+        return [...acc, n];
+      },
+      300,
+    );
+    expect(got).toEqual(folded);
+    expect(got.length).toBeGreaterThan(0);
+    expect(got.length).toBeLessThan(600);
+    expect(got).toEqual(Array.from({ length: got.length }, (_, i) => i + 1));
+    expect(Date.now() - start).toBeLessThan(3000);
   },
   10_000,
 );

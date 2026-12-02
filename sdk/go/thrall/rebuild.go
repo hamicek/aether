@@ -23,16 +23,22 @@ import (
 var ErrDuplicate = errors.New("event log already holds an event with this dedup key")
 
 // ErrReplayIncomplete is returned by Rebuild when reading the event log stops before its end (a
-// fetch timed out or failed). The state folded so far is partial and must not be used: return
+// fetch timed out while events were still left to deliver, the replay consumer is gone, reading
+// failed). The state folded so far is partial and must not be used: return
 // the error from init, so the thrall crashes and supervision restarts it with a fresh replay.
 var ErrReplayIncomplete = errors.New("event log replay incomplete")
 
-// replayBatch is how many events Rebuild fetches from the replay consumer at once.
-const replayBatch = 256
-
-// replayFetchWait bounds how long Rebuild waits for a batch before it gives up on the replay. It
-// is a variable only so tests of a stalled replay need not sit out the full wait.
-var replayFetchWait = 5 * time.Second
+const (
+	// replayBatch is how many events Rebuild fetches from the replay consumer at once.
+	replayBatch = 256
+	// replayFetchWait bounds how long Rebuild waits for the next batch before it checks whether
+	// the log has anything left to deliver.
+	replayFetchWait = 5 * time.Second
+	// replayInactiveThreshold is how long the server keeps the ephemeral replay consumer without
+	// an outstanding fetch. The server default (5 s) is shorter than a slow fold may need for a
+	// whole batch, and a consumer deleted mid-replay would fail the replay.
+	replayInactiveThreshold = 30 * time.Second
+)
 
 // Append persists a domain event to this thrall's event log (a JetStream publish that waits for
 // the stream's ack, so the event is durable). Requires the thrall to have opted into an event
@@ -101,10 +107,18 @@ func RejectDuplicate() AppendOpt {
 //
 // The replay reads up to the log's last sequence as of the call, and also ends as soon as no
 // message is left behind the one just folded, so a log whose tail was deleted (DeleteMsg) ends
-// at once instead of waiting for a sequence that no longer exists. If reading stops before that
-// end (a fetch times out or fails), Rebuild returns an error wrapping ErrReplayIncomplete rather
-// than passing the partial state off as complete.
+// at once instead of waiting for a sequence that no longer exists. When no event arrives for 5 s,
+// Rebuild asks the replay consumer whether anything is left: a log purged (or cut short) during
+// the replay has nothing left and the replay is complete. Otherwise, or when reading fails,
+// Rebuild returns an error wrapping ErrReplayIncomplete rather than passing the partial state off
+// as complete.
 func Rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, state S) (S, error)) (S, error) {
+	return rebuild(ctx, initial, fold, replayFetchWait)
+}
+
+// rebuild is Rebuild with the fetch wait as a parameter, so tests of a stalled or cut-short
+// replay need not sit out the production wait.
+func rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, state S) (S, error), fetchWait time.Duration) (S, error) {
 	state := initial
 	js, err := ctx.NATS.JetStream()
 	if err != nil {
@@ -122,15 +136,39 @@ func Rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, stat
 
 	// Ephemeral consumer over the whole log; we read up to the last sequence captured above.
 	sub, err := js.PullSubscribe(wire.EventLog(ctx.App, ctx.Name), "",
-		nats.BindStream(stream), nats.DeliverAll())
+		nats.BindStream(stream), nats.DeliverAll(), nats.InactiveThreshold(replayInactiveThreshold))
 	if err != nil {
 		return state, fmt.Errorf("replay consumer: %w", err)
 	}
 	defer func() { _ = sub.Unsubscribe() }()
 
-	var seq uint64 // stream sequence of the last folded event
+	// The log emptied between the stream info and the consumer (purged or deleted meanwhile).
+	drained, err := replayDrained(sub, 0)
+	if err != nil {
+		return state, fmt.Errorf("replay consumer: %w", err)
+	}
+	if drained {
+		return state, nil
+	}
+
+	var (
+		seq       uint64 // stream sequence of the last folded event
+		delivered uint64 // consumer (delivery) sequence of the last folded event
+	)
 	for {
-		msgs, err := sub.Fetch(replayBatch, nats.MaxWait(replayFetchWait))
+		msgs, err := sub.Fetch(replayBatch, nats.MaxWait(fetchWait))
+		if errors.Is(err, nats.ErrTimeout) {
+			// Nothing arrived in time. A log purged, or whose remaining tail was deleted, during
+			// the replay has nothing left to deliver, although the NumPending of the events
+			// already fetched still counted the removed ones: the consumer knows which it is.
+			drained, infoErr := replayDrained(sub, delivered)
+			if infoErr != nil {
+				return state, replayIncomplete(seq, last, fmt.Errorf("fetch: %w; replay consumer: %w", err, infoErr))
+			}
+			if drained {
+				return state, nil
+			}
+		}
 		if err != nil {
 			return state, replayIncomplete(seq, last, fmt.Errorf("fetch: %w", err))
 		}
@@ -145,7 +183,7 @@ func Rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, stat
 				return state, fmt.Errorf("fold event: %w", err)
 			}
 			_ = m.Ack()
-			seq = meta.Sequence.Stream
+			seq, delivered = meta.Sequence.Stream, meta.Sequence.Consumer
 			// NumPending counts the messages still behind this one (deleted ones excluded), so
 			// zero means the end of the log even when its last sequence was deleted.
 			if seq >= last || meta.NumPending == 0 {
@@ -153,6 +191,18 @@ func Rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, stat
 			}
 		}
 	}
+}
+
+// replayDrained reports whether the replay consumer has nothing left to deliver and has delivered
+// nothing beyond the event with consumer sequence `delivered`, the last one folded (0 before the
+// first). The second condition keeps an event that reached the client after its fetch gave up,
+// and so was never folded, from passing the replay off as complete.
+func replayDrained(sub *nats.Subscription, delivered uint64) (bool, error) {
+	ci, err := sub.ConsumerInfo()
+	if err != nil {
+		return false, err
+	}
+	return ci.NumPending == 0 && ci.Delivered.Consumer == delivered, nil
 }
 
 // replayIncomplete reports a replay that stopped at seq before reaching last, wrapping both

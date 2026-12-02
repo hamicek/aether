@@ -1240,10 +1240,17 @@ no duplicate can occur, so the option only matters together with one.
 **Replay is complete or it fails.** `Rebuild` replays up to the last sequence the stream reported
 when it started, and also stops as soon as the replay consumer has nothing pending, so a deleted
 message (in the middle or at the tail) is simply skipped and does not make the replay wait for a
-message that will never come. If the replay stalls or fails *before* the end (a fetch timeout, the
-consumer gone), `Rebuild` returns an error (`ErrReplayIncomplete` / `ReplayIncompleteError` /
-`ReplayIncomplete`) rather than the partial state: a projection silently built from part of the log
-contradicts "the log is truth", while a failed `init` restarts the thrall under supervision.
+message that will never come. Messages removed *while* the replay runs (a purge, or the rest of the
+log deleted) are different: the pending count carried by the events already fetched still includes
+them, so the replay waits for more. When that wait runs out (5 s), `Rebuild` asks the replay
+consumer whether it has anything left to deliver; if not, and it delivered nothing the replay did
+not fold, the replay is complete. A deleted tail therefore never makes the replay fail; a purge
+during the replay costs at most that one wait. If the consumer still has events to deliver, or it is
+gone, or reading fails, `Rebuild` returns an error (`ErrReplayIncomplete` /
+`ReplayIncompleteError` / `ReplayIncomplete`) rather than the partial state: a projection silently
+built from part of the log contradicts "the log is truth", while a failed `init` restarts the
+thrall under supervision. The replay consumer is ephemeral with a 30 s inactivity threshold, so a
+fold that spends longer than the server's default 5 s on one fetched batch does not lose it.
 
 ### Handler-level idempotence (dedup the processing, not just the log)
 

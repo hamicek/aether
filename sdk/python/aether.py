@@ -317,7 +317,7 @@ def _connect_kwargs(
     if nkey_seed:
         kwargs["nkeys_seed"] = nkey_seed
     return kwargs
-from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+from nats.js.api import AckPolicy, ConsumerConfig, ConsumerInfo, DeliverPolicy
 
 
 # --- subjects (must match the Go and TS sides) ---
@@ -865,16 +865,20 @@ class DuplicateAppend(Exception):
 
 class ReplayIncomplete(RuntimeError):
     """Raised by rebuild when the replay stopped before reaching the end of the log (a fetch
-    timed out or failed). Partial state is never returned as if it were complete: raising from
-    init crashes the thrall and the lord restarts it, which is right when the log is the truth.
-    replayed is the stream sequence of the last event folded (0 if none), last the log's last
-    sequence when the replay started."""
+    timed out while events were still left to deliver, the replay consumer is gone, reading
+    failed). Partial state is never returned as if it were complete: raising from init crashes
+    the thrall and the lord restarts it, which is right when the log is the truth. replayed is
+    the stream sequence of the last event folded (0 if none), last the log's last sequence when
+    the replay started, reason what stopped it."""
 
-    def __init__(self, stream: str, replayed: int, last: int):
-        super().__init__(f"event log {stream}: replay incomplete, replayed up to seq {replayed} of {last}")
+    def __init__(self, stream: str, replayed: int, last: int, reason: str):
+        super().__init__(
+            f"event log {stream}: replay incomplete, replayed up to seq {replayed} of {last}: {reason}"
+        )
         self.stream = stream
         self.replayed = replayed
         self.last = last
+        self.reason = reason
 
 
 # defaultIdempotencyMax bounds the dedup cache when a thrall enables idempotence without a size.
@@ -2196,6 +2200,18 @@ def run_event(defn: EventManager) -> None:
 
 
 # --- event-sourced rebuild (mirrors the Go/TS SDKs) ---
+
+# How many events a replay fetches from its consumer at once.
+_REPLAY_BATCH = 256
+# How long (seconds) a replay waits for the next batch before it asks the replay consumer
+# whether anything is left to deliver.
+_REPLAY_FETCH_TIMEOUT = 5.0
+# How long (seconds) the server keeps the ephemeral replay consumer without an outstanding
+# fetch. The server default (5 s) is shorter than a slow fold may need for a whole batch, and a
+# consumer deleted mid-replay would fail the replay.
+_REPLAY_INACTIVE_THRESHOLD = 30.0
+
+
 async def rebuild(ctx: "Ctx", initial: Any, fold: Callable) -> Any:
     """Reconstruct state by replaying the event log in order from the beginning. Call it from
     init: reads every persisted event (DeliverAll) into fold, starting from `initial`, and
@@ -2205,8 +2221,16 @@ async def rebuild(ctx: "Ctx", initial: Any, fold: Callable) -> Any:
 
     The replay ends at the log's last sequence as captured at the start, or as soon as no event
     is left to deliver, so a log whose tail was deleted ends at once instead of waiting for a
-    fetch to time out. If a fetch times out or fails before the end, rebuild raises
-    ReplayIncomplete rather than returning partial state."""
+    fetch to time out. When no event arrives for 5 s, rebuild asks the replay consumer whether
+    anything is left: a log purged (or cut short) during the replay has nothing left and the
+    replay is complete. Otherwise, or when reading fails, rebuild raises ReplayIncomplete rather
+    than returning partial state."""
+    return await _replay_event_log(ctx, initial, fold, _REPLAY_FETCH_TIMEOUT)
+
+
+async def _replay_event_log(ctx: "Ctx", initial: Any, fold: Callable, fetch_timeout: float) -> Any:
+    """rebuild with the fetch timeout as a parameter, so tests of a stalled or cut-short replay
+    need not sit out the production wait."""
     js = ctx.nats.jetstream()
     stream = _stream_evt(ctx.app, ctx.name)
     try:
@@ -2222,25 +2246,60 @@ async def rebuild(ctx: "Ctx", initial: Any, fold: Callable) -> Any:
         _sub_evt(ctx.app, ctx.name),
         durable=None,  # ephemeral: a one-shot replay consumer
         stream=stream,
-        config=ConsumerConfig(deliver_policy=DeliverPolicy.ALL, ack_policy=AckPolicy.NONE),
+        config=ConsumerConfig(
+            deliver_policy=DeliverPolicy.ALL,
+            ack_policy=AckPolicy.NONE,
+            inactive_threshold=_REPLAY_INACTIVE_THRESHOLD,
+        ),
     )
     try:
+        # The log emptied between the stream info and the consumer (purged or deleted meanwhile).
+        if _replay_drained(await psub.consumer_info(), 0):
+            return initial
         state = initial
-        seq = 0
+        seq = 0  # stream sequence of the last folded event
+        delivered = 0  # consumer (delivery) sequence of the last folded event
         while True:
             try:
-                msgs = await psub.fetch(256, timeout=5)
-            except Exception as ex:  # noqa: BLE001  (timeout, deleted consumer, lost connection)
-                raise ReplayIncomplete(stream, seq, last) from ex
+                msgs = await psub.fetch(_REPLAY_BATCH, timeout=fetch_timeout)
+            except asyncio.TimeoutError as ex:
+                # Nothing arrived in time. A log purged, or whose remaining tail was deleted,
+                # during the replay has nothing left to deliver, although the num_pending of the
+                # events already fetched still counted the removed ones: the consumer knows.
+                waited = f"no event for {fetch_timeout} s"
+                try:
+                    consumer = await psub.consumer_info()
+                except Exception as info_ex:  # noqa: BLE001  (consumer gone, lost connection)
+                    raise ReplayIncomplete(
+                        stream, seq, last, f"{waited}, and the replay consumer could not be checked: {info_ex!r}"
+                    ) from info_ex
+                if _replay_drained(consumer, delivered):
+                    return state
+                raise ReplayIncomplete(
+                    stream, seq, last, f"{waited}, with {consumer.num_pending} events still to deliver"
+                ) from ex
+            except Exception as ex:  # noqa: BLE001  (deleted consumer, lost connection)
+                raise ReplayIncomplete(stream, seq, last, f"fetch: {ex!r}") from ex
             for msg in msgs:
                 state = await _maybe(fold(json.loads(msg.data), state))
                 seq = msg.metadata.sequence.stream
+                delivered = msg.metadata.sequence.consumer
                 # num_pending counts only events still stored after this one, so a deleted tail
                 # ends the replay here rather than at `last`, which will never be delivered.
                 if seq >= last or msg.metadata.num_pending == 0:
                     return state
     finally:
-        await psub.unsubscribe()  # ephemeral consumer must be cleaned up (no self-clean)
+        # Stop receiving; the server deletes the ephemeral consumer once it has been inactive
+        # for _REPLAY_INACTIVE_THRESHOLD.
+        await psub.unsubscribe()
+
+
+def _replay_drained(consumer: ConsumerInfo, delivered: int) -> bool:
+    """Whether the replay consumer has nothing left to deliver and has delivered nothing beyond
+    the event with consumer sequence `delivered`, the last one folded (0 before the first). The
+    second condition keeps an event that reached the client after its fetch gave up, and so was
+    never folded, from passing the replay off as complete."""
+    return consumer.num_pending == 0 and consumer.delivered.consumer_seq == delivered
 
 
 # --- edge behaviour (mirrors the Go StartEdge and TS startEdge) ---
