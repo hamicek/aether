@@ -2227,8 +2227,7 @@ async def rebuild(ctx: "Ctx", initial: Any, fold: Callable) -> Any:
     try:
         state = initial
         seq = 0
-        reached_end = False
-        while not reached_end:
+        while True:
             try:
                 msgs = await psub.fetch(256, timeout=5)
             except Exception as ex:  # noqa: BLE001  (timeout, deleted consumer, lost connection)
@@ -2238,8 +2237,8 @@ async def rebuild(ctx: "Ctx", initial: Any, fold: Callable) -> Any:
                 seq = msg.metadata.sequence.stream
                 # num_pending counts only events still stored after this one, so a deleted tail
                 # ends the replay here rather than at `last`, which will never be delivered.
-                reached_end = seq >= last or msg.metadata.num_pending == 0
-        return state
+                if seq >= last or msg.metadata.num_pending == 0:
+                    return state
     finally:
         await psub.unsubscribe()  # ephemeral consumer must be cleaned up (no self-clean)
 
