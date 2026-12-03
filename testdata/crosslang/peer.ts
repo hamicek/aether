@@ -1,5 +1,5 @@
 // The cross-language test peer, TypeScript flavour. See README.md in this directory.
-import { CallError, defThrall, refuse, start } from "../../sdk/ts/src/index";
+import { CallError, defThrall, isOverloaded, refuse, start } from "../../sdk/ts/src/index";
 
 interface State {
   balance: number;
@@ -50,7 +50,16 @@ await start(
         } catch (err) {
           if (err instanceof CallError) {
             return [
-              { ok: false, typed: true, type: err.type, code: err.code, message: err.reason, retryable: err.retryable, text: err.message },
+              {
+                ok: false,
+                typed: true,
+                type: err.type,
+                code: err.code,
+                message: err.reason,
+                retryable: err.retryable,
+                overloaded: isOverloaded(err),
+                text: err.message,
+              },
               s,
             ];
           }

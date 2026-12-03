@@ -55,7 +55,7 @@ async def relay(payload, state, ctx):
         return {"ok": True, "payload": reply}, state
     except aether.CallError as err:
         return {"ok": False, "typed": True, "type": err.type, "code": err.code, "message": err.message,
-                "retryable": err.retryable, "text": str(err)}, state
+                "retryable": err.retryable, "overloaded": aether.is_overloaded(err), "text": str(err)}, state
     except Exception as err:  # noqa: BLE001
         return {"ok": False, "typed": False, "text": str(err)}, state
 
