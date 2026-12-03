@@ -3,8 +3,9 @@
 Mirrors the TS and Go SDKs: the same JSON envelope, the same subjects and the same
 GenServer semantics. A non-durable thrall reads call/cast/info from a single wildcard
 subscription; a durable thrall (AETHER_DURABLE=1) reads call/info over core, but cast
-from a durable JetStream consumer with ack (survives a crash). State is protected by a
-single asyncio lock = a serialized mailbox.
+from a durable JetStream consumer with ack (survives a crash). Received calls and casts
+go through a bounded mailbox, and state is protected by a single asyncio lock = a
+serialized mailbox.
 """
 
 from __future__ import annotations
@@ -12,7 +13,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
+import re
 import ssl
 import sys
 import time
@@ -24,7 +27,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 import nats
-from nats.errors import MaxPayloadError
+from nats.aio.subscription import DEFAULT_SUB_PENDING_MSGS_LIMIT
+from nats.errors import MaxPayloadError, SlowConsumerError
 from nats.js.errors import KeyNotFoundError, NotFoundError
 
 
@@ -86,69 +90,6 @@ def new_logger(**base) -> Logger:
     return Logger(base)
 
 
-class _MailboxStats:
-    """Thrall self-metrics reported on each heartbeat (mirrors the Go SDK mailboxStats):
-    depth = messages currently held, last_ms = duration of the most recent handler,
-    processed = cumulative count of handled messages, expired = cumulative count of calls dropped
-    unexecuted because their deadline had passed, running = handlers executing right now.
-
-    A message is accounted in three steps: begin when it is received, started when its turn comes
-    and its handler is about to run, end when the handler has returned. A call dropped before its
-    turn ends with drop instead, so it is neither a processed message nor a latency sample; a
-    message whose turn never came because the thrall is stopping ends with abandon. So
-    depth - running is what is still waiting."""
-
-    def __init__(self):
-        self.depth = 0
-        self.running = 0
-        self.processed = 0
-        self.expired = 0
-        self.panics = 0  # handler crashes contained by a web thrall
-        self.last_ms = 0.0
-
-    def begin(self) -> float:
-        self.depth += 1
-        return time.perf_counter()
-
-    def started(self) -> None:
-        """The message's turn has come: it stops waiting and its handler runs. Paired with end."""
-        self.running += 1
-
-    def end(self, start: float) -> None:
-        self.last_ms = (time.perf_counter() - start) * 1000.0
-        self.processed += 1
-        self.running -= 1
-        self.depth -= 1
-
-    def abandon(self) -> None:
-        """The message left without its turn coming (its task was cancelled while it waited)."""
-        self.depth -= 1
-
-    def panicked(self) -> None:
-        """Count a handler crash the thrall contained (the message itself still ends with end)."""
-        self.panics += 1
-
-    def drop(self) -> None:
-        self.expired += 1
-        self.depth -= 1
-
-    def snapshot(self) -> dict:
-        """The heartbeat payload. expired_total and in_flight are omitted while zero (the Go
-        omitempty tags), so an idle thrall that never dropped a call reports the shape it always did."""
-        m = {
-            "mailbox_depth": self.depth,
-            "mailbox_latency_ms": self.last_ms,
-            "processed_total": self.processed,
-        }
-        if self.expired > 0:
-            m["expired_total"] = self.expired
-        if self.running > 0:
-            m["in_flight"] = self.running
-        if self.panics > 0:
-            m["panics_total"] = self.panics
-        return m
-
-
 def _heartbeat_interval() -> float:
     """Seconds between heartbeats, from AETHER_HEARTBEAT_INTERVAL_MS (mirrors internal/obs): the
     lord injects it and derives its reaper threshold from the same value. Empty/invalid -> default
@@ -183,10 +124,11 @@ def _describe_dict(call_ops, cast_ops, version, last_err=None, concurrency=1) ->
     return d
 
 
-async def _publish_heartbeat(nc, name, stats, describe=None) -> None:
-    """Publish one liveness beat carrying the thrall's metrics and, when a describe is supplied, its
-    self-description. Shared by the periodic loop and the crash-path dying breath."""
-    payload = stats.snapshot()
+async def _publish_heartbeat(nc, name, mailbox, describe=None) -> None:
+    """Publish one liveness beat carrying the metrics of the thrall's mailbox (anything with a
+    snapshot) and, when a describe is supplied, its self-description. Shared by the periodic loop
+    and the crash-path dying breath."""
+    payload = mailbox.snapshot()
     if describe is not None:
         payload["describe"] = describe()
     hb = {"v": 1, "kind": "hb", "to": name, "payload": payload, "ts": int(time.time() * 1000)}
@@ -306,16 +248,20 @@ def _exit_on_lost(label: str, name: str, log: Any) -> Callable[[str], None]:
 
 
 def _connect_kwargs(
-    name: str, ca: Optional[str] = None, nkey_seed: Optional[str] = None
+    name: str, ca: Optional[str] = None, nkey_seed: Optional[str] = None,
+    error_cb: Optional[Callable[[Exception], Any]] = None,
 ) -> dict:
     """Build the kwargs for nats.connect: the thrall name plus, when the bus is
     secured, a TLS context (server verification) and the nkey seed path. Absent
-    fields leave the connection unsecured, exactly as before."""
+    fields leave the connection unsecured, exactly as before. error_cb, when given,
+    receives the connection's asynchronous errors (see _nats_error_cb)."""
     kwargs: dict[str, Any] = {"name": name}
     if ca:
         kwargs["tls"] = ssl.create_default_context(cafile=ca)
     if nkey_seed:
         kwargs["nkeys_seed"] = nkey_seed
+    if error_cb is not None:
+        kwargs["error_cb"] = error_cb
     return kwargs
 from nats.js.api import AckPolicy, ConsumerConfig, ConsumerInfo, DeliverPolicy
 
@@ -606,28 +552,381 @@ def _overloaded_reply(req: dict, mailbox_max: int, mailbox_max_bytes: int) -> di
     }
 
 
+_INT64_MAX = 2 ** 63 - 1
+
+
+def _positive_int_env(key: str, default: int) -> int:
+    """The value of the environment variable key when it is a positive integer written as plain
+    ASCII decimal digits (no sign, no spaces) that fits an int64, else default - so a typo never
+    turns a limit off or into zero. Every SDK reads these variables by the same rule."""
+    raw = os.environ.get(key, "")
+    if re.fullmatch(r"[0-9]+", raw) and 0 < int(raw) <= _INT64_MAX:
+        return int(raw)
+    return default
+
+
+@dataclass(frozen=True)
+class _MailboxLimits:
+    """How much a thrall's mailbox holds: at most max messages and, past the first one, at most
+    max_bytes bytes of them."""
+
+    max: int = DEFAULT_MAILBOX_MAX
+    max_bytes: int = DEFAULT_MAILBOX_MAX_BYTES
+
+    @staticmethod
+    def from_env() -> "_MailboxLimits":
+        """The limits the lord injected (AETHER_MAILBOX_MAX / AETHER_MAILBOX_MAX_BYTES), each
+        falling back to its default. Read once, when the thrall starts."""
+        return _MailboxLimits(_positive_int_env(_ENV_MAILBOX_MAX, DEFAULT_MAILBOX_MAX),
+                              _positive_int_env(_ENV_MAILBOX_MAX_BYTES, DEFAULT_MAILBOX_MAX_BYTES))
+
+
+class _Letter:
+    """One message the mailbox holds, as it accounts for it: its size in bytes and the moment it
+    was admitted, which is where its latency starts."""
+
+    __slots__ = ("size", "received")
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+        self.received = time.perf_counter()
+
+
+class _Mailbox:
+    """A thrall's bounded mailbox: it decides which received messages are taken in, accounts for
+    each one until it is finished, and reports both on every heartbeat. Shared by the GenServer,
+    its concurrent web pool, the FSM and the event manager (mirrors the Go and TS SDKs).
+
+    admit takes a message in while it fits: the mailbox is empty, or it holds fewer than max
+    messages and the message keeps the total within max_bytes. A message that does not fit is the
+    caller's to turn away - a call with refuse_call (answered "overloaded"), a cast with drop_cast.
+    enter takes a message in without asking, for what the bound does not apply to: a state
+    timeout, and a durable cast, whose flow its consumer bounds.
+
+    An admitted message ends exactly once: finish when its handler ran (after started), release
+    when it left without running (dropped past its deadline, refused, cancelled while it waited).
+    So depth - running is what is still waiting.
+
+    A stretch of refusals is an overload episode, logged once when it begins and once when the
+    mailbox has drained to half its limit, with what the episode turned away. The subscriptions the
+    mailbox is fed from are watched: their own pending messages count towards the reported depth,
+    and the messages the NATS library discarded at its pending limit are counted apart."""
+
+    def __init__(self, limits: _MailboxLimits, log: Any) -> None:
+        self.limits = limits
+        self._log = log
+        self.depth = 0  # messages admitted and not yet finished
+        self.bytes = 0  # their total size
+        self.running = 0  # handlers executing right now
+        self.processed = 0
+        self.expired_total = 0  # calls dropped unexecuted past their deadline
+        self.panics = 0  # handler crashes contained by a web thrall
+        self.last_ms = 0.0  # how long the most recent handler took, from admission
+        self.overloaded = 0  # calls refused because the mailbox was full
+        self.dropped = 0  # casts dropped because the mailbox was full
+        self.nats_dropped = 0  # messages the NATS library discarded at its pending limit
+        self._episode: Optional[_OverloadEpisode] = None
+        self._feeds: list = []  # the library subscriptions the mailbox is fed from
+        self._closed = False
+        self._room = asyncio.Event()  # set while the mailbox holds fewer than max messages
+        self._room.set()
+
+    # --- admission ---
+
+    def admit(self, size: int) -> Optional[_Letter]:
+        """Take in a message of size bytes if it fits, else None (and nothing changes)."""
+        if self.depth > 0 and (self.depth >= self.limits.max or self.bytes + size > self.limits.max_bytes):
+            return None
+        return self.enter(size)
+
+    def enter(self, size: int = 0) -> _Letter:
+        """Take in a message without the admission check."""
+        self.depth += 1
+        self.bytes += size
+        self._update_room()
+        return _Letter(size)
+
+    def refuse_call(self) -> None:
+        """Count a call that did not fit (the caller is answered "overloaded")."""
+        self.overloaded += 1
+        self._overflowed().refused += 1
+
+    def drop_cast(self) -> None:
+        """Count a cast that did not fit and was dropped."""
+        self.dropped += 1
+        self._overflowed().dropped += 1
+
+    def _overflowed(self) -> "_OverloadEpisode":
+        if self._episode is None:
+            self._episode = _OverloadEpisode()
+            self._log.warn(f"mailbox full ({self.depth} messages, {self.bytes} bytes; limit {self.limits.max} "
+                           f"messages, {self.limits.max_bytes} bytes): refusing calls and dropping casts")
+        return self._episode
+
+    # --- the life of an admitted message ---
+
+    def started(self) -> None:
+        """The message's turn has come: it stops waiting and its handler runs. Paired with finish."""
+        self.running += 1
+
+    def finish(self, letter: _Letter) -> None:
+        """The message's handler has returned (or raised)."""
+        self.last_ms = (time.perf_counter() - letter.received) * 1000.0
+        self.processed += 1
+        self.running -= 1
+        self.release(letter)
+
+    def release(self, letter: _Letter) -> None:
+        """The message leaves the mailbox. On its own: it left without its handler running."""
+        self.depth -= 1
+        self.bytes -= letter.size
+        self._update_room()
+        if self._episode is not None and self.depth <= self.limits.max // 2:
+            episode, self._episode = self._episode, None
+            self._log.info(f"mailbox recovered: refused {episode.refused} calls and dropped "
+                           f"{episode.dropped} casts while full")
+
+    def expired(self) -> None:
+        """Count a call dropped unexecuted past its deadline (the message itself still ends with
+        release)."""
+        self.expired_total += 1
+
+    def panicked(self) -> None:
+        """Count a handler crash the thrall contained (the message itself still ends with finish)."""
+        self.panics += 1
+
+    # --- room, for a consumer that fetches only what fits ---
+
+    @property
+    def room(self) -> int:
+        """How many more messages the mailbox admits before it is full by count."""
+        return max(0, self.limits.max - self.depth)
+
+    async def wait_for_room(self) -> None:
+        """Return once the mailbox holds fewer than max messages."""
+        await self._room.wait()
+
+    def _update_room(self) -> None:
+        if self.depth < self.limits.max:
+            self._room.set()
+        else:
+            self._room.clear()
+
+    # --- the subscriptions the mailbox is fed from ---
+
+    def watch(self, sub: Any) -> None:
+        """Feed the mailbox from sub: its pending messages count towards the depth, and the
+        messages the library discards on it count as nats_dropped."""
+        self._feeds.append(sub)
+
+    def count_library_drop(self, err: Exception) -> bool:
+        """Count err when it is the NATS library discarding a message bound for this mailbox (it
+        reports one error per discarded message). False for any other error."""
+        if isinstance(err, SlowConsumerError) and any(err.sub is sub for sub in self._feeds):
+            self.nats_dropped += 1
+            return True
+        return False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        """Stop taking messages in: the thrall is stopping. What is already admitted is still
+        finished; what still waits in the library is not, so it no longer counts towards the depth."""
+        self._closed = True
+        self._feeds = []
+
+    # --- the heartbeat ---
+
+    def snapshot(self) -> dict:
+        """The heartbeat payload, in the wire field order. The counters are omitted while zero (the
+        Go omitempty tags), so a thrall that never dropped or refused anything reports the shape it
+        always did, plus the limit its depth is read against."""
+        m = {
+            "mailbox_depth": self.depth + sum(sub.pending_msgs for sub in self._feeds),
+            "mailbox_latency_ms": self.last_ms,
+            "processed_total": self.processed,
+        }
+        if self.expired_total > 0:
+            m["expired_total"] = self.expired_total
+        if self.running > 0:
+            m["in_flight"] = self.running
+        if self.panics > 0:
+            m["panics_total"] = self.panics
+        m["mailbox_max"] = self.limits.max
+        if self.overloaded > 0:
+            m["overloaded_total"] = self.overloaded
+        if self.dropped > 0:
+            m["dropped_total"] = self.dropped
+        if self.nats_dropped > 0:
+            m["nats_dropped_total"] = self.nats_dropped
+        return m
+
+
+@dataclass
+class _OverloadEpisode:
+    """What one overload episode turned away, reported when it ends."""
+
+    refused: int = 0
+    dropped: int = 0
+
+
+class _NoMailbox:
+    """What an edge thrall reports in place of mailbox metrics: it has no mailbox, so every sample
+    is zero - the shape the lord's reaper expects."""
+
+    @staticmethod
+    def snapshot() -> dict:
+        return {"mailbox_depth": 0, "mailbox_latency_ms": 0.0, "processed_total": 0}
+
+
+class _MailboxQueue:
+    """The serialized side of a mailbox: admitted messages wait here in arrival order, and one
+    worker hands them, one at a time, to the behaviour that handles them. A job is a coroutine
+    function that handles one message and ends it in the mailbox. Admission bounds the queue, so it
+    never holds more than the mailbox limit."""
+
+    def __init__(self, mailbox: _Mailbox, log: Any) -> None:
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=mailbox.limits.max)
+        self._log = log
+
+    def put(self, job: Callable[[], Any]) -> None:
+        self._queue.put_nowait(job)
+
+    async def run(self) -> None:
+        """The worker. A job answers its own handler's failures, so an exception that escapes one
+        happened while answering (the bus went away mid-reply); it is logged and the worker goes on."""
+        while True:
+            job = await self._queue.get()
+            try:
+                await job()
+            except Exception as ex:  # noqa: BLE001
+                self._log.error("handling a message failed outside its handler", err=repr(ex))
+            finally:
+                self._queue.task_done()
+
+    async def join(self) -> None:
+        """Return once every job put so far has finished."""
+        await self._queue.join()
+
+
+def _library_pending_limits(limits: _MailboxLimits, max_payload: int) -> tuple[int, int]:
+    """The pending limits (messages, bytes) of a subscription that feeds the mailbox.
+
+    Bytes: the mailbox bound plus one message of the largest size the bus carries. The library
+    sees a message before the mailbox does, and an empty mailbox admits a message of any size; at
+    exactly max_bytes the library would discard a message larger than that first. nats-py discards
+    once its pending bytes reach the limit (>=), hence one byte more, so a message fits exactly as
+    it would in the Go SDK. Saturated at int64, as the limits themselves are.
+
+    Messages: nats-py parses everything one socket read brought in without yielding to the event
+    loop, so a burst lands in the library's queue before the reading task can judge any of it; at
+    the mailbox limit a burst larger than the mailbox would be discarded by the library - a call
+    lost in silence instead of answered "overloaded". The count keeps the library's own default
+    (raised to the mailbox limit, should that be larger), the backstop it always was for a reader
+    that cannot keep up; the byte limit above is what bounds the memory."""
+    return (max(limits.max, DEFAULT_SUB_PENDING_MSGS_LIMIT),
+            min(limits.max_bytes + max_payload + 1, _INT64_MAX))
+
+
+async def _subscribe_mailbox(nc: Any, subject: str, mailbox: _Mailbox) -> Any:
+    """Subscribe to a subject that feeds the mailbox, with the library's pending limits as above;
+    what the library still discards there is counted (see _nats_error_cb)."""
+    msgs_limit, bytes_limit = _library_pending_limits(mailbox.limits, nc.max_payload)
+    sub = await nc.subscribe(subject, pending_msgs_limit=msgs_limit, pending_bytes_limit=bytes_limit)
+    mailbox.watch(sub)
+    return sub
+
+
+def _as_envelope(data: bytes, log: Any, subject: str) -> Optional[dict]:
+    """Decode a received message, or log and return None for one that is not an envelope."""
+    try:
+        e = _decode(data)
+    except ValueError:
+        e = None
+    if not isinstance(e, dict):
+        log.warn("dropping a message that is not an envelope", subject=subject)
+        return None
+    return e
+
+
+async def _read_mailbox(sub: Any, mailbox: _Mailbox, log: Any,
+                        on_call: Callable[[dict, Any, _Letter], Any],
+                        on_cast: Callable[[dict, _Letter], Any]) -> None:
+    """The reading task of a mailbox subscription: every call and cast is admitted or turned away
+    the moment it is read. An admitted one goes to on_call / on_cast (which queue it, or answer it
+    at once and release it); a call that does not fit is answered "overloaded" right here, a cast
+    is dropped - neither reaches a handler. Anything else on the subject (info) is out of band and
+    ignored. Reading stops when the mailbox closes."""
+    async for msg in sub.messages:
+        if mailbox.closed:
+            return
+        verb = msg.subject.rsplit(".", 1)[-1]
+        size = len(msg.data)
+        if verb == "call":
+            e = _as_envelope(msg.data, log, msg.subject)
+            if e is None:
+                continue
+            letter = mailbox.admit(size)
+            if letter is None:
+                if msg.reply:
+                    mailbox.refuse_call()
+                    await msg.respond(_encode(_overloaded_reply(e, mailbox.limits.max, mailbox.limits.max_bytes)))
+                else:
+                    mailbox.drop_cast()  # nobody waits for the answer: it goes as a cast does
+                continue
+            await _maybe(on_call(e, msg, letter))
+        elif verb == "cast":
+            letter = mailbox.admit(size)
+            if letter is None:
+                mailbox.drop_cast()  # not even decoded: under a flood this is the cheap path
+                continue
+            e = _as_envelope(msg.data, log, msg.subject)
+            if e is None:
+                mailbox.release(letter)
+                continue
+            await _maybe(on_cast(e, letter))
+
+
+# nats-py logs an asynchronous error here when it is given no error callback of its own.
+_nats_log = logging.getLogger("nats.aio.client")
+
+
+def _nats_error_cb(mailbox: _Mailbox) -> Callable[[Exception], Any]:
+    """The connection's error callback: a message the library discarded on its way to the mailbox
+    is counted there (nats-py reports each one); every other error is logged as nats-py does when
+    it has no callback."""
+    async def on_error(err: Exception) -> None:
+        if not mailbox.count_library_drop(err):
+            _nats_log.error("nats: encountered error", exc_info=err)
+
+    return on_error
+
+
 class _DeadlineGate:
     """Stands in front of a thrall's call handlers and turns away calls whose caller has already
     stopped waiting. It is consulted once the mailbox lock is held, i.e. at the last moment before
-    the handler would run."""
+    the handler would run. It only counts and answers a dropped call; the caller releases it from
+    the mailbox."""
 
-    def __init__(self, stats: _MailboxStats, log: Any) -> None:
+    def __init__(self, mailbox: _Mailbox, log: Any) -> None:
         self._skew_ms = _deadline_skew_ms()
-        self._stats = stats
+        self._mailbox = mailbox
         self._log = log
 
     def drop(self, e: dict) -> Optional[dict]:
-        """Return None for a live call. For an expired one, account it as dropped (not as
-        processed), log it, and return the "deadline_exceeded" reply to send to the caller."""
+        """Return None for a live call. For an expired one, count it as expired (not as processed),
+        log it, and return the "deadline_exceeded" reply to send to the caller."""
         overdue = _overdue_ms(e, int(time.time() * 1000), self._skew_ms)
         if overdue is None:
             return None
         return self.expire(e, overdue)
 
     def expire(self, e: dict, overdue: int) -> dict:
-        """Turn away a call whose deadline passed overdue ms ago: account it as dropped, log it,
-        and return the "deadline_exceeded" reply to send to the caller."""
-        self._stats.drop()
+        """Turn away a call whose deadline passed overdue ms ago: count it as expired, log it, and
+        return the "deadline_exceeded" reply to send to the caller."""
+        self._mailbox.expired()
         self._log.warn("dropping expired call - its caller stopped waiting", op=e.get("op"),
                        trace=e.get("trace"), overdue_ms=overdue)
         return _expired_reply(e, overdue)
@@ -656,26 +955,29 @@ class _CallPool:
     up to limit handlers at once and makes the rest wait their turn. "At once" means interleaved
     at their awaits on the one event loop - a handler that never awaits still runs alone.
 
-    Waiting is bounded by the caller, not by a queue length. A call that finds every slot taken
-    waits for one; if its deadline passes first it is dropped right then - unexecuted, accounted
-    and answered exactly as the deadline gate drops a call - so calls nobody waits for any more do
-    not pile up behind slow handlers. A call without a deadline waits as long as it takes. Slots
-    are handed out in arrival order, but a concurrent thrall makes no ordering promise."""
+    Its calls come through the thrall's mailbox like any other, so the mailbox limit bounds how
+    many run and wait together; a call stays in the mailbox until it has finished. Within that, a
+    call that finds every slot taken waits for one; if its deadline passes first it is dropped
+    right then - unexecuted, accounted and answered exactly as the deadline gate drops a call - so
+    calls nobody waits for any more do not pile up behind slow handlers. A call without a deadline
+    waits as long as it takes. Slots are handed out in arrival order, but a concurrent thrall makes
+    no ordering promise."""
 
-    def __init__(self, limit: int, gate: _DeadlineGate, stats: _MailboxStats, log: Any) -> None:
+    def __init__(self, limit: int, gate: _DeadlineGate, mailbox: _Mailbox, log: Any) -> None:
         self._limit = limit
         self._gate = gate
-        self._stats = stats
+        self._mailbox = mailbox
         self._log = log
         self._active = 0
         self._waiting: deque = deque()  # futures of calls waiting for a slot, oldest first
         self._pending: set = set()  # the task of every call submitted and not yet finished
 
-    def submit(self, e: dict, respond: Callable[[dict], Any], handle: Callable[[], Any]) -> None:
-        """Take one received call and return at once. handle runs on the call's own task when a
-        slot is free and the call's caller is still waiting; otherwise the call is dropped and
-        respond is awaited with the deadline_exceeded reply."""
-        task = asyncio.ensure_future(self._serve(e, respond, handle, self._stats.begin()))
+    def submit(self, e: dict, respond: Callable[[dict], Any], handle: Callable[[], Any], letter: _Letter) -> None:
+        """Take one call the mailbox admitted (as letter) and return at once. handle runs on the
+        call's own task when a slot is free and the call's caller is still waiting; otherwise the
+        call is dropped and respond is awaited with the deadline_exceeded reply. Either way the
+        call leaves the mailbox when its task ends."""
+        task = asyncio.ensure_future(self._serve(e, respond, handle, letter))
         self._pending.add(task)
         task.add_done_callback(lambda done: self._finished(done, e))
 
@@ -688,30 +990,30 @@ class _CallPool:
             self._log.error("serving a call failed outside its handler", op=e.get("op"),
                             trace=e.get("trace"), err=repr(task.exception()))
 
-    async def _serve(self, e: dict, respond, handle, received: float) -> None:
+    async def _serve(self, e: dict, respond, handle, letter: _Letter) -> None:
+        ran = False
         try:
-            taken = await self._acquire(e)
-        except asyncio.CancelledError:
-            self._stats.abandon()
-            raise
-        if not taken:
-            overdue = int(time.time() * 1000) - int(e.get("deadline") or 0)
-            await respond(self._gate.expire(e, overdue))
-            return
-        try:
-            # The slot may have come free at the very moment the deadline passed; the gate decides,
-            # as it does for the mailbox, at the last moment before the handler would run.
-            expired = self._gate.drop(e)
-            if expired is not None:
-                await respond(expired)
+            if not await self._acquire(e):
+                overdue = int(time.time() * 1000) - int(e.get("deadline") or 0)
+                await respond(self._gate.expire(e, overdue))
                 return
-            self._stats.started()
             try:
+                # The slot may have come free at the very moment the deadline passed; the gate
+                # decides, as it does for the mailbox, at the last moment before the handler would run.
+                expired = self._gate.drop(e)
+                if expired is not None:
+                    await respond(expired)
+                    return
+                self._mailbox.started()
+                ran = True
                 await handle()
             finally:
-                self._stats.end(received)
+                self._release()
         finally:
-            self._release()
+            if ran:
+                self._mailbox.finish(letter)
+            else:  # dropped past its deadline, or cancelled while it waited for a slot
+                self._mailbox.release(letter)
 
     async def _acquire(self, e: dict) -> bool:
         """Wait for a free slot. False means the call's deadline (plus the skew tolerance) passed
@@ -1232,11 +1534,13 @@ def _too_large_reply(req: dict, size: int, max_payload: int) -> dict:
 async def start(defn: ThrallDef) -> None:
     """Connect the thrall to the ether and run its lifecycle.
 
-    How many call handlers may run at once is a property of the definition. Normally it is 1 - the
-    GenServer every thrall is. A web thrall defined with a serve handler runs above that: its
-    calls leave the mailbox for a _CallPool, and the state init returned becomes a value shared by
-    every handler that the runtime never replaces (a handler's returned state is ignored, which is
-    why the only way in is a handler shape that has none)."""
+    Every call and cast goes through the thrall's bounded mailbox: admitted while it fits, else a
+    call is answered "overloaded" and a cast dropped (see _Mailbox). How many call handlers may run
+    at once is a property of the definition. Normally it is 1 - the GenServer every thrall is, one
+    worker taking the admitted messages in arrival order. A web thrall defined with a serve handler
+    runs above that: its calls go from the mailbox to a _CallPool, and the state init returned
+    becomes a value shared by every handler that the runtime never replaces (a handler's returned
+    state is ignored, which is why the only way in is a handler shape that has none)."""
     url = os.environ.get("AETHER_NATS_URL")
     app = os.environ.get("AETHER_APP")
     env_name = os.environ.get("AETHER_NAME", "")
@@ -1249,14 +1553,16 @@ async def start(defn: ThrallDef) -> None:
     ca = os.environ.get("AETHER_NATS_CA")
     nkey_seed = os.environ.get("AETHER_NATS_NKEY_SEED")
 
-    nc = await nats.connect(url, **_connect_kwargs(name, ca, nkey_seed))
-    ctx = Ctx(nats=nc, name=name, app=app, log=new_logger(component="thrall", app=app, name=name), singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
+    log = new_logger(component="thrall", app=app, name=name)
+    mailbox = _Mailbox(_MailboxLimits.from_env(), log)
+    nc = await nats.connect(url, **_connect_kwargs(name, ca, nkey_seed, _nats_error_cb(mailbox)))
+    ctx = Ctx(nats=nc, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
     state = await _maybe(defn.init(ctx))
 
     stop = asyncio.Event()
     lock = asyncio.Lock()  # serialized mailbox: 1 handler changes state at a time
-    stats = _MailboxStats()
-    gate = _DeadlineGate(stats, ctx.log)  # turns away calls whose caller has stopped waiting
+    queue = _MailboxQueue(mailbox, log)  # the admitted messages, in arrival order, for that one handler
+    gate = _DeadlineGate(mailbox, ctx.log)  # turns away calls whose caller has stopped waiting
 
     # Optional in-memory dedup by idempotency key. Accessed only under the mailbox lock, so it
     # needs no lock of its own. None unless the thrall opts in.
@@ -1280,7 +1586,7 @@ async def start(defn: ThrallDef) -> None:
     async def dying_breath() -> None:
         """Publish one final heartbeat carrying the last error and flush it, so the lord learns WHY
         the thrall escalated before it sees the process exit. Used only on the crash path."""
-        await _publish_heartbeat(nc, name, stats, describe)
+        await _publish_heartbeat(nc, name, mailbox, describe)
         await nc.flush()
 
     async def respond(msg, e: dict, reply: dict) -> None:
@@ -1321,7 +1627,7 @@ async def start(defn: ThrallDef) -> None:
             # A web thrall answers its own failures as HTTP. An exception is the one way a handler
             # here can fail, a bug and a deliberate raise alike, so it is contained, counted and
             # logged with the request's trace and the traceback - and the thrall carries on.
-            stats.panicked()
+            mailbox.panicked()
             ctx.log.error("handler failed - the request is answered with a failure, the thrall carries on",
                           op=e.get("op"), trace=trace, err=repr(ex),
                           stack="".join(traceback.format_exception(type(ex), ex, ex.__traceback__)))
@@ -1329,10 +1635,8 @@ async def start(defn: ThrallDef) -> None:
             return
         await respond(msg, e, _err_reply(e, ERR_HANDLER, str(ex)))
 
-    async def process_call(e: dict, msg) -> None:
+    async def process_call(e: dict, msg, letter: _Letter) -> None:
         nonlocal state
-        start = stats.begin()
-        expired = None
         ran = False
         try:
             async with lock:
@@ -1340,7 +1644,7 @@ async def start(defn: ThrallDef) -> None:
                 if expired is not None:
                     await respond(msg, e, expired)
                     return
-                stats.started()
+                mailbox.started()
                 ran = True
                 ctx.trace = _or_new_trace(e.get("trace") or "")
                 ctx.msg_id = e.get("id") or ""
@@ -1369,19 +1673,19 @@ async def start(defn: ThrallDef) -> None:
                 await respond(msg, e, _ok_reply(e, reply))
         finally:
             if ran:
-                stats.end(start)
-            elif expired is None:  # a dropped call is already accounted; this one was cancelled
-                stats.abandon()
+                mailbox.finish(letter)
+            else:  # dropped past its deadline, or cancelled while it waited for the lock
+                mailbox.release(letter)
 
-    # A concurrent web thrall takes its calls off the mailbox: a pool runs up to concurrency
-    # handlers at once over the state init returned. That state is captured here and never
-    # reassigned, so the handlers share it; each gets its own Ctx, since trace and msg_id differ
-    # per request. Idempotency dedup belongs to the mailbox and is not consulted here (def_web
-    # never asks for it).
-    pool = _CallPool(concurrency, gate, stats, ctx.log) if concurrency > 1 else None
+    # A concurrent web thrall hands its admitted calls from the mailbox to a pool, which runs up to
+    # concurrency handlers at once over the state init returned. That state is captured here and
+    # never reassigned, so the handlers share it; each gets its own Ctx, since trace and msg_id
+    # differ per request. Idempotency dedup belongs to the serialized mailbox and is not consulted
+    # here (def_web never asks for it).
+    pool = _CallPool(concurrency, gate, mailbox, ctx.log) if concurrency > 1 else None
     shared = state
 
-    def pooled_call(e: dict, msg) -> None:
+    def pooled_call(e: dict, msg, letter: _Letter) -> None:
         async def handle() -> None:
             req_ctx = replace(ctx, trace=_or_new_trace(e.get("trace") or ""), msg_id=e.get("id") or "")
             ctx.log.debug("handling call", op=e.get("op"), trace=req_ctx.trace)
@@ -1397,25 +1701,27 @@ async def start(defn: ThrallDef) -> None:
             # Outside the guard: a send that fails is not a handler failure.
             await respond(msg, e, _ok_reply(e, reply))
 
-        pool.submit(e, lambda reply: respond(msg, e, reply), handle)
+        pool.submit(e, lambda reply: respond(msg, e, reply), handle, letter)
 
-    async def on_call(e: dict, msg) -> None:
-        """Where a received call goes: the pool (which returns at once) or the mailbox."""
+    def on_call(e: dict, msg, letter: _Letter) -> None:
+        """Where an admitted call goes: the pool (which serves it on its own task) or the queue."""
         if pool is not None:
-            pooled_call(e, msg)
+            pooled_call(e, msg, letter)
         else:
-            await process_call(e, msg)
+            queue.put(lambda: process_call(e, msg, letter))
+
+    def on_cast(e: dict, letter: _Letter) -> None:
+        queue.put(lambda: process_cast(e, letter))
 
     # ack_durable acknowledges the source JetStream message (durable cast); None for a
     # non-durable core cast, which needs no ack. On escalation the poison cast is acked before
     # the crash, so it is not redelivered into a loop after the restart.
-    async def process_cast(e: dict, ack_durable: Optional[Callable[[], Any]] = None) -> None:
+    async def process_cast(e: dict, letter: _Letter, ack_durable: Optional[Callable[[], Any]] = None) -> None:
         nonlocal state
-        start = stats.begin()
         ran = False
         try:
             async with lock:
-                stats.started()
+                mailbox.started()
                 ran = True
                 ctx.trace = _or_new_trace(e.get("trace") or "")
                 ctx.msg_id = e.get("id") or ""
@@ -1450,44 +1756,36 @@ async def start(defn: ThrallDef) -> None:
                         ctx.log.error("cast handler failed", op=e.get("op"), err=str(ex))
         finally:
             if ran:
-                stats.end(start)
-            else:
-                stats.abandon()
+                mailbox.finish(letter)
+            else:  # cancelled while it waited for the lock
+                mailbox.release(letter)
 
-    tasks: list[asyncio.Task] = []
+    async def durable_cast(e: dict, ack_durable: Optional[Callable[[], Any]] = None) -> None:
+        # A durable cast is fetched by its consumer one at a time, which bounds it; it is accounted
+        # in the mailbox without the admission check.
+        await process_cast(e, mailbox.enter(), ack_durable)
+
+    tasks: list[asyncio.Task] = [asyncio.create_task(queue.run())]
     inbound: list = []  # the core subscriptions messages are read from; a drain closes them first
 
     if durable:
-        # Durable: call/info over core (synchronous), cast via a durable JetStream consumer.
-        call_sub = await nc.subscribe(_sub_call(app, name))
+        # Durable: call/info over core, cast via a durable JetStream consumer.
+        call_sub = await _subscribe_mailbox(nc, _sub_call(app, name), mailbox)
         info_sub = await nc.subscribe(_sub_info(app, name))
         inbound += [call_sub, info_sub]
-
-        async def call_loop() -> None:
-            async for msg in call_sub.messages:
-                await on_call(_decode(msg.data), msg)
 
         async def info_loop() -> None:
             async for _msg in info_sub.messages:
                 pass  # TODO handle_info
 
-        tasks += [asyncio.create_task(c()) for c in (call_loop, info_loop)]
-        tasks.append(asyncio.create_task(_cast_pull_loop(nc, app, name, stop, process_cast)))
+        tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast)))
+        tasks.append(asyncio.create_task(info_loop()))
+        tasks.append(asyncio.create_task(_cast_pull_loop(nc, app, name, stop, durable_cast)))
     else:
         # Non-durable: a single wildcard subscription (call/cast/info) -> FIFO.
-        data_sub = await nc.subscribe(_sub_data(app, name))
+        data_sub = await _subscribe_mailbox(nc, _sub_data(app, name), mailbox)
         inbound.append(data_sub)
-
-        async def data_loop() -> None:
-            async for msg in data_sub.messages:
-                verb = msg.subject.rsplit(".", 1)[1]
-                e = _decode(msg.data)
-                if verb == "call":
-                    await on_call(e, msg)
-                elif verb == "cast":
-                    await process_cast(e)
-
-        tasks.append(asyncio.create_task(data_loop()))
+        tasks.append(asyncio.create_task(_read_mailbox(data_sub, mailbox, log, on_call, on_cast)))
 
     # ctl: controlled shutdown from the lord (drain / shutdown)
     ctl_sub = await nc.subscribe(_sub_ctl(name))
@@ -1496,13 +1794,16 @@ async def start(defn: ThrallDef) -> None:
         async for msg in ctl_sub.messages:
             e = _decode(msg.data)
             if e.get("op") in ("drain", "shutdown"):
-                # Stop reading first, as the Go SDK does: with the subscriptions closed nothing new
-                # is taken (a caller is told at once that nobody is listening, instead of waiting
-                # for a reply that will not come). Then finish what was already taken - the pooled
-                # calls that are running or waiting for a slot, then the handler holding the
-                # mailbox - and flush the replies before the connection goes.
+                # Stop reading first, as the Go SDK does: with the mailbox closed and the
+                # subscriptions gone nothing new is taken (a caller is told at once that nobody is
+                # listening, instead of waiting for a reply that will not come). Then finish all the
+                # mailbox admitted - the queued messages, the pooled calls that are running or
+                # waiting for a slot, then the handler holding the lock - and flush the replies
+                # before the connection goes.
+                mailbox.close()
                 for sub in inbound:
                     await sub.unsubscribe()
+                await queue.join()
                 if pool is not None:
                     await pool.drain()
                 async with lock:
@@ -1515,7 +1816,7 @@ async def start(defn: ThrallDef) -> None:
     async def heartbeat() -> None:
         interval = _heartbeat_interval()  # lord-configured interval (default 2.0s)
         while not stop.is_set():
-            await _publish_heartbeat(nc, name, stats, describe)
+            await _publish_heartbeat(nc, name, mailbox, describe)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=interval)
             except asyncio.TimeoutError:
@@ -1862,17 +2163,18 @@ def _fsm_describe(defn: "FSM") -> dict:
 class _Machine:
     """Serialized state-machine core, independent of NATS (so it is unit-testable). All state
     mutation happens under one asyncio lock, so events never interleave; a state timeout is
-    delivered as an event into the same lock via a generation-guarded timer."""
+    delivered as an event into the same lock via a generation-guarded timer. The machine's mailbox
+    accounts for every event from the moment it is admitted until it has been handled."""
 
-    def __init__(self, defn: FSM, ctx: "Ctx", data: Any, log: Any):
+    def __init__(self, defn: FSM, ctx: "Ctx", data: Any, log: Any, mailbox: Optional[_Mailbox] = None):
         self.defn = defn
         self.ctx = ctx
         self.log = log
         self.cur = defn.initial
         self.data = data
+        self.mailbox = mailbox if mailbox is not None else _Mailbox(_MailboxLimits(), log)
         self._lock = asyncio.Lock()
-        self._stats = _MailboxStats()
-        self._gate = _DeadlineGate(self._stats, log)  # turns away calls whose caller stopped waiting
+        self._gate = _DeadlineGate(self.mailbox, log)  # turns away calls whose caller stopped waiting
         self._timeout_gen = 0
         self._timer = None
 
@@ -1880,11 +2182,15 @@ class _Machine:
         return self.cur
 
     def snapshot(self) -> dict:
-        return self._stats.snapshot()
+        return self.mailbox.snapshot()
 
-    async def send(self, ev: Event, req=None, respond=None, gen=None) -> None:
-        start = self._stats.begin()
-        expired = None
+    async def send(self, ev: Event, req=None, respond=None, letter: Optional[_Letter] = None,
+                   gen=None) -> None:
+        """Handle one event. letter is the event as the mailbox admitted it; an event that did not
+        come through admission (a state timeout, the machine's own) is entered into the mailbox
+        here, since nothing may refuse it."""
+        if letter is None:
+            letter = self.mailbox.enter()
         ran = False
         try:
             async with self._lock:
@@ -1893,16 +2199,16 @@ class _Machine:
                     if expired is not None:
                         respond(expired)  # a call whose caller has given up never becomes an event
                         return
-                self._stats.started()
+                self.mailbox.started()
                 ran = True
                 if gen is not None and gen != self._timeout_gen:
                     return  # superseded timeout
                 await self._dispatch(ev, req, respond)
         finally:
             if ran:
-                self._stats.end(start)
-            elif expired is None:  # a dropped call is already accounted; this one was cancelled
-                self._stats.abandon()
+                self.mailbox.finish(letter)
+            else:  # dropped past its deadline, or cancelled while it waited for the lock
+                self.mailbox.release(letter)
 
     async def _dispatch(self, ev: Event, req, respond) -> None:
         self.ctx.trace = _or_new_trace("" if ev.kind == "timeout" else ((req or {}).get("trace") or ""))
@@ -1972,7 +2278,7 @@ class _Machine:
         loop = asyncio.get_running_loop()
         self._timer = loop.call_later(
             to.after,
-            lambda: asyncio.create_task(self.send(Event(op=op, payload={}, kind="timeout"), None, None, gen)),
+            lambda: asyncio.create_task(self.send(Event(op=op, payload={}, kind="timeout"), gen=gen)),
         )
 
     def arm_initial(self):
@@ -1984,6 +2290,13 @@ class _Machine:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+
+    async def quiesce(self) -> None:
+        """Disarm the state timeout and return once the event being handled, if any, is done: from
+        here on the machine's state and data stay as they are."""
+        self.stop()
+        async with self._lock:
+            pass
 
 
 async def start_fsm(defn: FSM) -> None:
@@ -2004,52 +2317,56 @@ async def start_fsm(defn: FSM) -> None:
     ca = os.environ.get("AETHER_NATS_CA")
     nkey_seed = os.environ.get("AETHER_NATS_NKEY_SEED")
 
-    nc = await nats.connect(url, **_connect_kwargs(name, ca, nkey_seed))
-    ctx = Ctx(nats=nc, name=name, app=app, log=new_logger(component="thrall", app=app, name=name), singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
+    log = new_logger(component="thrall", app=app, name=name)
+    mailbox = _Mailbox(_MailboxLimits.from_env(), log)
+    nc = await nats.connect(url, **_connect_kwargs(name, ca, nkey_seed, _nats_error_cb(mailbox)))
+    ctx = Ctx(nats=nc, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
     data = await _maybe(defn.init(ctx))
-    m = _Machine(defn, ctx, data, ctx.log)
+    m = _Machine(defn, ctx, data, log, mailbox)
     m.arm_initial()
 
     stop = asyncio.Event()
+    queue = _MailboxQueue(mailbox, log)  # the admitted events, in arrival order, for the machine
 
-    async def on_call(e: dict, msg) -> None:
+    async def handle_call(e: dict, msg, letter: _Letter) -> None:
         box: dict = {}
-        await m.send(Event(op=e.get("op"), payload=e.get("payload"), kind="call"), e, lambda reply: box.__setitem__("r", reply))
+        await m.send(Event(op=e.get("op"), payload=e.get("payload"), kind="call"), e,
+                     lambda reply: box.__setitem__("r", reply), letter)
         if "r" in box:
             await msg.respond(_encode(box["r"]))
 
-    async def on_cast(e: dict) -> None:
-        await m.send(Event(op=e.get("op"), payload=e.get("payload"), kind="cast"), e, None)
+    async def handle_cast(e: dict, letter: _Letter) -> None:
+        await m.send(Event(op=e.get("op"), payload=e.get("payload"), kind="cast"), e, None, letter)
 
-    tasks: list[asyncio.Task] = []
+    def on_call(e: dict, msg, letter: _Letter) -> None:
+        queue.put(lambda: handle_call(e, msg, letter))
+
+    def on_cast(e: dict, letter: _Letter) -> None:
+        queue.put(lambda: handle_cast(e, letter))
+
+    async def durable_cast(e: dict, ack_durable: Optional[Callable[[], Any]] = None) -> None:
+        # Fetched by its consumer one at a time, which bounds it: accounted without the admission check.
+        await handle_cast(e, mailbox.enter())
+
+    tasks: list[asyncio.Task] = [asyncio.create_task(queue.run())]
+    inbound: list = []  # the core subscriptions events are read from; a drain closes them first
 
     if durable:
-        call_sub = await nc.subscribe(_sub_call(app, name))
+        call_sub = await _subscribe_mailbox(nc, _sub_call(app, name), mailbox)
         info_sub = await nc.subscribe(_sub_info(app, name))
-
-        async def call_loop() -> None:
-            async for msg in call_sub.messages:
-                await on_call(_decode(msg.data), msg)
+        inbound += [call_sub, info_sub]
 
         async def info_loop() -> None:
             async for _msg in info_sub.messages:
                 pass  # info is out-of-band; not an FSM event yet
 
-        tasks += [asyncio.create_task(c()) for c in (call_loop, info_loop)]
-        tasks.append(asyncio.create_task(_cast_pull_loop(nc, app, name, stop, on_cast)))
+        tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast)))
+        tasks.append(asyncio.create_task(info_loop()))
+        tasks.append(asyncio.create_task(_cast_pull_loop(nc, app, name, stop, durable_cast)))
     else:
-        data_sub = await nc.subscribe(_sub_data(app, name))
-
-        async def data_loop() -> None:
-            async for msg in data_sub.messages:
-                verb = msg.subject.rsplit(".", 1)[1]
-                e = _decode(msg.data)
-                if verb == "call":
-                    await on_call(e, msg)
-                elif verb == "cast":
-                    await on_cast(e)
-
-        tasks.append(asyncio.create_task(data_loop()))
+        data_sub = await _subscribe_mailbox(nc, _sub_data(app, name), mailbox)
+        inbound.append(data_sub)
+        tasks.append(asyncio.create_task(_read_mailbox(data_sub, mailbox, log, on_call, on_cast)))
 
     ctl_sub = await nc.subscribe(_sub_ctl(name))
 
@@ -2057,7 +2374,13 @@ async def start_fsm(defn: FSM) -> None:
         async for msg in ctl_sub.messages:
             e = _decode(msg.data)
             if e.get("op") in ("drain", "shutdown"):
-                m.stop()
+                # As start does: stop taking events in, handle every event already admitted, then
+                # let the machine settle before terminate sees its final state.
+                mailbox.close()
+                for sub in inbound:
+                    await sub.unsubscribe()
+                await queue.join()
+                await m.quiesce()
                 if defn.terminate:
                     defn.terminate(e.get("op"), m.state(), m.data)
                 stop.set()
@@ -2122,32 +2445,37 @@ def def_event(name, handlers, terminate=None, version="") -> EventManager:
 class _EventBus:
     """Serialized fan-out core, independent of NATS (so it is unit-testable). All handler state
     mutation happens under one asyncio lock, so events never interleave and each handler keeps its
-    state to itself."""
+    state to itself. The bus's mailbox accounts for every event from the moment it is admitted until
+    every handler has seen it."""
 
-    def __init__(self, defn: EventManager, ctx: "Ctx", states: dict, log: Any):
+    def __init__(self, defn: EventManager, ctx: "Ctx", states: dict, log: Any,
+                 mailbox: Optional[_Mailbox] = None):
         self.defn = defn
         self.ctx = ctx
         self.log = log
         self.states = states  # name -> state
+        self.mailbox = mailbox if mailbox is not None else _Mailbox(_MailboxLimits(), log)
         self._lock = asyncio.Lock()
-        self._stats = _MailboxStats()
 
     def snapshot(self) -> dict:
-        return self._stats.snapshot()
+        return self.mailbox.snapshot()
 
-    async def send(self, ev: Event, trace: str = "") -> None:
-        start = self._stats.begin()
+    async def send(self, ev: Event, trace: str = "", letter: Optional[_Letter] = None) -> None:
+        """Dispatch one event to every handler. letter is the event as the mailbox admitted it; one
+        sent without admission is entered into the mailbox here."""
+        if letter is None:
+            letter = self.mailbox.enter()
         ran = False
         try:
             async with self._lock:
-                self._stats.started()
+                self.mailbox.started()
                 ran = True
                 await self._dispatch(ev, trace)
         finally:
             if ran:
-                self._stats.end(start)
-            else:
-                self._stats.abandon()
+                self.mailbox.finish(letter)
+            else:  # cancelled while it waited for the lock
+                self.mailbox.release(letter)
 
     async def _dispatch(self, ev: Event, trace: str) -> None:
         self.ctx.trace = _or_new_trace(trace or "")
@@ -2178,51 +2506,59 @@ async def start_event(defn: EventManager) -> None:
     ca = os.environ.get("AETHER_NATS_CA")
     nkey_seed = os.environ.get("AETHER_NATS_NKEY_SEED")
 
-    nc = await nats.connect(url, **_connect_kwargs(name, ca, nkey_seed))
-    ctx = Ctx(nats=nc, name=name, app=app, log=new_logger(component="thrall", app=app, name=name), singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
+    log = new_logger(component="thrall", app=app, name=name)
+    mailbox = _Mailbox(_MailboxLimits.from_env(), log)
+    nc = await nats.connect(url, **_connect_kwargs(name, ca, nkey_seed, _nats_error_cb(mailbox)))
+    ctx = Ctx(nats=nc, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
     states: dict = {}
     for hname, h in defn.handlers.items():
         states[hname] = await _maybe(h.init(ctx)) if h.init is not None else None
-    bus = _EventBus(defn, ctx, states, ctx.log)
+    bus = _EventBus(defn, ctx, states, log, mailbox)
 
     stop = asyncio.Event()
+    queue = _MailboxQueue(mailbox, log)  # the admitted events, in arrival order, for the handlers
 
-    async def on_cast(e: dict) -> None:
-        await bus.send(Event(op=e.get("op"), payload=e.get("payload"), kind="cast"), (e or {}).get("trace") or "")
+    def on_cast(e: dict, letter: _Letter) -> None:
+        queue.put(lambda: bus.send(Event(op=e.get("op"), payload=e.get("payload"), kind="cast"),
+                                   e.get("trace") or "", letter))
 
-    async def on_call(e: dict, msg) -> None:
-        # v1 events are async: answer a call with an error rather than a silent timeout.
-        await msg.respond(_encode(_err_reply(e, "events_async", "event manager is async: use cast, not call")))
+    async def refuse_call(e: dict, msg, letter: _Letter) -> None:
+        # v1 events are async: a call is answered with an error rather than a silent timeout. It
+        # runs no handler, so it leaves the mailbox without counting as processed.
+        try:
+            await msg.respond(_encode(_err_reply(e, "events_async", "event manager is async: use cast, not call")))
+        finally:
+            mailbox.release(letter)
 
-    tasks: list[asyncio.Task] = []
+    def on_call(e: dict, msg, letter: _Letter) -> None:
+        # Admitted like any message (a full mailbox answers "overloaded" instead) and answered when
+        # its turn comes, as the Go and TS SDKs do.
+        queue.put(lambda: refuse_call(e, msg, letter))
+
+    async def durable_cast(e: dict, ack_durable: Optional[Callable[[], Any]] = None) -> None:
+        # Fetched by its consumer one at a time, which bounds it: accounted without the admission check.
+        await bus.send(Event(op=e.get("op"), payload=e.get("payload"), kind="cast"), e.get("trace") or "",
+                       mailbox.enter())
+
+    tasks: list[asyncio.Task] = [asyncio.create_task(queue.run())]
+    inbound: list = []  # the core subscriptions events are read from; a drain closes them first
 
     if durable:
-        call_sub = await nc.subscribe(_sub_call(app, name))
+        call_sub = await _subscribe_mailbox(nc, _sub_call(app, name), mailbox)
         info_sub = await nc.subscribe(_sub_info(app, name))
-
-        async def call_loop() -> None:
-            async for msg in call_sub.messages:
-                await on_call(_decode(msg.data), msg)
+        inbound += [call_sub, info_sub]
 
         async def info_loop() -> None:
             async for _msg in info_sub.messages:
                 pass  # info is out-of-band; not an event yet
 
-        tasks += [asyncio.create_task(c()) for c in (call_loop, info_loop)]
-        tasks.append(asyncio.create_task(_cast_pull_loop(nc, app, name, stop, on_cast)))
+        tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast)))
+        tasks.append(asyncio.create_task(info_loop()))
+        tasks.append(asyncio.create_task(_cast_pull_loop(nc, app, name, stop, durable_cast)))
     else:
-        data_sub = await nc.subscribe(_sub_data(app, name))
-
-        async def data_loop() -> None:
-            async for msg in data_sub.messages:
-                verb = msg.subject.rsplit(".", 1)[1]
-                e = _decode(msg.data)
-                if verb == "call":
-                    await on_call(e, msg)
-                elif verb == "cast":
-                    await on_cast(e)
-
-        tasks.append(asyncio.create_task(data_loop()))
+        data_sub = await _subscribe_mailbox(nc, _sub_data(app, name), mailbox)
+        inbound.append(data_sub)
+        tasks.append(asyncio.create_task(_read_mailbox(data_sub, mailbox, log, on_call, on_cast)))
 
     ctl_sub = await nc.subscribe(_sub_ctl(name))
 
@@ -2230,6 +2566,12 @@ async def start_event(defn: EventManager) -> None:
         async for msg in ctl_sub.messages:
             e = _decode(msg.data)
             if e.get("op") in ("drain", "shutdown"):
+                # As start does: stop taking events in and let every handler see each event already
+                # admitted before terminate.
+                mailbox.close()
+                for sub in inbound:
+                    await sub.unsubscribe()
+                await queue.join()
                 if defn.terminate:
                     defn.terminate(e.get("op"))
                 stop.set()
@@ -2445,9 +2787,8 @@ async def start_edge(defn: EdgeDef) -> None:
 
     run_task = asyncio.create_task(run_wrapper())
 
-    # An edge has no mailbox, so it reports zero self-metrics on each heartbeat - the shape the lord's
-    # reaper expects (the never-advanced stats snapshot is all zeros).
-    stats = _MailboxStats()
+    # An edge has no mailbox, so it reports zero self-metrics on each heartbeat.
+    stats = _NoMailbox()
 
     ctl_sub = await nc.subscribe(_sub_ctl(name))
 

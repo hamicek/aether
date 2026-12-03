@@ -281,12 +281,12 @@ class DeadlineTest(unittest.TestCase):
     def test_gate_drops_logs_and_counts_apart_from_processed(self):
         lines = []
         log = aether.Logger(base={"component": "test"}, level=10, fmt="json", write=lines.append)
-        stats = aether._MailboxStats()
+        mailbox = aether._Mailbox(aether._MailboxLimits(max=10, max_bytes=1000), log)
         with _env("AETHER_DEADLINE_SKEW_MS", None):
-            gate = aether._DeadlineGate(stats, log)
+            gate = aether._DeadlineGate(mailbox, log)
         now = int(time.time() * 1000)
 
-        stats.begin()
+        letter = mailbox.admit(100)
         self.assertIsNone(gate.drop({"v": 1, "id": "c-1", "kind": "call", "op": "write", "deadline": now + 1000}))
         self.assertEqual(lines, [])
 
@@ -297,8 +297,9 @@ class DeadlineTest(unittest.TestCase):
         self.assertIn("dropping expired call", logged["msg"])
         self.assertEqual((logged["op"], logged["trace"]), ("write", "t-77"))
         self.assertGreaterEqual(logged["overdue_ms"], 1000)
-        self.assertEqual(stats.snapshot(), {"mailbox_depth": 0, "mailbox_latency_ms": 0.0, "processed_total": 0,
-                                            "expired_total": 1})
+        mailbox.release(letter)  # the gate only counts a dropped call; its caller lets it go
+        self.assertEqual(mailbox.snapshot(), {"mailbox_depth": 0, "mailbox_latency_ms": 0.0, "processed_total": 0,
+                                              "expired_total": 1, "mailbox_max": 10})
 
 
 def _open_door(ev, attempts, _ctx):

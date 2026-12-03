@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import resource
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "sdk", "python"))
@@ -10,7 +11,7 @@ import aether  # noqa: E402
 
 
 def init(_ctx):
-    return {"balance": 3, "writes": 0}
+    return {"balance": 3, "writes": 0, "ticks": 0}
 
 
 def balance(_payload, state, _ctx):
@@ -59,10 +60,28 @@ async def relay(payload, state, ctx):
         return {"ok": False, "typed": False, "text": str(err)}, state
 
 
+def tick(_payload, state, _ctx):
+    return {**state, "ticks": state["ticks"] + 1}
+
+
+def ticks(_payload, state, _ctx):
+    return {"ticks": state["ticks"]}, state
+
+
+def mem(_payload, state, _ctx):
+    # The standard library has no portable reading of the current resident set, so the peer reports
+    # its peak, which bounds the current one: what a memory test wants to hold under a limit anyway.
+    # ru_maxrss is in bytes on macOS and in kilobytes on Linux.
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return {"rss_bytes": peak if sys.platform == "darwin" else peak * 1024}, state
+
+
 if __name__ == "__main__":
     aether.run(aether.def_thrall(
         name="",  # taken from AETHER_NAME
         init=init,
         handle_call={"balance": balance, "withdraw": withdraw, "broken": broken, "hold": hold,
-                     "write": write, "writes": writes, "bulk": bulk, "relay": relay},
+                     "write": write, "writes": writes, "bulk": bulk, "relay": relay,
+                     "ticks": ticks, "mem": mem},
+        handle_cast={"tick": tick},
     ))

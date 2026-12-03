@@ -130,13 +130,38 @@ class WireParity(unittest.TestCase):
     def test_heartbeat_metrics_payload_matches_the_contract(self):
         # A thrall that never dropped a call reports the payload it always did (no expired_total
         # key); one that did reports the count.
-        stats = aether._MailboxStats()
-        self.assertEqual(list(stats.snapshot()), ["mailbox_depth", "mailbox_latency_ms", "processed_total"])
+        mailbox = aether._Mailbox(aether._MailboxLimits(max=100), aether.Logger(write=lambda _line: None))
+        self.assertEqual(list(mailbox.snapshot()), ["mailbox_depth", "mailbox_latency_ms", "processed_total",
+                                                    "mailbox_max"])
         for _ in range(2):
-            stats.begin()
-            stats.drop()
-        self.assertEqual(stats.snapshot(), {"mailbox_depth": 0, "mailbox_latency_ms": 0.0,
-                                            "processed_total": 0, "expired_total": 2})
+            letter = mailbox.admit(10)
+            mailbox.expired()
+            mailbox.release(letter)
+        self.assertEqual(mailbox.snapshot(), {"mailbox_depth": 0, "mailbox_latency_ms": 0.0,
+                                              "processed_total": 0, "expired_total": 2, "mailbox_max": 100})
+        # An edge has no mailbox: zero samples and no limit.
+        self.assertEqual(aether._NoMailbox().snapshot(), {"mailbox_depth": 0, "mailbox_latency_ms": 0.0,
+                                                          "processed_total": 0})
+
+    def test_overloaded_mailbox_reports_the_contract_fields_in_order(self):
+        # The hb_overload fixture is what the Go SDK reports for a thrall at its limit; the Python
+        # mailbox reports the same fields in the same order (poison_total arrives with the durable
+        # poison handling).
+        mailbox = aether._Mailbox(aether._MailboxLimits(max=100), aether.Logger(write=lambda _line: None))
+        letters = [mailbox.admit(1) for _ in range(100)]
+        self.assertIsNone(mailbox.admit(1))
+        for _ in range(7):
+            mailbox.refuse_call()
+        for _ in range(12):
+            mailbox.drop_cast()
+        mailbox.nats_dropped = 3  # counted from the library's errors, which a unit test does not raise
+        mailbox.processed, mailbox.last_ms = 900, 2.5
+        want = json.loads(golden("hb_overload"))["payload"]
+        del want["poison_total"]
+        got = mailbox.snapshot()
+        self.assertEqual(list(got), list(want))
+        self.assertEqual(got, want)
+        self.assertEqual(len(letters), 100)
 
     def test_describe_dict_omits_empty_fields(self):
         # Empty fields are dropped to match the Go omitempty wire form.
