@@ -64,8 +64,9 @@ func positiveFromEnv(key string, bitSize int) (int64, bool) {
 // mailboxStats collects the thrall's self-metrics reported on each heartbeat, apart from what the
 // mailbox itself knows (its depth): how many messages have a handler running right now (running),
 // how long the most recent one took from its admission (latency), how many have been processed in
-// total, how many calls were dropped unexecuted because their deadline had passed, and how many
-// messages the mailbox turned away because it was full.
+// total, how many calls were dropped unexecuted because their deadline had passed, how many
+// messages the mailbox turned away because it was full, and how many durable casts were given up as
+// poison (see deliveries.go).
 //
 // A handled message is accounted with started when its turn comes and its handler is about to run,
 // and end when the handler has returned. A call dropped before its turn is accounted with expire
@@ -77,6 +78,7 @@ type mailboxStats struct {
 	panics     atomic.Uint64 // handler crashes contained by a web thrall
 	overloaded atomic.Uint64 // calls refused because the mailbox was full
 	dropped    atomic.Uint64 // casts dropped because the mailbox was full
+	poison     atomic.Uint64 // durable casts given up as poison
 	lastNs     atomic.Int64  // duration of the most recent message, from admission to handled, in ns
 }
 
@@ -109,6 +111,7 @@ func (s *mailboxStats) snapshot() wire.HeartbeatMetrics {
 		PanicsTotal:      s.panics.Load(),
 		OverloadedTotal:  s.overloaded.Load(),
 		DroppedTotal:     s.dropped.Load(),
+		PoisonTotal:      s.poison.Load(),
 	}
 }
 

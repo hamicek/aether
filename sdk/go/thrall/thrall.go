@@ -429,7 +429,8 @@ func run[S any](def Def[S], how dispatch) error {
 		if p := guard(func() { next, herr = h(e.Payload, state, ctx) }); p != nil {
 			// Nobody waits for a cast, so there is no one to answer; the thrall crashes as it
 			// would have. The cast is deliberately not acked: a panic is a bug, not a decision
-			// about this message, so a durable cast stays at-least-once and is redelivered.
+			// about this message, so a durable cast stays at-least-once and is redelivered (the
+			// delivery ledger has recorded this start, so a cast that keeps panicking is given up).
 			lastErr.set(p.reason())
 			logPanic(log, "cast handler panicked - self-terminating for restart", e.Op, ctx.Trace, p)
 			dyingBreath()
@@ -614,7 +615,8 @@ const (
 
 // consumeDurableCast reads casts from a durable JetStream consumer with explicit ack.
 // While the thrall is down, casts accumulate in the stream (the lord created it) and are
-// drained on its return. At-least-once -> handlers must be idempotent.
+// drained on its return. At-least-once -> handlers must be idempotent. A cast whose handler keeps
+// taking the process down is given up as poison after max_deliver handler starts (deliveries.go).
 //
 // The consumer fetches only into the room the mailbox has: each cast of a batch is held in the
 // mailbox from the moment it is fetched until processCast has handled it, so it counts toward the
@@ -646,7 +648,7 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 		}
 	}
 
-	var batch durableBatch
+	batch := durableBatch{ledger: openDeliveryLedger(js, app, name, maxDeliverFromEnv(), mb.stats, log)}
 	stopReporting := batch.reportProgress(consumerAckWait(sub, log)/3, log)
 	defer stopReporting()
 
@@ -713,7 +715,8 @@ func consumerAckWait(sub *nats.Subscription, log *slog.Logger) time.Duration {
 // the consumer's goroutine handles it; the progress reporter reads which of its casts are still
 // unacknowledged, under mu.
 type durableBatch struct {
-	letters []*letter // the casts' places in the mailbox, in delivery order; reused across batches
+	letters []*letter       // the casts' places in the mailbox, in delivery order; reused across batches
+	ledger  *deliveryLedger // counts the handler starts of redelivered casts (see deliveries.go)
 
 	mu      sync.Mutex
 	unacked []*nats.Msg // fetched and not yet acknowledged, in delivery order
@@ -723,6 +726,11 @@ type durableBatch struct {
 // a time in delivery order, releasing each one's place and acknowledging it once its handler has
 // finished. On escalation processCast acks (synchronously) before it crashes, so the poison cast
 // is not redelivered.
+//
+// The delivery ledger has its say when a cast's turn comes, not when the batch is fetched: a
+// redelivered cast is counted just before its handler starts, and a cast that has used up its
+// handler starts is given up instead of handled. The count is cleared once the handler finishes,
+// before the ack - on escalation too, as the process does not outlive that ack.
 //
 // A drain does not wait for the rest of the batch: with a backlog that is up to durableBatchSize
 // handlers, far past the lord's grace period. The cast in hand is finished and acknowledged; the
@@ -747,9 +755,18 @@ func (b *durableBatch) handle(msgs []*nats.Msg, mb *mailbox, stop <-chan struct{
 			return false
 		}
 		l := b.letters[i]
-		processCast(l, func() { b.acked(m); _ = m.AckSync() })
+		turn := b.ledger.begin(m)
+		if turn.poison {
+			b.acked(m) // no progress report may follow the termination
+			b.ledger.giveUp(m, l.data, &turn)
+			l.done()
+			b.letters[i] = nil
+			continue
+		}
+		processCast(l, func() { b.ledger.finish(&turn); b.acked(m); _ = m.AckSync() })
 		l.done()
 		b.letters[i] = nil
+		b.ledger.finish(&turn)
 		b.acked(m)
 		_ = m.Ack() // only after the handler, in arrival order -> FIFO
 	}

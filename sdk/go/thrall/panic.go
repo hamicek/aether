@@ -19,7 +19,8 @@ import (
 //     and (for Start; a state machine reports no last error) the reason reaches the lord as the
 //     thrall's last error. A durable cast that panics is
 //     not acknowledged - unlike an Escalate, where the handler decided about that message, a panic
-//     says nothing about it, so it stays at-least-once and is redelivered.
+//     says nothing about it, so it stays at-least-once and is redelivered - until it has had
+//     max_deliver handler starts and the delivery ledger gives it up as poison (deliveries.go).
 //   - A web thrall (StartWeb) survives. Its requests are independent, and a gateway that dies
 //     takes every user's request down with the one that hit the bug. The request that panicked is
 //     answered with a 500, the panic is logged and counted, and the thrall keeps serving.
