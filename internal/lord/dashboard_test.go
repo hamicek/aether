@@ -71,6 +71,42 @@ func TestTreeSnapshotReflectsChildren(t *testing.T) {
 	}
 }
 
+// TestTreeSnapshotCarriesMailboxAlerts proves the dashboard's tree reaches the mailbox limit and
+// what the mailbox turned away, so the page can draw depth/limit and its warning tiles.
+func TestTreeSnapshotCarriesMailboxAlerts(t *testing.T) {
+	l := newDashboardLord()
+	recordOverload(l)
+
+	var m thrallMetricSnapshot
+	for _, th := range l.treeSnapshot().Thralls {
+		if th.Name == "counter" {
+			m = th.Metrics
+		}
+	}
+	if m.MailboxDepth != 100 || m.MailboxMax != 100 {
+		t.Errorf("mailbox = %d/%d, want 100/100", m.MailboxDepth, m.MailboxMax)
+	}
+	if m.Overloaded != 7 || m.Dropped != 12 || m.NatsDropped != 3 || m.Poison != 1 {
+		t.Errorf("alerts = refused %d dropped %d nats %d poison %d, want 7 12 3 1",
+			m.Overloaded, m.Dropped, m.NatsDropped, m.Poison)
+	}
+	if m.DurableBacklog != 120 || m.DurableAckPending != 128 || m.DurableRedelivered != 2 {
+		t.Errorf("durable = %d %d %d, want 120 128 2", m.DurableBacklog, m.DurableAckPending, m.DurableRedelivered)
+	}
+
+	// The page reads these keys; pin their names on the wire.
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, key := range []string{`"mailbox_max":100`, `"overloaded":7`, `"dropped":12`, `"nats_dropped":3`,
+		`"poison":1`, `"durable_ack_pending":128`, `"durable_redelivered":2`} {
+		if !strings.Contains(string(data), key) {
+			t.Errorf("tree metrics JSON lacks %s: %s", key, data)
+		}
+	}
+}
+
 func TestTreeHandlerServesJSON(t *testing.T) {
 	l := newDashboardLord()
 	rec := httptest.NewRecorder()

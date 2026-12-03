@@ -104,10 +104,15 @@ type thrallMetricSnapshot struct {
 	MailboxDepth   int     `json:"mailbox_depth"`
 	MailboxLatMs   float64 `json:"mailbox_latency_ms"`
 	Processed      uint64  `json:"processed"`
-	Expired        uint64  `json:"expired"`   // calls dropped unexecuted past their deadline
-	InFlight       int     `json:"in_flight"` // handlers running now; mailbox_depth - in_flight is waiting
-	Panics         uint64  `json:"panics"`    // handler crashes a web thrall contained
-	DurableBacklog float64 `json:"durable_backlog"`
+	Expired        uint64  `json:"expired"`      // calls dropped unexecuted past their deadline
+	InFlight       int     `json:"in_flight"`    // handlers running now; mailbox_depth - in_flight is waiting
+	Panics         uint64  `json:"panics"`       // handler crashes a web thrall contained
+	MailboxMax     int     `json:"mailbox_max"`  // message limit; zero for an SDK that reports none
+	Overloaded     uint64  `json:"overloaded"`   // calls refused because the mailbox was full
+	Dropped        uint64  `json:"dropped"`      // casts dropped because the mailbox was full
+	NatsDropped    uint64  `json:"nats_dropped"` // messages the NATS library discarded first
+	Poison         uint64  `json:"poison"`       // durable casts given up after max_deliver
+	DurableBacklog uint64  `json:"durable_backlog"`
 	// DurableAckPending and DurableRedelivered are the rest of the durable consumer's last sample
 	// (see durableState); zero for a thrall without a durable mailbox, like DurableBacklog.
 	DurableAckPending  int                  `json:"durable_ack_pending"`
@@ -212,7 +217,12 @@ func (lm *lordMetrics) snapshot() map[string]thrallMetricSnapshot {
 			s.Expired = r.expired
 			s.InFlight = r.inFlight
 			s.Panics = r.panics
-			s.DurableBacklog = float64(r.durable.backlog)
+			s.MailboxMax = r.mailbox.max
+			s.Overloaded = r.mailbox.overloaded
+			s.Dropped = r.mailbox.dropped
+			s.NatsDropped = r.mailbox.natsDropped
+			s.Poison = r.mailbox.poison
+			s.DurableBacklog = r.durable.backlog
 			s.DurableAckPending = r.durable.ackPending
 			s.DurableRedelivered = r.durable.redelivered
 			s.Restarts = r.restarts

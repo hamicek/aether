@@ -46,6 +46,23 @@ type ThrallHealth struct {
 	RSSBytes        int64   `json:"rss_bytes"`
 	CPUPercent      float64 `json:"cpu_percent"`
 
+	// The bounded mailbox and what it turned away, as the thrall's last heartbeat reported it.
+	// MailboxMax is its message limit, zero for an SDK that reports none (the depth then has no
+	// scale). The counters are cumulative since the thrall started: calls refused as overloaded,
+	// casts dropped, messages the NATS library discarded before the mailbox saw them, and durable
+	// casts given up as poison. The durable fields are the lord's last sample of a durable thrall's
+	// JetStream consumer: casts waiting in the stream, delivered and not yet acknowledged, and how
+	// many of those were delivered more than once. All optional, so a summary from an older lord and
+	// an older aggregator reading a newer one both stay compatible.
+	MailboxMax         int    `json:"mailbox_max,omitempty"`
+	Overloaded         uint64 `json:"overloaded,omitempty"`
+	Dropped            uint64 `json:"dropped,omitempty"`
+	NatsDropped        uint64 `json:"nats_dropped,omitempty"`
+	Poison             uint64 `json:"poison,omitempty"`
+	DurableBacklog     uint64 `json:"durable_backlog,omitempty"`
+	DurableAckPending  int    `json:"durable_ack_pending,omitempty"`
+	DurableRedelivered int    `json:"durable_redelivered,omitempty"`
+
 	// Self-description carried across the fleet: the thrall's self-declared version and the
 	// operations it answers (from its heartbeat), the reason of its most recent failure, and the
 	// deployment metadata the operator declared in the manifest. All optional.

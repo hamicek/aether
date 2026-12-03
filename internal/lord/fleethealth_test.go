@@ -84,6 +84,97 @@ func TestFleetHealthCarriesDescribe(t *testing.T) {
 	}
 }
 
+// recordOverload gives the dashboard lord's "counter" a mailbox that turned messages away and a
+// durable consumer sample, each figure distinct so a field copied from the wrong source shows.
+func recordOverload(l *Lord) {
+	l.metrics.recordHeartbeat("counter", wire.HeartbeatMetrics{
+		MailboxDepth: 100, MailboxMax: 100, ProcessedTotal: 10,
+		OverloadedTotal: 7, DroppedTotal: 12, NatsDroppedTotal: 3, PoisonTotal: 1,
+	})
+	l.metrics.recordDurable("counter", durableState{backlog: 120, ackPending: 128, redelivered: 2})
+}
+
+// fleetThrall returns the named thrall of a fleet summary, failing the test when it is missing.
+func fleetThrall(t *testing.T, h fleet.Health, name string) fleet.ThrallHealth {
+	t.Helper()
+	for _, th := range h.Thralls {
+		if th.Name == name {
+			return th
+		}
+	}
+	t.Fatalf("thrall %q missing from %+v", name, h.Thralls)
+	return fleet.ThrallHealth{}
+}
+
+// TestFleetHealthCarriesMailboxAndDurable proves the summary carries what a thrall's mailbox turned
+// away and its durable consumer, from the same state the registry and the dashboard read, so a
+// fleet-wide view shows an overloaded or poisoned thrall on another node.
+func TestFleetHealthCarriesMailboxAndDurable(t *testing.T) {
+	l := newDashboardLord()
+	recordOverload(l)
+	h := l.fleetHealth()
+
+	want := mailboxFigures{depth: 100, max: 100, refused: 7, dropped: 12, natsDropped: 3, poison: 1,
+		backlog: 120, ackPending: 128, redelivered: 2}
+	if got := mailboxFiguresOf(fleetThrall(t, h, "counter")); got != want {
+		t.Errorf("counter = %+v, want %+v", got, want)
+	}
+	// A thrall that has reported nothing reads as quiet, not as some other thrall's figures.
+	if got := mailboxFiguresOf(fleetThrall(t, h, "worker")); got != (mailboxFigures{}) {
+		t.Errorf("worker reported nothing but carries %+v", got)
+	}
+}
+
+// mailboxFigures is the mailbox and durable part of a fleet thrall line, comparable in one go.
+type mailboxFigures struct {
+	depth, max                            int
+	refused, dropped, natsDropped, poison uint64
+	backlog                               uint64
+	ackPending, redelivered               int
+}
+
+func mailboxFiguresOf(th fleet.ThrallHealth) mailboxFigures {
+	return mailboxFigures{
+		depth: th.MailboxDepth, max: th.MailboxMax,
+		refused: th.Overloaded, dropped: th.Dropped, natsDropped: th.NatsDropped, poison: th.Poison,
+		backlog: th.DurableBacklog, ackPending: th.DurableAckPending, redelivered: th.DurableRedelivered,
+	}
+}
+
+// TestFleetHealthJSONOmitsQuietMailbox proves the published payload names the mailbox figures of a
+// thrall that has them and leaves them out for a quiet one, so the summary of a quiet fleet is the
+// same bytes an aggregator from before the bounded mailbox already reads.
+func TestFleetHealthJSONOmitsQuietMailbox(t *testing.T) {
+	l := newDashboardLord()
+	recordOverload(l)
+
+	data, err := json.Marshal(l.fleetHealth())
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var payload struct {
+		Thralls []map[string]any `json:"thralls"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	byName := map[string]map[string]any{}
+	for _, th := range payload.Thralls {
+		byName[th["name"].(string)] = th
+	}
+
+	keys := []string{"mailbox_max", "overloaded", "dropped", "nats_dropped", "poison",
+		"durable_backlog", "durable_ack_pending", "durable_redelivered"}
+	for _, key := range keys {
+		if _, ok := byName["counter"][key]; !ok {
+			t.Errorf("counter payload lacks %s: %v", key, byName["counter"])
+		}
+		if v, ok := byName["worker"][key]; ok {
+			t.Errorf("quiet worker payload carries %s = %v, want it omitted", key, v)
+		}
+	}
+}
+
 // TestFleetHealthPublishes proves that with fleet_health on, the lord publishes its summary on the
 // fleet subject, carrying its identity.
 func TestFleetHealthPublishes(t *testing.T) {

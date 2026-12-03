@@ -32,6 +32,16 @@ func (l *Lord) fleetHealth() fleet.Health {
 			Processed:       t.Metrics.Processed,
 			RSSBytes:        t.Metrics.RSSBytes,
 			CPUPercent:      t.Metrics.CPUPercent,
+
+			MailboxMax:         t.Metrics.MailboxMax,
+			Overloaded:         t.Metrics.Overloaded,
+			Dropped:            t.Metrics.Dropped,
+			NatsDropped:        t.Metrics.NatsDropped,
+			Poison:             t.Metrics.Poison,
+			DurableBacklog:     t.Metrics.DurableBacklog,
+			DurableAckPending:  t.Metrics.DurableAckPending,
+			DurableRedelivered: t.Metrics.DurableRedelivered,
+
 			Metadata:        t.Metadata,
 			ExpectedVersion: t.ExpectedVersion,
 		}
