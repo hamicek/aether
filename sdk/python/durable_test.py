@@ -10,6 +10,7 @@ Run: uv run --with nats-py -m unittest durable_test   (from sdk/python)
 
 import asyncio
 import contextlib
+import io
 import json
 import os
 import random
@@ -19,9 +20,11 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import nats
-from nats.errors import TimeoutError as NatsTimeoutError
+from nats.aio.msg import Msg
+from nats.errors import ConnectionReconnectingError, TimeoutError as NatsTimeoutError
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, RetentionPolicy, StreamConfig
 
 import aether
@@ -29,6 +32,8 @@ import aether
 NATS_SERVER = shutil.which("nats-server")
 
 APP = "dur"
+MiB = 1024 * 1024
+LARGE = 10 * 1024  # the padding of a large cast: some 10 KiB on the wire
 
 
 def _logger(lines=None):
@@ -36,12 +41,43 @@ def _logger(lines=None):
                          write=(lines if lines is not None else []).append)
 
 
-def _mailbox(max=aether.DEFAULT_MAILBOX_MAX):
-    return aether._Mailbox(aether._MailboxLimits(max, aether.DEFAULT_MAILBOX_MAX_BYTES), _logger())
+def _mailbox(max=aether.DEFAULT_MAILBOX_MAX, max_bytes=aether.DEFAULT_MAILBOX_MAX_BYTES):
+    return aether._Mailbox(aether._MailboxLimits(max, max_bytes), _logger())
 
 
-def _cast(n):
-    return aether._encode({"v": 1, "kind": "cast", "op": "tick", "payload": {"n": n}})
+def _cast(n, pad=0):
+    payload = {"n": n, "pad": "x" * pad} if pad else {"n": n}
+    return aether._encode({"v": 1, "kind": "cast", "op": "tick", "payload": payload})
+
+
+class _WatchedMailbox(aether._Mailbox):
+    """A mailbox that counts how often a reader asked it for room and found none."""
+
+    def __init__(self, max_bytes):
+        super().__init__(aether._MailboxLimits(aether.DEFAULT_MAILBOX_MAX, max_bytes), _logger())
+        self.waits = 0
+
+    def vacancy(self, want, largest):
+        room, released = super().vacancy(want, largest)
+        if released is not None:
+            self.waits += 1
+        return room, released
+
+
+@contextlib.contextmanager
+def _failing(method, times, error=ConnectionReconnectingError):
+    """Make the first `times` calls of the nats-py message method fail as on a bus that is away."""
+    original = getattr(Msg, method)
+    left = [times]
+
+    async def flaky(msg, *args, **kwargs):
+        if left[0] > 0:
+            left[0] -= 1
+            raise error()
+        return await original(msg, *args, **kwargs)
+
+    with mock.patch.object(Msg, method, flaky):
+        yield
 
 
 @contextlib.contextmanager
@@ -128,14 +164,14 @@ class _JetStreamTest(unittest.IsolatedAsyncioTestCase):
         self.proc.wait()
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    async def _provision(self, name, casts=0):
+    async def _provision(self, name, casts=0, pad=0):
         """Create the durable mailbox the lord would (a WorkQueue stream over the cast subject) and
-        store casts 0..casts-1 in it."""
+        store casts 0..casts-1 in it, each padded with pad bytes."""
         await self.js.add_stream(StreamConfig(name=aether._stream(APP, name),
                                               subjects=[aether._sub_cast(APP, name)],
                                               retention=RetentionPolicy.WORK_QUEUE))
         for n in range(casts):
-            await self.js.publish(aether._sub_cast(APP, name), _cast(n))
+            await self.js.publish(aether._sub_cast(APP, name), _cast(n, pad))
 
     async def _create_consumer(self, name, ack_wait):
         """Create the thrall's durable consumer ahead of it, with an ack wait of the test's own; the
@@ -201,6 +237,93 @@ class DurableConsumerTest(_JetStreamTest):
         self.assertEqual(handled, list(range(total)), "after the pause everything is handled, in order")
         self.assertEqual(box.depth, 0)
         self.assertEqual(await self._stored("tight"), 0)
+
+    async def test_a_backlog_of_large_casts_stays_within_the_byte_limit(self):
+        # nats-py fetches by count; the consumer sizes a batch by the bytes too, at the size of the
+        # largest cast of its previous batch. The first batch, of a size not known yet, may overshoot.
+        total = 400
+        await self._provision("large", total, LARGE)
+        cast_size = max(len(_cast(n, LARGE)) for n in range(total))
+        box, handled, held = _mailbox(max_bytes=MiB), [], {}
+
+        async def sample(n):
+            held[n] = box.bytes  # a batch is entered whole before its first handler starts
+
+        task = self._consume("large", box, _recording(box, handled, sample))
+        try:
+            await _until(lambda: len(handled) == total)
+        finally:
+            box.close()
+            await asyncio.wait_for(task, timeout=5)
+
+        self.assertEqual(handled, list(range(total)))
+        after_first = max(held[n] for n in range(aether._DURABLE_BATCH, total))
+        self.assertLessEqual(after_first, MiB + cast_size, "past the first batch, the bytes stay within the limit")
+        self.assertEqual(await self._stored("large"), 0)
+
+    async def test_a_cast_larger_than_the_byte_limit_is_still_handled(self):
+        total = aether._DURABLE_BATCH + 20
+        await self._provision("huge", total, LARGE)
+        box, handled, held = _mailbox(max_bytes=4096), [], {}
+
+        async def sample(n):
+            held[n] = box.depth
+
+        task = self._consume("huge", box, _recording(box, handled, sample))
+        try:
+            await _until(lambda: len(handled) == total)
+        finally:
+            box.close()
+            await asyncio.wait_for(task, timeout=5)
+
+        self.assertEqual(handled, list(range(total)), "an empty mailbox takes one cast however large")
+        self.assertEqual({held[n] for n in range(aether._DURABLE_BATCH, total)}, {1}, "one at a time")
+        self.assertEqual(await self._stored("huge"), 0)
+
+    async def test_a_consumer_without_room_by_bytes_waits_for_a_release(self):
+        # A message held elsewhere (a call, say) leaves no room for another large cast, though the
+        # mailbox is far from its message limit: the consumer waits for a release, without spinning.
+        total = aether._DURABLE_BATCH + 50
+        await self._provision("wait", total, LARGE)
+        box, handled = _WatchedMailbox(max_bytes=MiB), []
+        filler = box.enter(MiB - 1000)
+
+        task = self._consume("wait", box, _recording(box, handled))
+        try:
+            await _until(lambda: len(handled) == aether._DURABLE_BATCH)  # the first batch, sized by count
+            await asyncio.sleep(0.5)
+            info = await self._consumer_info("wait")
+            self.assertEqual(len(handled), aether._DURABLE_BATCH, "nothing is fetched past the bytes left")
+            self.assertEqual(info.num_ack_pending, 0)
+            self.assertEqual(box.waits, 1, "it waits for a release instead of asking again and again")
+
+            box.release(filler)
+            await _until(lambda: len(handled) == total)
+        finally:
+            box.close()
+            await asyncio.wait_for(task, timeout=5)
+
+        self.assertEqual(handled, list(range(total)))
+        self.assertEqual(await self._stored("wait"), 0)
+
+    async def test_a_failed_ack_is_logged_and_the_cast_redelivered(self):
+        total = 3
+        await self._provision("flaky", total)
+        await self._create_consumer("flaky", ack_wait=1)
+        box, handled, lines = _mailbox(), [], []
+        with _failing("ack", times=1):
+            task = self._consume("flaky", box, _recording(box, handled), lines)
+            try:
+                await _until(lambda: len(handled) == total + 1)
+            finally:
+                box.close()
+                await asyncio.wait_for(task, timeout=5)
+
+        self.assertEqual(handled, [0, 1, 2, 0], "the consumer goes on; the server redelivers the cast")
+        self.assertEqual(box.depth, 0)
+        self.assertEqual(await self._stored("flaky"), 0)
+        self.assertIn("acknowledging a durable cast failed, the server redelivers it",
+                      [json.loads(line)["msg"] for line in lines])
 
     async def test_a_batch_slower_than_the_ack_wait_is_not_redelivered(self):
         # The consumer exists with an ack wait of 1 s; each cast takes 2.5 s, so the last of the
@@ -322,14 +445,14 @@ class _ThrallTest(_JetStreamTest):
                 pass
         await super().asyncTearDown()
 
-    async def _start(self, starter, defn, name, mailbox_max=None):
+    async def _start(self, starter, defn, name, mailbox_max=None, mailbox_max_bytes=None):
         """Start a durable thrall in this event loop the way the lord would and return its task
         once its first heartbeat shows it is listening."""
         env = {"AETHER_NATS_URL": self.url, "AETHER_APP": APP, "AETHER_NAME": name,
                "AETHER_LOG_LEVEL": "error", "AETHER_HEARTBEAT_INTERVAL_MS": "100",
                "AETHER_DURABLE": "1", "AETHER_DEADLINE_SKEW_MS": None,
                "AETHER_SINGLETON_BUCKET": None, "AETHER_LORD_BUCKET": None,
-               aether._ENV_MAILBOX_MAX: mailbox_max, aether._ENV_MAILBOX_MAX_BYTES: None}
+               aether._ENV_MAILBOX_MAX: mailbox_max, aether._ENV_MAILBOX_MAX_BYTES: mailbox_max_bytes}
         beats = await self.nc.subscribe(aether._sub_hb(name))
         try:
             with _env(env):
@@ -394,6 +517,54 @@ class DurableThrallTest(_ThrallTest):
         beat = await self._heartbeat("gs", lambda m: m["mailbox_depth"] == 0)
         self.assertEqual(beat["processed_total"], total)
         self.assertEqual(await self._stored("gs"), 0)
+
+    async def test_a_call_is_admitted_while_a_backlog_of_large_casts_drains(self):
+        # Sized by count alone, the second batch (128 casts of 10 KiB) would push the mailbox past
+        # its 1 MiB and every call would be refused "overloaded" until it was worked off.
+        total, at = 300, aether._DURABLE_BATCH  # the first cast of the second batch
+        await self._provision("gsl", total, LARGE)
+        latch, handled = _Latch(), []
+
+        async def tick(payload, state, _ctx):
+            if payload["n"] == at:
+                await latch.wait()
+            handled.append(payload["n"])
+            return state
+
+        defn = aether.def_thrall(name="", init=lambda _ctx: None, handle_cast={"tick": tick},
+                                 handle_call={"echo": lambda p, s, _c: (p, s)})
+        await self._start(aether.start, defn, "gsl", mailbox_max_bytes=str(MiB))
+        await asyncio.wait_for(latch.entered.wait(), timeout=10)
+
+        call = asyncio.ensure_future(aether.Client(self.nc, APP).call("gsl", "echo", "hello", timeout=10))
+        try:
+            done, _ = await asyncio.wait({call}, timeout=0.5)
+            self.assertEqual(done, set(), "the call is admitted and waits its turn, not refused")
+        finally:
+            latch.open()
+        self.assertEqual(await call, "hello")
+        await _until(lambda: len(handled) == total)
+        self.assertEqual(handled, list(range(total)))
+
+    async def test_an_escalation_whose_ack_fails_still_crashes_the_thrall(self):
+        await self._provision("gsx", 1)
+        exits = []
+
+        async def tick(_payload, _state, _ctx):
+            raise aether.Escalate("broken")
+
+        defn = aether.def_thrall(name="", init=lambda _ctx: None, handle_cast={"tick": tick})
+        saved, aether._exit_process = aether._exit_process, exits.append
+        try:
+            with _failing("ack_sync", times=1), contextlib.redirect_stderr(io.StringIO()):
+                await self._start(aether.start, defn, "gsx")
+                beat = await self._heartbeat("gsx", lambda m: (m.get("describe") or {}).get("last_error"))
+                await _until(lambda: exits == [1])
+        finally:
+            aether._exit_process = saved
+
+        self.assertEqual(beat["describe"]["last_error"], "escalated: broken", "the dying breath carries the reason")
+        self.assertEqual(await self._stored("gsx"), 1, "the ack failed: the cast comes back after the ack wait")
 
     async def test_a_genserver_drain_leaves_the_rest_of_the_batch_in_the_stream(self):
         total = 8

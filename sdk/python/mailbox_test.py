@@ -15,19 +15,21 @@ import json
 import os
 import random
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import time
 import unittest
+from collections import deque
 
 import nats
-from nats.errors import NoRespondersError, SlowConsumerError, TimeoutError as NatsTimeoutError
+from nats.errors import NoRespondersError, OutboundBufferLimitError, SlowConsumerError, TimeoutError as NatsTimeoutError
 
 import aether
 
 NATS_SERVER = shutil.which("nats-server")
-PEER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "testdata", "crosslang", "peer.py")
+PEER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mailbox_memory_peer.py")
 APP = "mb"
 MiB = 1024 * 1024
 
@@ -210,6 +212,26 @@ class MailboxEpisodeTest(unittest.TestCase):
         self.assertEqual(len(lines), 3)
         self.assertIn("mailbox full (4 messages, 400 bytes;", json.loads(lines[2])["msg"])
 
+    def test_an_episode_at_the_byte_limit_ends_once_below_half_of_both_limits(self):
+        # Far below the message limit, the mailbox hovers at its byte limit: every message handled
+        # makes room for one more, and the one after that is refused. One episode, not one per refusal.
+        lines = []
+        box = _mailbox(max=100, max_bytes=1000, lines=lines)
+        held = deque(box.admit(300) for _ in range(3))  # 900 bytes: the next 300 do not fit
+        for _ in range(5):
+            self.assertIsNone(box.admit(300))
+            box.refuse_call()
+            box.started()
+            box.finish(held.popleft())  # 600 bytes left: above half the byte limit
+            held.append(box.admit(300))
+        while held:
+            box.release(held.popleft())
+
+        msgs = [json.loads(line)["msg"] for line in lines]
+        self.assertEqual(sum(m.startswith("mailbox full") for m in msgs), 1)
+        self.assertEqual(msgs[-1], "mailbox recovered: refused 5 calls and dropped 0 casts while full")
+        self.assertEqual(sum(m.startswith("mailbox recovered") for m in msgs), 1)
+
     def test_a_limit_of_one_recovers_when_empty(self):
         lines = []
         box = _mailbox(max=1, lines=lines)
@@ -220,28 +242,62 @@ class MailboxEpisodeTest(unittest.TestCase):
 
 
 class MailboxRoomTest(unittest.IsolatedAsyncioTestCase):
-    async def test_wait_for_room_returns_once_a_message_leaves_a_full_mailbox(self):
+    async def test_vacancy_is_bounded_by_the_message_limit_and_waits_for_a_release(self):
         box = _mailbox(max=2)
-        self.assertEqual(box.room, 2)
+        self.assertEqual(box.vacancy(128, 0), (2, None))
         first = box.admit(1)
         box.admit(1)
         self.assertEqual(box.room, 0)
 
-        waiting = asyncio.ensure_future(box.wait_for_room())
+        room, released = box.vacancy(128, 0)
+        self.assertEqual(room, 0)
         await asyncio.sleep(0)
-        self.assertFalse(waiting.done())
+        self.assertFalse(released.done())
         box.release(first)
-        await asyncio.wait_for(waiting, timeout=1)
-        self.assertEqual(box.room, 1)
+        await asyncio.wait_for(released, timeout=1)
+        self.assertEqual(box.vacancy(128, 0), (1, None))
+
+    async def test_vacancy_is_bounded_by_the_bytes_left_at_the_largest_size(self):
+        box = _mailbox(max=100, max_bytes=1000)
+        filler = box.enter(300)
+        self.assertEqual(box.vacancy(128, 0), (99, None), "a size not known yet: by count alone")
+        self.assertEqual(box.vacancy(128, 200), (3, None), "700 bytes left take 3 casts of 200")
+        self.assertEqual(box.vacancy(2, 200), (2, None), "never more than wanted")
+        box.release(filler)
+        box.enter(1200)  # entered without the check: past the byte limit
+        room, released = box.vacancy(128, 100)
+        self.assertEqual(room, 0, "no room below zero")
+        self.assertIsNotNone(released)
+
+    async def test_an_empty_mailbox_has_room_for_one_message_however_large(self):
+        box = _mailbox(max=100, max_bytes=1000)
+        self.assertEqual(box.vacancy(128, 5000), (1, None))
+
+    async def test_a_release_before_the_wait_is_not_missed(self):
+        box = _mailbox(max=1)
+        held = box.enter()
+        _, released = box.vacancy(128, 0)
+        box.release(held)  # before the reader got to await
+        await asyncio.wait_for(released, timeout=1)
+
+    async def test_closing_wakes_a_reader_without_room(self):
+        box = _mailbox(max=1)
+        box.enter()
+        _, released = box.vacancy(128, 0)
+        box.close()
+        await asyncio.wait_for(released, timeout=1)
+        room, released = box.vacancy(128, 0)
+        self.assertEqual(room, 0)
+        self.assertTrue(released.done(), "a closed mailbox never has room, nor anything to wait for")
 
     async def test_room_is_counted_by_messages_entered_without_the_check(self):
         box = _mailbox(max=1)
         box.enter()
         self.assertEqual(box.room, 0)
-        waiting = asyncio.ensure_future(box.wait_for_room())
+        room, released = box.vacancy(128, 0)
+        self.assertEqual(room, 0)
         await asyncio.sleep(0)
-        self.assertFalse(waiting.done())
-        waiting.cancel()
+        self.assertFalse(released.done())
 
     async def test_wait_closed_returns_once_the_mailbox_closes(self):
         box = _mailbox()
@@ -292,6 +348,14 @@ class _Msg:
 
     async def respond(self, data):
         self.responses.append(json.loads(data))
+
+
+class _UnsentMsg(_Msg):
+    """A received message whose answer cannot be sent: the connection is reconnecting with its
+    pending buffer full."""
+
+    async def respond(self, data):
+        raise OutboundBufferLimitError()
 
 
 class _Sub:
@@ -346,6 +410,28 @@ class MailboxReaderTest(unittest.IsolatedAsyncioTestCase):
         snap = box.snapshot()
         self.assertEqual((snap.get("overloaded_total"), snap["dropped_total"]), (None, 1))
         self.assertEqual(orphan.responses, [])
+
+    async def test_a_refusal_that_cannot_be_sent_does_not_stop_the_reader(self):
+        box = _mailbox(max=1)
+        held = _Msg("aether.mb.t.call", _wire("call", "hold", "c-1"), reply="_INBOX.1")
+        unsent = _UnsentMsg("aether.mb.t.call", _wire("call", "write", "c-2"), reply="_INBOX.2")
+        later = _Msg("aether.mb.t.call", _wire("call", "write", "c-3"), reply="_INBOX.3")
+        calls, _ = await self._read(box, [held, unsent, later])
+
+        self.assertEqual([c[0] for c in calls], ["c-1"])
+        self.assertEqual(later.responses, [aether._overloaded_reply({"id": "c-3"}, 1, box.limits.max_bytes)],
+                         "the reader goes on past the answer it could not send")
+        self.assertEqual(box.snapshot()["overloaded_total"], 2, "the unanswered refusal is counted all the same")
+
+    async def test_a_refused_call_that_is_not_an_envelope_is_counted_and_not_answered(self):
+        lines = []
+        box = _mailbox(max=1)
+        box.admit(1)
+        garbage = _Msg("aether.mb.t.call", b"not json", reply="_INBOX.9")
+        await self._read(box, [garbage], lines)
+        self.assertEqual(box.snapshot()["overloaded_total"], 1, "refused before it is decoded, as in Go")
+        self.assertEqual(garbage.responses, [], "an admitted one would not be answered either")
+        self.assertEqual(lines, [])
 
     async def test_info_and_garbage_never_reach_a_handler(self):
         lines = []
@@ -758,7 +844,8 @@ class EventManagerMailboxTest(_BusTest):
 @unittest.skipUnless(NATS_SERVER, "nats-server not on PATH")
 class MailboxMemoryTest(unittest.IsolatedAsyncioTestCase):
     """A flood far beyond the limit must not grow the thrall's memory: the peer runs as its own
-    process with a mailbox of 50 messages / 1 MiB and reports its peak resident set."""
+    process with a mailbox of 50 messages / 1 MiB and reports its peak resident set. Its mailbox is
+    held until the test signals it, once the whole flood has reached it."""
 
     async def asyncSetUp(self):
         self.server, self.url = await _start_server()
@@ -770,7 +857,7 @@ class MailboxMemoryTest(unittest.IsolatedAsyncioTestCase):
         self.client = aether.Client(self.nc, APP)
         for _ in range(100):
             try:
-                await self.client.call("mem", "balance", timeout=0.2)
+                await self.client.call("mem", "ticks", timeout=0.2)
                 return
             except (NoRespondersError, NatsTimeoutError):
                 await asyncio.sleep(0.05)
@@ -785,8 +872,7 @@ class MailboxMemoryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_flood_beyond_the_limit_does_not_grow_memory(self):
         before = (await self.client.call("mem", "mem"))["rss_bytes"]
-        hold_ms = 3000
-        held = asyncio.create_task(self.client.call("mem", "hold", {"ms": hold_ms}, timeout=10))
+        held = asyncio.create_task(self.client.call("mem", "hold", timeout=120))
         await asyncio.sleep(0)
 
         pad = "x" * (64 * 1024)
@@ -796,8 +882,11 @@ class MailboxMemoryTest(unittest.IsolatedAsyncioTestCase):
             await self.client.cast("mem", "tick", {"pad": pad})
         await self.nc.flush()
         flooded_in = time.monotonic() - started
-        # The casts arrive behind the hold, so they meet a full mailbox only while it is held.
-        self.assertLess(flooded_in, hold_ms / 1000 * 0.8, "the flood took too long to meet a held mailbox")
+        # The casts arrive behind the hold, so each meets a held mailbox: it is opened only once the
+        # peer has accounted for all of them, held (the hold call among them) or dropped.
+        await _peer_heartbeat(self.nc, "mem", lambda m: m["mailbox_depth"] + m.get("dropped_total", 0)
+                              + m.get("nats_dropped_total", 0) == sent + 1, timeout=60)
+        self.peer.send_signal(signal.SIGUSR1)
 
         self.assertEqual(await held, "released")
         ticks = (await self.client.call("mem", "ticks"))["ticks"]
@@ -814,10 +903,10 @@ class MailboxMemoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(growth, 1 * MiB + 32 * MiB)
 
 
-async def _peer_heartbeat(nc, name, want):
+async def _peer_heartbeat(nc, name, want, timeout=5):
     sub = await nc.subscribe(aether._sub_hb(name))
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
                 msg = await sub.next_msg(timeout=1)

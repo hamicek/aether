@@ -609,9 +609,10 @@ class _Mailbox:
     waiting.
 
     A stretch of refusals is an overload episode, logged once when it begins and once when the
-    mailbox has drained to half its limit, with what the episode turned away. The subscriptions the
-    mailbox is fed from are watched: their own pending messages count towards the reported depth,
-    and the messages the NATS library discarded at its pending limit are counted apart."""
+    mailbox has drained to half of both its limits, with what the episode turned away. The
+    subscriptions the mailbox is fed from are watched: their own pending messages count towards the
+    reported depth, and the messages the NATS library discarded at its pending limit are counted
+    apart."""
 
     def __init__(self, limits: _MailboxLimits, log: Any) -> None:
         self.limits = limits
@@ -631,8 +632,7 @@ class _Mailbox:
         self._feeds: list = []  # the library subscriptions the mailbox is fed from
         self._closed = False
         self._closing = asyncio.Event()  # set once the mailbox is closed
-        self._room = asyncio.Event()  # set while the mailbox holds fewer than max messages
-        self._room.set()
+        self._released: list[asyncio.Future] = []  # resolved at the next release, or when the mailbox closes
 
     # --- admission ---
 
@@ -646,7 +646,6 @@ class _Mailbox:
         """Take in a message without the admission check."""
         self.depth += 1
         self.bytes += size
-        self._update_room()
         return _Letter(size)
 
     def refuse_call(self) -> None:
@@ -680,14 +679,19 @@ class _Mailbox:
         self.release(letter)
 
     def release(self, letter: _Letter) -> None:
-        """The message leaves the mailbox. On its own: it left without its handler running."""
+        """The message leaves the mailbox. On its own: it left without its handler running.
+
+        An overload episode ends once the mailbox is down to half of both its limits - not at the
+        first free place, so a mailbox hovering at a limit logs one episode rather than one per
+        message, whichever limit it hovers at."""
         self.depth -= 1
         self.bytes -= letter.size
-        self._update_room()
-        if self._episode is not None and self.depth <= self.limits.max // 2:
+        if (self._episode is not None and self.depth <= self.limits.max // 2
+                and self.bytes <= self.limits.max_bytes // 2):
             episode, self._episode = self._episode, None
             self._log.info(f"mailbox recovered: refused {episode.refused} calls and dropped "
                            f"{episode.dropped} casts while full")
+        self._wake_released()
 
     def give_up(self, letter: _Letter) -> None:
         """A durable cast is given up as poison: it leaves the mailbox without its handler running,
@@ -711,15 +715,40 @@ class _Mailbox:
         """How many more messages the mailbox admits before it is full by count."""
         return max(0, self.limits.max - self.depth)
 
-    async def wait_for_room(self) -> None:
-        """Return once the mailbox holds fewer than max messages."""
-        await self._room.wait()
+    def vacancy(self, want: int, largest: int) -> tuple[int, Optional[asyncio.Future]]:
+        """How many messages a reader that takes them in batches - the durable consumer - may take
+        into the mailbox now, at most want. Every SDK sizes a durable batch by this same rule:
+          - no more than the places left under the message limit;
+          - once the reader knows how large its messages run (largest, the largest of its previous
+            batch; 0 while unknown), no more than fit into the bytes left under the byte limit at
+            that size, so a batch of large casts does not push the mailbox past its byte limit and
+            shut out every call for as long as the backlog lasts;
+          - an empty mailbox has room for one message however large, as it admits any core message.
 
-    def _update_room(self) -> None:
-        if self.depth < self.limits.max:
-            self._room.set()
-        else:
-            self._room.clear()
+        With no room, the second value is a future resolved at the next release or when the mailbox
+        closes; the room is then to be asked again. It is registered before the caller can yield, so
+        no release in between is missed, and a reader with no room waits instead of spinning."""
+        if self._closed:
+            done = asyncio.get_running_loop().create_future()
+            done.set_result(None)
+            return 0, done
+        room = min(want, self.room)
+        if largest > 0:
+            room = min(room, max(0, self.limits.max_bytes - self.bytes) // largest)
+        if self.depth == 0:
+            room = max(room, 1)
+        if room > 0:
+            return room, None
+        released = asyncio.get_running_loop().create_future()
+        self._released.append(released)
+        return 0, released
+
+    def _wake_released(self) -> None:
+        """Resolve every future vacancy handed out (one whose waiter was cancelled is passed over)."""
+        released, self._released = self._released, []
+        for future in released:
+            if not future.done():
+                future.set_result(None)
 
     # --- the subscriptions the mailbox is fed from ---
 
@@ -746,6 +775,7 @@ class _Mailbox:
         self._closed = True
         self._closing.set()
         self._feeds = []
+        self._wake_released()
 
     async def wait_closed(self) -> None:
         """Return once the mailbox is closed."""
@@ -855,15 +885,20 @@ async def _subscribe_mailbox(nc: Any, subject: str, mailbox: _Mailbox) -> Any:
     return sub
 
 
-def _as_envelope(data: bytes, log: Any, subject: str) -> Optional[dict]:
-    """Decode a received message, or log and return None for one that is not an envelope."""
+def _envelope(data: bytes) -> Optional[dict]:
+    """Decode a received message, or None for one that is not an envelope."""
     try:
         e = _decode(data)
     except ValueError:
-        e = None
-    if not isinstance(e, dict):
-        log.warn("dropping a message that is not an envelope", subject=subject)
         return None
+    return e if isinstance(e, dict) else None
+
+
+def _as_envelope(data: bytes, log: Any, subject: str) -> Optional[dict]:
+    """Decode a received message, or log and return None for one that is not an envelope."""
+    e = _envelope(data)
+    if e is None:
+        log.warn("dropping a message that is not an envelope", subject=subject)
     return e
 
 
@@ -871,26 +906,27 @@ async def _read_mailbox(sub: Any, mailbox: _Mailbox, log: Any,
                         on_call: Callable[[dict, Any, _Letter], Any],
                         on_cast: Callable[[dict, _Letter], Any]) -> None:
     """The reading task of a mailbox subscription: every call and cast is admitted or turned away
-    the moment it is read. An admitted one goes to on_call / on_cast (which queue it, or answer it
-    at once and release it); a call that does not fit is answered "overloaded" right here, a cast
-    is dropped - neither reaches a handler. Anything else on the subject (info) is out of band and
-    ignored. Reading stops when the mailbox closes."""
+    the moment it is read, before it is decoded. An admitted one goes to on_call / on_cast (which
+    queue it, or answer it at once and release it); a call that does not fit is answered
+    "overloaded" right here, a cast is dropped - neither reaches a handler. Anything else on the
+    subject (info) is out of band and ignored. Reading stops when the mailbox closes."""
     async for msg in sub.messages:
         if mailbox.closed:
             return
         verb = msg.subject.rsplit(".", 1)[-1]
         size = len(msg.data)
         if verb == "call":
-            e = _as_envelope(msg.data, log, msg.subject)
-            if e is None:
-                continue
             letter = mailbox.admit(size)
             if letter is None:
                 if msg.reply:
                     mailbox.refuse_call()
-                    await msg.respond(_encode(_overloaded_reply(e, mailbox.limits.max, mailbox.limits.max_bytes)))
+                    await _answer_overloaded(msg, mailbox, log)
                 else:
                     mailbox.drop_cast()  # nobody waits for the answer: it goes as a cast does
+                continue
+            e = _as_envelope(msg.data, log, msg.subject)
+            if e is None:
+                mailbox.release(letter)
                 continue
             await _maybe(on_call(e, msg, letter))
         elif verb == "cast":
@@ -903,6 +939,20 @@ async def _read_mailbox(sub: Any, mailbox: _Mailbox, log: Any,
                 mailbox.release(letter)
                 continue
             await _maybe(on_cast(e, letter))
+
+
+async def _answer_overloaded(msg: Any, mailbox: _Mailbox, log: Any) -> None:
+    """Answer a call the mailbox refused (it is counted already). A payload that is not an envelope
+    is not answered, as an admitted one would not be either. An answer that cannot be sent - the
+    connection is reconnecting with its buffer full, or closed - is only logged: the caller times
+    out instead, and the reading task must go on, or the thrall would heartbeat on while deaf."""
+    e = _envelope(msg.data)
+    if e is None:
+        return
+    try:
+        await msg.respond(_encode(_overloaded_reply(e, mailbox.limits.max, mailbox.limits.max_bytes)))
+    except Exception as ex:  # noqa: BLE001
+        log.debug("answering a refused call failed", subject=msg.subject, err=repr(ex))
 
 
 # nats-py logs an asynchronous error here when it is given no error callback of its own.
@@ -1295,13 +1345,16 @@ class _DurableConsumer:
     explicit ack. While the thrall is down, casts accumulate in the stream (the lord created it)
     and are drained on its return. At-least-once -> on_cast must be idempotent.
 
-    It fetches only as many casts as the mailbox has room for, by count (nats-py's fetch takes no
-    byte limit, so a batch may hold up to _DURABLE_BATCH x max_payload bytes), and waits for room
-    when there is none. Every cast of a batch is entered into the mailbox the moment it is fetched,
-    so the whole batch counts towards the depth; it is never refused, the consumer already has it.
-    on_cast(envelope, letter, ack_sync) handles one cast and ends its letter; ack_sync acknowledges
-    the cast synchronously, for a handler that escalates and must not have it redelivered into a
-    crash loop. Each cast is acked after on_cast returns, in arrival order.
+    It fetches only as many casts as the mailbox has room for (_Mailbox.vacancy): by count, and by
+    bytes at the size of the largest cast of its previous batch, since nats-py's fetch takes no byte
+    limit; the first batch, of casts of a size not known yet, is bounded by count alone. With no
+    room it waits for the next release. Every cast of a batch is entered into the mailbox the moment
+    it is fetched, so the whole batch counts towards the depth and the bytes; it is never refused,
+    the consumer already has it. on_cast(envelope, letter, ack_sync) handles one cast and ends its
+    letter; ack_sync acknowledges the cast synchronously, for a handler that escalates and must not
+    have it redelivered into a crash loop, and never raises. Each cast is acked after on_cast
+    returns, in arrival order. An ack that fails is logged and the consumer goes on: the server
+    redelivers the cast after the ack wait (at-least-once).
 
     A cast whose handler keeps crashing the thrall (a crash, an OOM kill: the process dies with the
     cast unacknowledged) is given up as poison once its handler has started max_deliver times
@@ -1327,6 +1380,7 @@ class _DurableConsumer:
         self._log = log
         self._on_cast = on_cast
         self._unacked: deque = deque()  # the fetched casts not yet settled, in arrival order
+        self._largest = 0  # the size of the largest cast of the previous batch; 0 while unknown
         max_deliver = _positive_int_env(_ENV_MAX_DELIVER, DEFAULT_MAX_DELIVER)
         self._ledger = _DeliveryLedger(None, app, name, max_deliver, log)  # off until run opens its bucket
 
@@ -1344,9 +1398,9 @@ class _DurableConsumer:
         fetch_timeout = min(_DURABLE_FETCH_TIMEOUT, ack_wait / 3)
         try:
             while not self._mailbox.closed:
-                n = min(_DURABLE_BATCH, self._mailbox.room)
-                if n <= 0:
-                    await self._unless_closed(self._mailbox.wait_for_room())
+                n, released = self._mailbox.vacancy(_DURABLE_BATCH, self._largest)
+                if released is not None:
+                    await released  # the next release, or the mailbox closing
                     continue
                 try:
                     msgs = await self._unless_closed(psub.fetch(n, timeout=fetch_timeout))
@@ -1357,6 +1411,7 @@ class _DurableConsumer:
                     await self._unless_closed(asyncio.sleep(fetch_timeout))
                     continue
                 if msgs:
+                    self._largest = max(len(m.data) for m in msgs)
                     await self._handle(msgs)
         finally:
             reporter.cancel()
@@ -1436,7 +1491,12 @@ class _DurableConsumer:
                 await self._ledger.forget(seq)
             self._unacked.popleft()  # m: casts are settled in arrival order
             acked = True
-            await m.ack_sync()
+            try:
+                await m.ack_sync()
+            except Exception as ex:  # noqa: BLE001
+                # The escalation goes on all the same: the cast comes back after the ack wait.
+                self._log.warn("acknowledging an escalated durable cast failed, the server redelivers it",
+                               stream_seq=seq, err=repr(ex))
 
         await self._on_cast(e, letter, ack_sync)
         if not acked:
@@ -1463,8 +1523,14 @@ class _DurableConsumer:
         await self._ledger.forget(seq)
 
     async def _ack(self, m: Any) -> None:
+        """Acknowledge the settled cast m. An ack that fails (the bus is away) leaves the cast to be
+        redelivered after the ack wait; the consumer goes on with the next one."""
         self._unacked.popleft()  # m: casts are settled in arrival order
-        await m.ack()
+        try:
+            await m.ack()
+        except Exception as ex:  # noqa: BLE001
+            self._log.warn("acknowledging a durable cast failed, the server redelivers it",
+                           subject=m.subject, err=repr(ex))
 
     async def _report_in_progress(self, every: float) -> None:
         """Tell the server, every interval, that each fetched cast not yet acked is still being
@@ -1524,6 +1590,21 @@ class Escalate(Exception):
 # observe escalation without killing the test process; production exits for real. os._exit is
 # used (not sys.exit) so the crash is immediate and cannot be swallowed by an except.
 _exit_process: Callable[[int], None] = os._exit
+
+
+async def _self_terminate(dying_breath: Callable[[], Awaitable[None]], log: Any, message: str,
+                          **fields: Any) -> None:
+    """End a thrall whose handler escalated: give the dying breath, log message and exit with an
+    abnormal code. The exit is certain - a thrall that asked to crash must not live on - so a dying
+    breath that fails (the bus is away) is logged and the process exits all the same; the lord then
+    learns of the exit without its reason."""
+    try:
+        await dying_breath()
+    except Exception as ex:  # noqa: BLE001
+        log.warn("the dying breath failed, the lord sees the exit without its reason", err=repr(ex))
+    finally:
+        log.error(message, **fields)
+        _exit_process(1)
 
 
 # --- event log errors (mirror thrall.ErrDuplicate / thrall.ErrReplayIncomplete in the Go SDK) ---
@@ -1925,12 +2006,15 @@ async def start(defn: ThrallDef) -> None:
         if isinstance(ex, Escalate):
             # Reply the caller before we crash, so it learns of the restart instead of
             # hanging until timeout; the dying breath then flushes both the reply and the
-            # final heartbeat (carrying the reason) before the process exits.
-            await respond(msg, e, _err_reply(e, ERR_ESCALATED, ex.reason))
+            # final heartbeat (carrying the reason) before the process exits. A reply that
+            # cannot be sent does not stop the crash: the caller times out instead.
+            try:
+                await respond(msg, e, _err_reply(e, ERR_ESCALATED, ex.reason))
+            except Exception as rex:  # noqa: BLE001
+                ctx.log.warn("answering an escalated call failed", op=e.get("op"), err=repr(rex))
             _set_last_error(f"escalated: {ex.reason}")
-            await dying_breath()
-            ctx.log.error("handler escalated - self-terminating for restart", op=e.get("op"), reason=ex.reason)
-            _exit_process(1)
+            await _self_terminate(dying_breath, ctx.log, "handler escalated - self-terminating for restart",
+                                  op=e.get("op"), reason=ex.reason)
             return
         if isinstance(ex, Refuse):
             # A refusal is the domain saying no, not the thrall failing: the caller gets
@@ -2055,13 +2139,15 @@ async def start(defn: ThrallDef) -> None:
                             dedup.put(dkey, None)  # mark processed only after success
                     except Escalate as esc:
                         # Ack the poison cast before crashing so JetStream does not redeliver it
-                        # into a crash loop; a non-durable cast (ack_durable None) is dropped.
+                        # into a crash loop; a non-durable cast (ack_durable None) is dropped. The
+                        # ack never raises: one that fails is logged and the crash goes on.
                         if ack_durable is not None:
                             await ack_durable()
                         _set_last_error(f"escalated: {esc.reason}")
-                        await dying_breath()  # let the lord record the reason before the process dies
-                        ctx.log.error("cast handler escalated - self-terminating for restart", op=e.get("op"), reason=esc.reason)
-                        _exit_process(1)
+                        # The dying breath lets the lord record the reason before the process dies.
+                        await _self_terminate(dying_breath, ctx.log,
+                                              "cast handler escalated - self-terminating for restart",
+                                              op=e.get("op"), reason=esc.reason)
                         return
                     except Refuse as refusal:
                         # Nobody waits for a cast, so a refused one is only noted: a normal
