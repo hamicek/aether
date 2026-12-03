@@ -2,13 +2,17 @@ package ether
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hamicek/aether/internal/lordlease"
 	"github.com/hamicek/aether/internal/natstest"
+	"github.com/hamicek/aether/internal/registry"
+	"github.com/hamicek/aether/internal/singleton"
 	"github.com/hamicek/aether/internal/wire"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -214,6 +218,155 @@ func TestDeliveryLedgerWritableByThrallOnly(t *testing.T) {
 	}
 	if e, err := lkv.Get(key); err != nil || string(e.Value()) != "1" {
 		t.Errorf("ledger count after the operator's attempts = %v (err %v), want the thrall's 1", entryValue(e), err)
+	}
+}
+
+// TestOperatorCannotDestroyRuntimeState proves an operator cannot destroy or rewrite the streams
+// the runtime keeps its state in: the four runtime KV buckets, a durable mailbox and an event log.
+// Deleting, purging or reconfiguring a stream and deleting one of its messages are all denied, and
+// the lord finds every stream with its messages and configuration as it left them. The operator
+// still reads the registry and stream info and creates a stream of its own, while the lord keeps
+// the purge its ledger cleanup (forgetDeliveries) needs and may delete a stream.
+func TestOperatorCannotDestroyRuntimeState(t *testing.T) {
+	bus := startRoleBus(t)
+	const app, name = "demo", "worker"
+	const key = app + "." + name + ".1"
+
+	// The lord provisions the runtime state as it does at runtime: the KV buckets with a key each,
+	// a WorkQueue mailbox and a retained event log with a message each.
+	lord := bus.connect(bus.lordSeed)
+	ljs, err := lord.JetStream(nats.MaxWait(2 * time.Second))
+	if err != nil {
+		t.Fatalf("lord JetStream: %v", err)
+	}
+	buckets := []string{registry.Bucket, lordlease.Bucket, singleton.Bucket, wire.DeliveryBucket}
+	streams := make([]string, 0, len(buckets)+2)
+	lordKV := make(map[string]nats.KeyValue, len(buckets))
+	for _, bucket := range buckets {
+		kv, err := ljs.CreateKeyValue(&nats.KeyValueConfig{Bucket: bucket})
+		if err != nil {
+			t.Fatalf("lord create KV %q: %v", bucket, err)
+		}
+		if _, err := kv.Put(key, []byte("1")); err != nil {
+			t.Fatalf("lord KV %q put: %v", bucket, err)
+		}
+		lordKV[bucket] = kv
+		streams = append(streams, "KV_"+bucket)
+	}
+	mailbox, eventLog := wire.Stream(app, name), wire.EventLogStream(app, name)
+	for _, cfg := range []*nats.StreamConfig{
+		{Name: mailbox, Subjects: []string{wire.Cast(app, name)}, Retention: nats.WorkQueuePolicy},
+		{Name: eventLog, Subjects: []string{wire.EventLog(app, name)}, Retention: nats.LimitsPolicy},
+	} {
+		if _, err := ljs.AddStream(cfg); err != nil {
+			t.Fatalf("lord AddStream %q: %v", cfg.Name, err)
+		}
+		if _, err := ljs.Publish(cfg.Subjects[0], []byte("m")); err != nil {
+			t.Fatalf("lord publish to %q: %v", cfg.Name, err)
+		}
+		streams = append(streams, cfg.Name)
+	}
+	before := make(map[string]*nats.StreamInfo, len(streams))
+	for _, stream := range streams {
+		si, err := ljs.StreamInfo(stream)
+		if err != nil {
+			t.Fatalf("lord StreamInfo %q: %v", stream, err)
+		}
+		before[stream] = si
+	}
+
+	// A denied JetStream request gets no reply (the server only reports the violation
+	// asynchronously), so the attempts wait out a short MaxWait and the streams run in parallel.
+	operator := bus.connect(bus.operatorSeed)
+	deniedJS, err := operator.JetStream(nats.MaxWait(500 * time.Millisecond))
+	if err != nil {
+		t.Fatalf("operator JetStream: %v", err)
+	}
+	type attempt struct {
+		op string
+		do func() error
+	}
+	t.Run("operator attempts", func(t *testing.T) {
+		for _, stream := range streams {
+			t.Run(stream, func(t *testing.T) {
+				t.Parallel()
+				reconfigured := before[stream].Config
+				reconfigured.MaxMsgs = 1000
+				attempts := []attempt{
+					{"delete message", func() error { return deniedJS.DeleteMsg(stream, 1) }},
+					{"purge", func() error { return deniedJS.PurgeStream(stream) }},
+					{"update", func() error { _, err := deniedJS.UpdateStream(&reconfigured); return err }},
+					{"delete", func() error { return deniedJS.DeleteStream(stream) }},
+				}
+				if bucket, ok := strings.CutPrefix(stream, "KV_"); ok {
+					attempts = append(attempts, attempt{"delete KV bucket", func() error { return deniedJS.DeleteKeyValue(bucket) }})
+				}
+				for _, a := range attempts {
+					if err := a.do(); err == nil {
+						t.Errorf("operator %s on %q should be denied, but it succeeded", a.op, stream)
+					}
+				}
+			})
+		}
+	})
+
+	// The lord finds every stream as it left it, and every KV key in place.
+	for _, stream := range streams {
+		si, err := ljs.StreamInfo(stream)
+		if err != nil {
+			t.Errorf("lord StreamInfo %q after the operator's attempts: %v", stream, err)
+			continue
+		}
+		if si.State.Msgs != before[stream].State.Msgs {
+			t.Errorf("%q holds %d messages after the operator's attempts, want %d", stream, si.State.Msgs, before[stream].State.Msgs)
+		}
+		if !reflect.DeepEqual(si.Config, before[stream].Config) {
+			t.Errorf("%q config changed after the operator's attempts:\n got %+v\nwant %+v", stream, si.Config, before[stream].Config)
+		}
+	}
+	for bucket, kv := range lordKV {
+		if e, err := kv.Get(key); err != nil || string(e.Value()) != "1" {
+			t.Errorf("KV %q key %q after the operator's attempts = %s (err %v), want 1", bucket, key, entryValue(e), err)
+		}
+	}
+
+	// The operator still observes and may create a stream of its own.
+	ojs, err := operator.JetStream(nats.MaxWait(2 * time.Second))
+	if err != nil {
+		t.Fatalf("operator JetStream: %v", err)
+	}
+	if okv, err := ojs.KeyValue(registry.Bucket); err != nil {
+		t.Errorf("operator open KV %q: %v", registry.Bucket, err)
+	} else if e, err := okv.Get(key); err != nil || string(e.Value()) != "1" {
+		t.Errorf("operator registry read = %s (err %v), want 1", entryValue(e), err)
+	}
+	if _, err := ojs.StreamInfo(mailbox); err != nil {
+		t.Errorf("operator StreamInfo %q: %v", mailbox, err)
+	}
+	const ownStream = "operator_own"
+	if _, err := ojs.AddStream(&nats.StreamConfig{Name: ownStream, Subjects: []string{"ops.own.>"}}); err != nil {
+		t.Errorf("operator AddStream %q: %v", ownStream, err)
+	}
+
+	// The lord keeps its stream administration: the subject-filtered ledger purge of
+	// forgetDeliveries clears one thrall's counts and leaves another's, and a stream can be deleted.
+	const otherKey = app + ".other.1"
+	ledger := lordKV[wire.DeliveryBucket]
+	if _, err := ledger.Put(otherKey, []byte("1")); err != nil {
+		t.Fatalf("lord ledger put %q: %v", otherKey, err)
+	}
+	thrallCounts := "$KV." + wire.DeliveryBucket + "." + app + "." + name + ".>"
+	if err := ljs.PurgeStream("KV_"+wire.DeliveryBucket, &nats.StreamPurgeRequest{Subject: thrallCounts}); err != nil {
+		t.Errorf("lord filtered ledger purge: %v", err)
+	}
+	if _, err := ledger.Get(key); !errors.Is(err, nats.ErrKeyNotFound) {
+		t.Errorf("ledger key %q after the filtered purge: err %v, want %v", key, err, nats.ErrKeyNotFound)
+	}
+	if _, err := ledger.Get(otherKey); err != nil {
+		t.Errorf("ledger key %q outside the purge filter: %v", otherKey, err)
+	}
+	if err := ljs.DeleteStream(ownStream); err != nil {
+		t.Errorf("lord DeleteStream %q: %v", ownStream, err)
 	}
 }
 
