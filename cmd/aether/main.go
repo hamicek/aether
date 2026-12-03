@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
 
@@ -179,6 +181,8 @@ func psCmd(argv []string) {
 // printPS renders the `aether ps` table: one row per thrall, sorted by name, with its pid, status,
 // mailbox depth against its limit, version and the age of its registry entry. Alert markers follow
 // the row: a rollout mismatch, a mailbox that turned messages away, poison casts and the last error.
+// Every string taken from the registry is sanitized where it is rendered, so a control character a
+// thrall reported cannot repaint the terminal or break a row in two.
 func printPS(w io.Writer, list []registry.NamedEntry, now time.Time) {
 	if len(list) == 0 {
 		fmt.Fprintln(w, "(registry empty - is `aether up` running?)")
@@ -195,13 +199,14 @@ func printPS(w io.Writer, list []registry.NamedEntry, now time.Time) {
 			pid = fmt.Sprintf("%d", e.PID)
 		}
 		row := fmt.Sprintf("%-14s %-8s %-10s %-12s %-10s %s",
-			e.Name, pid, e.Status, mailboxDepth(e.Entry), orDash(e.Version), age.Round(time.Second))
+			sanitizePrintable(e.Name), pid, sanitizePrintable(e.Status), mailboxDepth(e.Entry),
+			orDash(sanitizePrintable(e.Version)), age.Round(time.Second))
 		if versionMismatch(e.Version, e.ExpectedVersion) {
-			row += "  ! version mismatch (want " + e.ExpectedVersion + ")"
+			row += "  ! version mismatch (want " + sanitizePrintable(e.ExpectedVersion) + ")"
 		}
 		row += registryMailboxAlerts(e.Entry).markers()
 		if e.LastError != "" {
-			row += "  ! " + truncate(e.LastError, 40)
+			row += "  ! " + truncate(sanitizePrintable(e.LastError), 40)
 		}
 		fmt.Fprintln(w, row)
 	}
@@ -311,23 +316,27 @@ func describeCmd(argv []string) {
 
 // printDescribe renders one thrall's registry entry as the `aether describe` key/value listing:
 // identity and liveness, version and rollout check, operations, mailbox and what it turned away, the
-// durable consumer and the casts given up as poison, deployment metadata and the last failure. The last error's time is shown in local time.
+// durable consumer and the casts given up as poison, deployment metadata and the last failure. The
+// last error's time is shown in local time. As in ps, every string taken from the registry is
+// sanitized where it is rendered: a newline inside the last error becomes '?', never a forged line.
 func printDescribe(w io.Writer, name string, entry registry.Entry) {
-	fmt.Fprintf(w, "%-12s %s\n", "name", name)
-	fmt.Fprintf(w, "%-12s %s\n", "status", entry.Status)
+	version := orDash(sanitizePrintable(entry.Version))
+	expected := sanitizePrintable(entry.ExpectedVersion)
+	fmt.Fprintf(w, "%-12s %s\n", "name", sanitizePrintable(name))
+	fmt.Fprintf(w, "%-12s %s\n", "status", sanitizePrintable(entry.Status))
 	if entry.PID > 0 {
 		fmt.Fprintf(w, "%-12s %d\n", "pid", entry.PID)
 	}
-	fmt.Fprintf(w, "%-12s %s\n", "node", entry.Node)
-	fmt.Fprintf(w, "%-12s %s\n", "version", orDash(entry.Version))
+	fmt.Fprintf(w, "%-12s %s\n", "node", sanitizePrintable(entry.Node))
+	fmt.Fprintf(w, "%-12s %s\n", "version", version)
 	if entry.ExpectedVersion != "" {
-		fmt.Fprintf(w, "%-12s %s\n", "expected", entry.ExpectedVersion)
+		fmt.Fprintf(w, "%-12s %s\n", "expected", expected)
 		if versionMismatch(entry.Version, entry.ExpectedVersion) {
-			fmt.Fprintf(w, "%-12s rollout mismatch: running %s, expected %s\n", "!", orDash(entry.Version), entry.ExpectedVersion)
+			fmt.Fprintf(w, "%-12s rollout mismatch: running %s, expected %s\n", "!", version, expected)
 		}
 	}
-	fmt.Fprintf(w, "%-12s %s\n", "call ops", orDash(strings.Join(entry.CallOps, ", ")))
-	fmt.Fprintf(w, "%-12s %s\n", "cast ops", orDash(strings.Join(entry.CastOps, ", ")))
+	fmt.Fprintf(w, "%-12s %s\n", "call ops", orDash(sanitizePrintable(strings.Join(entry.CallOps, ", "))))
+	fmt.Fprintf(w, "%-12s %s\n", "cast ops", orDash(sanitizePrintable(strings.Join(entry.CastOps, ", "))))
 	if entry.Concurrency > 1 {
 		fmt.Fprintf(w, "%-12s up to %d calls at once\n", "concurrency", entry.Concurrency)
 	}
@@ -355,12 +364,12 @@ func printDescribe(w io.Writer, name string, entry registry.Entry) {
 			if i == 0 {
 				label = "metadata"
 			}
-			fmt.Fprintf(w, "%-12s %s = %s\n", label, k, entry.Metadata[k])
+			fmt.Fprintf(w, "%-12s %s = %s\n", label, sanitizePrintable(k), sanitizePrintable(entry.Metadata[k]))
 		}
 	}
 	if entry.LastError != "" {
 		when := time.UnixMilli(entry.LastErrorMs).Format("2006-01-02 15:04:05")
-		fmt.Fprintf(w, "%-12s %s (%s)\n", "last error", entry.LastError, when)
+		fmt.Fprintf(w, "%-12s %s (%s)\n", "last error", sanitizePrintable(entry.LastError), when)
 	}
 }
 
@@ -586,25 +595,23 @@ func verbList(label string, ops []string) string {
 	return label + "(" + strings.Join(names, ", ") + suffix + ")"
 }
 
-// sanitizePrintable replaces control characters in a rendered line. Thrall names, versions, op
-// names and error text all come off the bus, so a remote (or merely buggy) thrall could otherwise
-// emit an ANSI escape or a carriage return that repaints or scrambles the operator's table. One
-// rune becomes one '?', so column alignment survives the replacement.
+// sanitizePrintable replaces control characters in a rendered value. Thrall names, statuses,
+// versions, op names, metadata and error text all come off the bus, so a remote (or merely buggy)
+// thrall could otherwise emit an ANSI escape, a carriage return or a newline that repaints the
+// operator's terminal or forges a table row. Every rune unicode.IsControl reports is replaced: C0,
+// DEL and C1 alike, since some terminals read U+009B as "ESC [". A byte that is not valid UTF-8 is
+// replaced too, as an 8-bit terminal may read a lone 0x9b the same way. Each replaced rune (or byte)
+// becomes one '?', which fmt pads as one column, so a padded table stays aligned.
 func sanitizePrintable(s string) string {
-	clean := true
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			clean = false
-			break
-		}
-	}
-	if clean {
+	if utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0 {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if unicode.IsControl(r) || (r == utf8.RuneError && size == 1) {
 			b.WriteByte('?')
 			continue
 		}

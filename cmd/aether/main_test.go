@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hamicek/aether/internal/fleet"
 	"github.com/hamicek/aether/internal/natstest"
@@ -359,16 +360,20 @@ func TestSanitizePrintable(t *testing.T) {
 		{"line\r\nbreak", "line??break"},
 		{"nul\x00", "nul?"},
 		{"del\x7f", "del?"},
+		{"bell\a", "bell?"},
+		{"csi\u009b31mred", "csi?31mred"}, // C1 CSI, read as "ESC [" by some terminals
+		{"nel\u0085line", "nel?line"},     // C1 next line
+		{"raw\x9bbyte", "raw?byte"},       // a lone C1 byte, not valid UTF-8
+		{"žluťoučký ✓", "žluťoučký ✓"},    // printable non-ASCII stays as it is
 	}
 	for _, c := range cases {
-		if got := sanitizePrintable(c.in); got != c.want {
+		got := sanitizePrintable(c.in)
+		if got != c.want {
 			t.Errorf("sanitizePrintable(%q) = %q, want %q", c.in, got, c.want)
 		}
-	}
-
-	in := "a\x1b[31m"
-	if a, b := len([]rune(in)), len([]rune(sanitizePrintable(in))); a != b {
-		t.Errorf("rune count changed: %d -> %d", a, b)
+		if a, b := utf8.RuneCountInString(c.in), utf8.RuneCountInString(got); a != b {
+			t.Errorf("sanitizePrintable(%q): rune count changed: %d -> %d", c.in, a, b)
+		}
 	}
 }
 
