@@ -100,13 +100,13 @@ func timeoutMachine(after time.Duration) FSM[int] {
 func call(r *fsmRunner[int], op string) wire.Envelope {
 	var reply wire.Envelope
 	req := wire.Envelope{V: 1, Kind: wire.KindCall, Op: op}
-	r.dispatch(Event{Op: op, Kind: wire.KindCall}, "", func(rep wire.Envelope) { reply = rep }, req)
+	r.dispatch(Event{Op: op, Kind: wire.KindCall}, "", func(rep wire.Envelope) { reply = rep }, req, time.Now())
 	return reply
 }
 
 // cast dispatches a cast event (no reply).
 func cast(r *fsmRunner[int], op string) {
-	r.dispatch(Event{Op: op, Kind: wire.KindCast}, "", nil, wire.Envelope{V: 1, Kind: wire.KindCast, Op: op})
+	r.dispatch(Event{Op: op, Kind: wire.KindCast}, "", nil, wire.Envelope{V: 1, Kind: wire.KindCast, Op: op}, time.Now())
 }
 
 // TestFSMExposesMsgID proves the FSM dispatch exposes the originating envelope's id as
@@ -122,13 +122,13 @@ func TestFSMExposesMsgID(t *testing.T) {
 	r := newRunner(def)
 
 	req := wire.Envelope{V: 1, ID: "cmd-1", Kind: wire.KindCast, Op: "ping"}
-	r.dispatch(Event{Op: "ping", Kind: wire.KindCast}, "", nil, req)
+	r.dispatch(Event{Op: "ping", Kind: wire.KindCast}, "", nil, req, time.Now())
 	if seen != "cmd-1" {
 		t.Errorf("ctx.MsgID in handler = %q, want %q", seen, "cmd-1")
 	}
 
 	// A timeout event carries no originating envelope -> MsgID must be empty, not stale.
-	r.dispatch(Event{Op: "tick", Kind: "timeout"}, "", nil, wire.Envelope{})
+	r.dispatch(Event{Op: "tick", Kind: "timeout"}, "", nil, wire.Envelope{}, time.Now())
 	if r.ctx.MsgID != "" {
 		t.Errorf("ctx.MsgID after timeout = %q, want empty", r.ctx.MsgID)
 	}

@@ -63,7 +63,8 @@ func StartEdge(def EdgeDef) error {
 		return fmt.Errorf("edge %q: Run is required", name)
 	}
 
-	opts, err := connectOptions(name)
+	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
+	opts, err := connectOptions(name, log)
 	if err != nil {
 		return err
 	}
@@ -72,7 +73,6 @@ func StartEdge(def EdgeDef) error {
 		return err
 	}
 	processClient.Store(NewClient(nc, app))
-	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
 	ctx := &Ctx{NATS: nc, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
 
 	if def.Init != nil {

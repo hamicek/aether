@@ -68,13 +68,13 @@ func TestDurableCastPreservesFIFO(t *testing.T) {
 		got  []int
 		done = make(chan struct{})
 	)
-	processCast := func(data []byte, _ func()) {
+	processCast := func(l *letter, _ func()) {
 		var e struct {
 			Payload struct {
 				N int `json:"n"`
 			} `json:"payload"`
 		}
-		if err := json.Unmarshal(data, &e); err != nil {
+		if err := json.Unmarshal(l.data, &e); err != nil {
 			t.Errorf("unmarshal cast: %v", err)
 			return
 		}
@@ -88,7 +88,7 @@ func TestDurableCastPreservesFIFO(t *testing.T) {
 	}
 
 	stop := make(chan struct{})
-	go consumeDurableCast(nc, app, name, discardLogger(), stop, processCast)
+	go consumeDurableCast(nc, app, name, discardLogger(), stop, testMailbox(), processCast)
 
 	select {
 	case <-done:
@@ -145,7 +145,7 @@ func TestDurableCastAttachesToPreexistingConsumer(t *testing.T) {
 		got  int
 		done = make(chan struct{})
 	)
-	processCast := func([]byte, func()) {
+	processCast := func(*letter, func()) {
 		mu.Lock()
 		got++
 		reached := got == total
@@ -156,7 +156,7 @@ func TestDurableCastAttachesToPreexistingConsumer(t *testing.T) {
 	}
 
 	stop := make(chan struct{})
-	go consumeDurableCast(nc, app, name, discardLogger(), stop, processCast)
+	go consumeDurableCast(nc, app, name, discardLogger(), stop, testMailbox(), processCast)
 
 	select {
 	case <-done:
@@ -178,7 +178,7 @@ func TestDurableCastStopsOnEmptyStream(t *testing.T) {
 	stop := make(chan struct{})
 	returned := make(chan struct{})
 	go func() {
-		consumeDurableCast(nc, app, name, discardLogger(), stop, func([]byte, func()) {
+		consumeDurableCast(nc, app, name, discardLogger(), stop, testMailbox(), func(*letter, func()) {
 			t.Error("no cast should be processed on an empty stream")
 		})
 		close(returned)
@@ -218,7 +218,7 @@ func TestDurableCastStopsInsideABatch(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		consumeDurableCast(nc, app, name, discardLogger(), stop, func([]byte, func()) {
+		consumeDurableCast(nc, app, name, discardLogger(), stop, testMailbox(), func(*letter, func()) {
 			handled++
 			if handled == 1 {
 				close(stop) // the drain arrives while the first cast of the batch is being handled
@@ -258,7 +258,7 @@ func TestDurableCastIdleStopIsImmediate(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		consumeDurableCast(nc, "dur", "idle", discardLogger(), stop, func([]byte, func()) {})
+		consumeDurableCast(nc, "dur", "idle", discardLogger(), stop, testMailbox(), func(*letter, func()) {})
 	}()
 	time.Sleep(150 * time.Millisecond) // the consumer exists and is inside a fetch
 

@@ -22,7 +22,6 @@ import (
 	"os"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -33,61 +32,6 @@ import (
 	"github.com/hamicek/aether/internal/singleton"
 	"github.com/hamicek/aether/internal/wire"
 )
-
-// mailboxStats collects the thrall's self-metrics reported on each heartbeat: how many
-// messages it currently holds (depth), how many of those have a handler running right now
-// (running), how long the most recent handler took (latency), how many it has processed in total,
-// and how many calls it dropped unexecuted because their deadline had passed.
-//
-// A message is accounted in three steps: begin when it is received, started when its turn comes
-// and its handler is about to run, end when the handler has returned. A call dropped before its
-// turn ends with drop instead of started/end. So depth - running is what is still waiting.
-type mailboxStats struct {
-	depth     atomic.Int64
-	running   atomic.Int64
-	processed atomic.Uint64
-	expired   atomic.Uint64
-	panics    atomic.Uint64 // handler crashes contained by a web thrall
-	lastNs    atomic.Int64  // duration of the most recent handler, in nanoseconds
-}
-
-func (s *mailboxStats) begin() time.Time {
-	s.depth.Add(1)
-	return time.Now()
-}
-
-// started marks the message's turn: it stops waiting and its handler runs. Paired with end.
-func (s *mailboxStats) started() {
-	s.running.Add(1)
-}
-
-func (s *mailboxStats) end(start time.Time) {
-	s.lastNs.Store(int64(time.Since(start)))
-	s.processed.Add(1)
-	s.running.Add(-1)
-	s.depth.Add(-1)
-}
-
-// drop accounts a message that left the mailbox without being handled (an expired call): it no
-// longer counts toward the depth, and it is not a processed message nor a latency sample.
-func (s *mailboxStats) drop() {
-	s.expired.Add(1)
-	s.depth.Add(-1)
-}
-
-func (s *mailboxStats) snapshot() wire.HeartbeatMetrics {
-	// running is read before depth: a message that starts in between then shows as held and not
-	// yet running, never as more running than held.
-	running := s.running.Load()
-	return wire.HeartbeatMetrics{
-		MailboxDepth:     int(s.depth.Load()),
-		MailboxLatencyMs: float64(s.lastNs.Load()) / float64(time.Millisecond),
-		ProcessedTotal:   s.processed.Load(),
-		ExpiredTotal:     s.expired.Load(),
-		InFlight:         int(running),
-		PanicsTotal:      s.panics.Load(),
-	}
-}
 
 // Ctx is passed to init and to every handler. WE DO NOT HIDE NATS BEHIND THE THRALL -
 // a thrall has full access to JetStream, KV and its own subjects via Ctx.NATS.
@@ -169,13 +113,20 @@ func opNames[V any](handlers map[string]V) []string {
 	return ops
 }
 
-// Start connects the thrall to the ether and runs its lifecycle. It blocks until a
-// controlled shutdown (ctl:drain), then calls Terminate and disconnects.
 // connectOptions builds the NATS connect options for a thrall: its name plus, when
 // the lord injected them, the TLS CA and nkey seed for a secured bus. Absent env =
 // no option, so a thrall on an unsecured bus connects exactly as before.
-func connectOptions(name string) ([]nats.Option, error) {
-	opts := []nats.Option{nats.Name(name)}
+//
+// The client library reports a subscription that fell behind its pending limit (and
+// started dropping messages) once per episode; it is logged here. How many messages it
+// dropped is in the heartbeat's nats_dropped_total. Other asynchronous errors are left
+// unreported, as they always were.
+func connectOptions(name string, log *slog.Logger) ([]nats.Option, error) {
+	opts := []nats.Option{nats.Name(name), nats.ErrorHandler(func(_ *nats.Conn, sub *nats.Subscription, err error) {
+		if errors.Is(err, nats.ErrSlowConsumer) && sub != nil {
+			log.Warn("nats client dropping messages: the subscription is past its pending limit", slog.String("subject", sub.Subject))
+		}
+	})}
 	if ca := os.Getenv("AETHER_NATS_CA"); ca != "" {
 		opts = append(opts, nats.RootCAs(ca))
 	}
@@ -189,6 +140,8 @@ func connectOptions(name string) ([]nats.Option, error) {
 	return opts, nil
 }
 
+// Start connects the thrall to the ether and runs its lifecycle. It blocks until a
+// controlled shutdown (ctl:drain), then calls Terminate and disconnects.
 func Start[S any](def Def[S]) error {
 	return run(def, dispatch{concurrency: serialized})
 }
@@ -231,7 +184,8 @@ func run[S any](def Def[S], how dispatch) error {
 	}
 	durable := os.Getenv("AETHER_DURABLE") == "1"
 
-	opts, err := connectOptions(name)
+	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
+	opts, err := connectOptions(name, log)
 	if err != nil {
 		return err
 	}
@@ -240,7 +194,6 @@ func run[S any](def Def[S], how dispatch) error {
 		return err
 	}
 	processClient.Store(NewClient(nc, app))
-	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
 	ctx := &Ctx{NATS: nc, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
 
 	state, err := def.Init(ctx)
@@ -248,9 +201,11 @@ func run[S any](def Def[S], how dispatch) error {
 		return err
 	}
 
-	// Serialized mailbox: a mutex around every state change (call and cast).
+	// Serialized handling: a mutex around every state change (call and cast). The mailbox in front
+	// of it bounds what may wait for the mutex.
 	var mu sync.Mutex
 	stats := &mailboxStats{}
+	mb := newMailbox(mailboxLimitsFromEnv(), stats, log)
 
 	// The last handler failure, reported in the self-description. It has its own lock because the
 	// heartbeat goroutine reads it while a handler writes it under the mailbox lock.
@@ -274,7 +229,7 @@ func run[S any](def Def[S], how dispatch) error {
 	// dyingBreath publishes one final heartbeat carrying the last error and flushes it, so the lord
 	// learns WHY a thrall escalated before it sees the process exit. Used only on the crash path.
 	dyingBreath := func() {
-		publishHeartbeat(nc, name, stats, describe)
+		publishHeartbeat(nc, name, mb, describe)
 		_ = nc.Flush()
 	}
 
@@ -341,20 +296,20 @@ func run[S any](def Def[S], how dispatch) error {
 		exitProcess(exitPanic)
 	}
 
-	processCall := func(msg *nats.Msg) {
+	processCall := func(l *letter) {
+		defer l.done()
 		var e wire.Envelope
-		if json.Unmarshal(msg.Data, &e) != nil {
+		if json.Unmarshal(l.data, &e) != nil {
 			return
 		}
-		respond := replier(nc, msg, e, lastErr, log)
-		start := stats.begin()
+		respond := replier(nc, l.msg, e, lastErr, log)
 		mu.Lock()
 		defer mu.Unlock()
 		if gate.drop(e, respond) {
 			return
 		}
 		stats.started()
-		defer stats.end(start)
+		defer stats.end(l.received)
 		ctx.Trace = orNewTrace(e.Trace)
 		ctx.MsgID = e.ID
 		log.Debug("handling call", slog.String("op", e.Op), slog.String("trace", ctx.Trace))
@@ -393,26 +348,27 @@ func run[S any](def Def[S], how dispatch) error {
 		respond(okReply(e, reply))
 	}
 
-	// onCall is what a received call goes to: the mailbox above, or - for a concurrent web thrall -
-	// a pool that runs up to concurrency handlers at once over the state Init returned. That state
-	// is captured here, before any message is read, and never reassigned, so the handlers share it
-	// without the mailbox lock; each gets its own Ctx, since Trace and MsgID differ per request.
-	// Idempotency dedup belongs to the mailbox and is not consulted here (StartWeb never asks for it).
+	// onCall is what an admitted call goes to: the serialized handling above, or - for a concurrent
+	// web thrall - a pool that runs up to concurrency handlers at once over the state Init returned.
+	// That state is captured here, before any message is read, and never reassigned, so the handlers
+	// share it without the mailbox lock; each gets its own Ctx, since Trace and MsgID differ per
+	// request. Idempotency dedup belongs to the serialized handling and is not consulted here
+	// (StartWeb never asks for it). Either way onCall owns the letter and sees that it is done.
 	onCall := processCall
-	var pool *callPool
 	if concurrency > serialized {
 		shared := state
-		// The mailbox keeps rewriting ctx (a stray cast still sets its trace), so the pooled
-		// requests are cut from a copy taken before anything runs.
+		// The serialized handling keeps rewriting ctx (a stray cast still sets its trace), so the
+		// pooled requests are cut from a copy taken before anything runs.
 		base := *ctx
-		pool = newCallPool(concurrency, gate, stats)
-		onCall = func(msg *nats.Msg) {
+		pool := newCallPool(concurrency, gate, stats)
+		onCall = func(l *letter) {
 			var e wire.Envelope
-			if json.Unmarshal(msg.Data, &e) != nil {
+			if json.Unmarshal(l.data, &e) != nil {
+				l.done()
 				return
 			}
-			respond := replier(nc, msg, e, lastErr, log)
-			pool.submit(e, respond, func() {
+			respond := replier(nc, l.msg, e, lastErr, log)
+			pool.submit(l, e, respond, func() {
 				reqCtx := base
 				reqCtx.Trace = orNewTrace(e.Trace)
 				reqCtx.MsgID = e.ID
@@ -441,13 +397,12 @@ func run[S any](def Def[S], how dispatch) error {
 	// ackDurable acknowledges the source JetStream message (durable cast); it is nil for a
 	// non-durable core cast, which needs no ack. On escalation the poison cast is acked before
 	// the crash, so it is not redelivered into a loop after the restart.
-	processCast := func(data []byte, ackDurable func()) {
+	processCast := func(l *letter, ackDurable func()) {
 		var e wire.Envelope
-		if json.Unmarshal(data, &e) != nil {
+		if json.Unmarshal(l.data, &e) != nil {
 			return
 		}
-		start := stats.begin()
-		defer stats.end(start)
+		defer stats.end(l.received)
 		mu.Lock()
 		defer mu.Unlock()
 		stats.started()
@@ -510,52 +465,23 @@ func run[S any](def Def[S], how dispatch) error {
 		}
 	}
 
+	// The mailbox hands each admitted message over in arrival order. A call goes to onCall, which
+	// owns it; a cast is handled right here, so the next message waits until it is done.
+	deliver := func(l *letter) {
+		if lastToken(l.msg.Subject) == "call" {
+			onCall(l)
+			return
+		}
+		processCast(l, nil) // core cast: no ack
+		l.done()
+	}
+
 	stop := make(chan struct{})
 	stopped := false
 
-	// The goroutines that read messages off the bus. Drain waits for them to finish before it
-	// waits for the work they handed over: a reader notices stop only between two reads, so one
-	// more message may still be taken after stop, and it must be finished like any other.
-	var readers sync.WaitGroup
-	read := func(loop func()) {
-		readers.Add(1)
-		go func() {
-			defer readers.Done()
-			loop()
-		}()
-	}
-
-	if durable {
-		// Durable: call/info over core, cast via a durable JetStream consumer.
-		callSub, err := nc.SubscribeSync(wire.Call(app, name))
-		if err != nil {
-			return err
-		}
-		read(func() { verbLoop(callSub, stop, onCall) })
-
-		infoSub, err := nc.SubscribeSync(wire.Info(app, name))
-		if err != nil {
-			return err
-		}
-		read(func() { verbLoop(infoSub, stop, func(_ *nats.Msg) {}) }) // TODO handleInfo
-
-		read(func() { consumeDurableCast(nc, app, name, log, stop, processCast) })
-	} else {
-		// Non-durable: a single wildcard subscription (call/cast/info) -> FIFO.
-		dataSub, err := nc.SubscribeSync(wire.Data(app, name))
-		if err != nil {
-			return err
-		}
-		read(func() {
-			verbLoop(dataSub, stop, func(msg *nats.Msg) {
-				switch lastToken(msg.Subject) {
-				case "call":
-					onCall(msg)
-				case "cast":
-					processCast(msg.Data, nil) // core cast: no ack
-				}
-			})
-		})
+	finishMailbox, err := listen(nc, app, name, durable, mb, deliver, processCast, log, stop)
+	if err != nil {
+		return err
 	}
 
 	// ctl: controlled shutdown from the lord (drain / shutdown)
@@ -572,7 +498,7 @@ func run[S any](def Def[S], how dispatch) error {
 		return err
 	}
 
-	go heartbeat(nc, name, stats, describe, stop)
+	go heartbeat(nc, name, mb, describe, stop)
 
 	if err := startFencingIfSingleton(nc, name, log, stop); err != nil {
 		return err
@@ -582,13 +508,11 @@ func run[S any](def Def[S], how dispatch) error {
 	}
 
 	<-stop
-	// Drain: nothing new is read from here on. What was already received is finished first - a
-	// pooled call that is running or still waiting for a slot (the latter runs or expires by its
-	// deadline), then the handler holding the mailbox - and only then is the thrall terminated.
-	readers.Wait()
-	if pool != nil {
-		pool.wait()
-	}
+	// Drain: nothing new is admitted from here on. Everything the mailbox already admitted is
+	// finished first - the handler in hand, the messages queued behind it, a pooled call running or
+	// still waiting for a slot (which runs or expires by its deadline) - and only then is the thrall
+	// terminated.
+	finishMailbox()
 	mu.Lock()
 	final := state
 	mu.Unlock()
@@ -637,7 +561,8 @@ func stopping(stop <-chan struct{}) bool {
 }
 
 // verbLoop reads messages from a synchronous subscription and passes them to the handler
-// (serialized - one message at a time), until stop arrives. A stop does not wait out the read
+// (serialized - one message at a time), until stop arrives. It serves what stays outside the
+// mailbox (a durable thrall's info subject); calls and casts go through the mailbox. A stop does not wait out the read
 // in progress: the subscription is closed, which makes a blocked read return at once, so an idle
 // thrall drains immediately. Messages the subscription still buffered are not handled; a message
 // already taken is.
@@ -685,7 +610,10 @@ const (
 // consumeDurableCast reads casts from a durable JetStream consumer with explicit ack.
 // While the thrall is down, casts accumulate in the stream (the lord created it) and are
 // drained on its return. At-least-once -> handlers must be idempotent.
-func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop <-chan struct{}, processCast func([]byte, func())) {
+//
+// Each cast is held in the mailbox while processCast handles it, so it counts toward the depth
+// like a core message; it is not refused, since the consumer has already taken it.
+func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop <-chan struct{}, mb *mailbox, processCast func(*letter, func())) {
 	js, err := nc.JetStream()
 	if err != nil {
 		log.Error("jetstream unavailable", slog.Any("err", err))
@@ -735,11 +663,15 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 			if stopping(stop) {
 				return
 			}
-			m := m
+			l, ok := mb.hold(m.Data)
+			if !ok {
+				return // the drain closed the mailbox: this cast and the rest stay unacknowledged
+			}
 			// On escalation processCast acks (synchronously) before it crashes, so the poison
 			// cast is not redelivered; the happy path returns here and we ack in arrival order.
-			processCast(m.Data, func() { _ = m.AckSync() }) // process ...
-			_ = m.Ack()                                     // ... and only then ack (in arrival order -> FIFO)
+			processCast(l, func() { _ = m.AckSync() }) // process ...
+			l.done()
+			_ = m.Ack() // ... and only then ack (in arrival order -> FIFO)
 		}
 	}
 }
@@ -807,8 +739,8 @@ func (e *lastError) get() (string, int64) {
 
 // publishHeartbeat sends one liveness beat carrying the thrall's metrics and self-description.
 // Shared by the periodic loop and the crash-path dying breath. describe may return nil to attach none.
-func publishHeartbeat(nc *nats.Conn, name string, stats *mailboxStats, describe func() *wire.ThrallDescribe) {
-	m := stats.snapshot()
+func publishHeartbeat(nc *nats.Conn, name string, metrics metricsSource, describe func() *wire.ThrallDescribe) {
+	m := metrics.snapshot()
 	m.Describe = describe()
 	hb := wire.Envelope{V: 1, Kind: wire.KindHB, To: name, TS: time.Now().UnixMilli(),
 		Payload: mustMarshal(m)}
@@ -818,8 +750,8 @@ func publishHeartbeat(nc *nats.Conn, name string, stats *mailboxStats, describe 
 // heartbeat publishes the thrall's liveness beat at the lord-configured interval. describe returns
 // the self-description to attach to each beat (a fresh value per tick, so a mutable field such as the
 // last error is picked up as it changes); it may return nil to attach none.
-func heartbeat(nc *nats.Conn, name string, stats *mailboxStats, describe func() *wire.ThrallDescribe, stop <-chan struct{}) {
-	tick := func() { publishHeartbeat(nc, name, stats, describe) }
+func heartbeat(nc *nats.Conn, name string, metrics metricsSource, describe func() *wire.ThrallDescribe, stop <-chan struct{}) {
+	tick := func() { publishHeartbeat(nc, name, metrics, describe) }
 	tick()
 	// Beat at the interval the lord injected (AETHER_HEARTBEAT_INTERVAL_MS); default 2s. The lord
 	// derives its reaper threshold from the same value, so they never drift.

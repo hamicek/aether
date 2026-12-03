@@ -3,6 +3,7 @@ package thrall
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hamicek/aether/internal/obs"
 	"github.com/hamicek/aether/internal/wire"
@@ -29,7 +30,7 @@ func newEventRunner(handlers []Handler) *eventRunner {
 
 // emit dispatches one cast event to the manager.
 func emit(r *eventRunner, op string) {
-	r.dispatch(Event{Op: op, Kind: wire.KindCast}, "")
+	r.dispatch(Event{Op: op, Kind: wire.KindCast}, "", time.Now())
 }
 
 // stateOf reads a handler's current state under the runner's lock.
