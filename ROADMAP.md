@@ -102,9 +102,10 @@ Still open:
 **Delivered** (see [Security](./README.md#security) and [DESIGN.md §11b / §14](./DESIGN.md)): the
 embedded server can be exposed on the network with **server-side TLS and mandatory nkey auth**
 (`[nats.security]`); a **least-privilege** tier gives the lord, thralls and operator their own nkey
-identities with deny-based subject permissions that make `aether._lord.>` node-local *by permission*
-on a networked bus (a thrall cannot drive supervision, an operator cannot forge control,
-administer JetStream or drain a durable mailbox); and
+identities with deny-based subject permissions that keep `aether._lord.>` node-local *by permission*
+on a networked bus against mistakes (a thrall cannot command sibling thralls or forge lifecycle
+events, an operator cannot forge control, administer JetStream, drain a durable mailbox or create
+a consumer), though not yet against a deliberate misuse of a role identity (see below); and
 **credentials rotate without downtime** - replace a cert/key (or nkey) file in place and send
 `SIGHUP`, and the server reloads via `ReloadOptions` (a TLS rotation keeps live connections, an nkey
 rotation lets the new key in and the old out). Client-side auth against an *external* bus
@@ -121,6 +122,13 @@ Still open:
   operator boundaries. Per-thrall identities would be a separate step.
 - **Deny-based, not an allow-list.** The role permissions allow everything and subtract the
   dangerous subjects (so JetStream and KV keep working); a stricter allow-list is not attempted.
+- **An account boundary for runtime state.** The server never checks a request's reply subject
+  against publish permissions, and JetStream answers every request (API response, PubAck, direct
+  get) from its internal client onto it, so an operator or a thrall can still have server-generated
+  content or a message it stored published onto the lord's control subjects, a runtime KV bucket or
+  an event log. Subject permissions cannot close this; a separate NATS account for the runtime state
+  and the lord's control subjects can. Until it exists the role tier guards against mistakes, not
+  against a deliberate misuse of the operator or thrall identity.
 - **nats-server reload-under-load race.** Reloading credentials while heavy traffic flows trips a
   data race *inside* nats-server v2.10.20 (its authorization reload racing message delivery),
   surfaced by the secured soak under the Go race detector - not aether code, and not hit in a normal

@@ -73,8 +73,9 @@ type Auth struct {
 // identity with full rights (encrypted and authenticated, but no role separation). The per-role
 // seeds (LordNkey / ThrallNkey / OperatorNkey, all three together) are the *least-privilege* tier:
 // each of the lord, thralls and operator gets its own identity with a role-scoped permission set,
-// so a thrall cannot drive supervision (see securedServerOptions). Set one shape or the other, never
-// a mix. mTLS is a later opt-in.
+// so a thrall cannot drive supervision (see securedServerOptions; rolePermissions names the limit
+// of subject permissions, which guard against mistakes rather than a deliberate misuse of a role
+// identity). Set one shape or the other, never a mix. mTLS is a later opt-in.
 type Security struct {
 	Listen  string `toml:"listen"`   // network bind, e.g. "0.0.0.0:4222"
 	TLSCert string `toml:"tls_cert"` // path to the server certificate (PEM)

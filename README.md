@@ -88,7 +88,7 @@ Everything below is implemented and exercised for real (see the manifests in `ex
 | **Event-sourced rebuild** | ✅ | `event_log=true` -> `Append` events to a retention log, `Rebuild` state from it in init - **state survives a restart** by replaying the log, not a snapshot. See [Event-sourced rebuild](#event-sourced-rebuild) |
 | **External NATS** | ✅ | `mode="external"` is purely a config switch - the same stack against a real cluster |
 | **Embedded leaf spoke** | ✅ | `[nats.leaf]` -> the embedded bus joins a hub as a leaf node, bound into its site's account with its own JetStream domain; a single-binary site, no spoke NATS config - see [Multi-node](#multi-node-and-isolation) |
-| **Secured bus** | ✅ | `[nats.security]` -> a networked embedded bind with server TLS + mandatory nkey; one shared identity or three least-privilege roles (lord/thrall/operator) whose permissions keep `aether._lord.>` node-local; credential rotation without downtime via `SIGHUP` - see [Security](#security) |
+| **Secured bus** | ✅ | `[nats.security]` -> a networked embedded bind with server TLS + mandatory nkey; one shared identity or three least-privilege roles (lord/thrall/operator) whose permissions keep `aether._lord.>` node-local against mistakes (not yet against a deliberate misuse of a role identity); credential rotation without downtime via `SIGHUP` - see [Security](#security) |
 | **Singleton** | ✅ | `scope="singleton"` -> a distributed KV-CAS lock: **at most one _live_ instance within the app** (overlap bounded by the lock TTL), not a strict single-writer - see [Singleton fencing](#singleton-fencing-liveness-not-write-exclusivity) |
 | **Dynamic supervisor** | ✅ | `ctx.StartChild(spec)` / `ctx.StopChild(name)` -> spawn/stop thralls at runtime, supervised one_for_one, outside manifest groups; idempotent on name |
 | **HTTP edge (ingress)** | ✅ | `[[edge.http]]` -> a built-in HTTP server maps routes to a thrall op (call/cast) with no code, supervised as a singleton thrall - see [HTTP edge](#http-edge-ingress) |
@@ -1182,32 +1182,62 @@ thrall_nkey   = "/etc/aether/thrall.nk"    # workers: data plane, but not superv
 operator_nkey = "/etc/aether/operator.nk"  # CLI / dashboard: call/cast and observe, not control
 ```
 
-The server then enforces a role-scoped permission set: a thrall cannot command sibling thralls,
-forge lifecycle events, or write the fencing leases it only reads; an operator cannot drive
-supervision, write the runtime KV buckets or event logs, or administer JetStream; only the lord may use
-`aether._lord.>`. This is what makes `aether._lord.>` node-local **by permission** on a
-networked bus, not merely by non-export. The lord connects as the lord, injects the thrall identity
+The server then enforces a role-scoped permission set on each client's own publishes: a thrall
+cannot command sibling thralls, forge lifecycle events, or write the fencing leases it only reads; an
+operator cannot drive supervision, write the runtime KV buckets or event logs, or administer
+JetStream. This is what keeps `aether._lord.>` node-local **by permission** on a networked bus, not
+merely by non-export, within one limit the permissions cannot close (the reply subject of a request,
+the last of the limits below): the tier guards against mistakes, not against someone deliberately
+misusing the operator or thrall identity. The lord connects as the lord, injects the thrall identity
 into thralls, and the operator endpoint carries the operator identity. A reference manifest is [`examples/counter/aether-secure-embedded.toml`](./examples/counter/aether-secure-embedded.toml).
 
-The operator may not create, restore, delete, purge or reconfigure a stream, delete one of its
-messages, fetch from or acknowledge on a consumer, or delete a consumer. Creation is on the list
-because JetStream acts through its own internal client, which publish permissions do not reach: a
-stream of the operator's own could RePublish into a runtime KV bucket or onto the lord's control
-subject. The registry, the fencing leases, the delivery ledger, the durable mailboxes and the event
-logs all live in streams, and a stream name is a single subject token that cannot be matched by
-prefix, so the ban covers every stream, the application's own included. JetStream administration
-belongs to the lord identity (or whoever runs NATS); the operator still reads every stream and KV
-bucket (`ps`, `describe`, KV watches). An operator script that creates, purges, updates or deletes
-streams needs the lord identity. A refused JetStream request gets no error reply: the server only
-reports the violation asynchronously, so the client waits out its JetStream timeout.
+The operator may not create, restore, delete, purge, reconfigure or snapshot a stream, delete one of
+its messages, or create, update, fetch from, acknowledge on or delete a consumer. Creation is on the
+list because JetStream acts through its own internal client, which publish permissions do not reach:
+a stream of the operator's own could RePublish into a runtime KV bucket or onto the lord's control
+subject, and a push consumer delivers to the deliver subject named in its create request, so it
+could carry a message the operator stored in an application's KV bucket onto the lord's control
+subject (a spawn the lord runs), into a runtime KV bucket or onto the lifecycle events. A stream
+snapshot names its deliver subject in the request body the same way. These denies close the paths
+whose destination travels in a stream's configuration or in a request body; a destination given as
+the reply subject of a request stays open (the last limit below). The registry, the fencing leases,
+the delivery ledger, the durable mailboxes and the event logs all live in streams, and a stream name
+is a single subject token that cannot be matched by prefix, so the ban covers every stream, the
+application's own included. JetStream administration belongs to the lord identity (or whoever runs
+NATS); the operator still reads any KV key or stream message by direct get, and stream info (`ps`,
+`describe`, KV `Get`). An operator script that creates, purges, updates, deletes or snapshots
+streams, or creates a consumer, needs the lord identity. A refused JetStream request gets no error
+reply: the server only reports the violation asynchronously, so the client waits out its JetStream
+timeout.
 
-Three honest limits: the permissions are **deny-based** (allow all, subtract the dangerous subjects),
-chosen so JetStream and KV keep working - it is not a strict allow-list. A single shared thrall
-identity does **not** isolate one thrall from another (name-scoped channels stay open across
-thralls); the roles isolate the lord / thrall / operator boundaries, not thrall-vs-thrall. And the
-operator can still reconfigure a durable thrall's consumer (its ack wait or max deliver): a consumer
-update shares its subject with the consumer create that KV watches need. It cannot take a cast out
-of a mailbox.
+On an **external** bus the policy is yours: deny your operator users the same subjects, including
+`$JS.API.CONSUMER.CREATE.>` and `$JS.API.STREAM.SNAPSHOT.*` (without them, a push consumer or a
+snapshot delivers onto a subject the user is denied). The reply-subject limit below holds there too.
+
+Four honest limits:
+
+- The permissions are **deny-based** (allow all, subtract the dangerous subjects), chosen so
+  JetStream and KV keep working - it is not a strict allow-list.
+- A single shared thrall identity does **not** isolate one thrall from another (name-scoped channels
+  stay open across thralls); the roles isolate the lord / thrall / operator boundaries, not
+  thrall-vs-thrall.
+- The operator has no KV `Keys()` or `Watch()`: nats.go runs both over a consumer, which the
+  operator may not create. The `aether` CLI needs neither; an operator tool that does runs with the
+  lord identity.
+- **The reply subject of a request is not checked.** The server checks the subject a client
+  publishes to against its permissions, never the reply subject the message carries, and JetStream
+  publishes every answer (an API response, a PubAck, the stored message a direct get returns) from
+  its internal client onto that reply subject. So an operator, and a thrall, can still have
+  server-generated content, or a message it stored in a bucket it may write, published onto a
+  subject it is denied: an API response sent into the lord-liveness bucket overwrites the app's
+  lease and every fenced thrall exits; a spawn envelope stored in an application's KV bucket and
+  direct-got with the lord's control subject as the reply reaches the lord as a command it runs; a
+  stored rollup direct-got into a runtime bucket wipes it; a cast into a durable mailbox whose reply
+  is an event log appends to that log. Subject permissions cannot express a rule on reply subjects.
+  The boundary that holds is a separate NATS account for the runtime state and the lord's control
+  subjects, which is not built yet (see [ROADMAP.md](./ROADMAP.md)). Until then the role tier
+  **guards against mistakes, not against someone deliberately misusing the operator or thrall
+  identity**: give those identities only to clients you would trust not to turn against the node.
 
 **Rotating credentials without downtime.** To renew a certificate or a key on a running node, replace
 the file in place (the same path the manifest points at) and send the process **`SIGHUP`**; the

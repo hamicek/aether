@@ -116,10 +116,10 @@ func (r *Registry) Get(name string) (Entry, bool, error) {
 // List returns all registry records.
 //
 // The keys come from the subjects the bucket's stream holds, not from KV Keys. Keys reads them
-// through an ordered consumer it deletes when done, and the least-privilege operator role may not
-// delete a consumer (it could otherwise stall a durable thrall), so for `aether ps` that delete
-// would wait out the JetStream timeout on every call. A key whose last message is a delete or purge
-// marker is still a subject of the stream; Get reports it missing and it is skipped below.
+// through an ordered consumer, and the least-privilege operator role may not create a consumer (a
+// push consumer would deliver around its publish permissions), so for `aether ps` Keys would be
+// refused and wait out the JetStream timeout. A key whose last message is a delete or purge marker
+// is still a subject of the stream; Get reports it missing and it is skipped below.
 func (r *Registry) List() ([]NamedEntry, error) {
 	keys, err := r.keys()
 	if err != nil {
