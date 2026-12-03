@@ -243,6 +243,15 @@ class MailboxRoomTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(waiting.done())
         waiting.cancel()
 
+    async def test_wait_closed_returns_once_the_mailbox_closes(self):
+        box = _mailbox()
+        closing = asyncio.ensure_future(box.wait_closed())
+        await asyncio.sleep(0)
+        self.assertFalse(closing.done())
+        box.close()
+        await asyncio.wait_for(closing, timeout=1)
+        await asyncio.wait_for(box.wait_closed(), timeout=1)  # and at once from then on
+
 
 class LibraryDropTest(unittest.IsolatedAsyncioTestCase):
     def test_only_drops_on_a_mailbox_subscription_are_counted(self):

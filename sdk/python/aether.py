@@ -24,7 +24,7 @@ import weakref
 from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import nats
 from nats.aio.subscription import DEFAULT_SUB_PENDING_MSGS_LIMIT
@@ -601,7 +601,7 @@ class _Mailbox:
     messages and the message keeps the total within max_bytes. A message that does not fit is the
     caller's to turn away - a call with refuse_call (answered "overloaded"), a cast with drop_cast.
     enter takes a message in without asking, for what the bound does not apply to: a state
-    timeout, and a durable cast, whose flow its consumer bounds.
+    timeout, and a durable cast, which its consumer fetched only because there was room for it.
 
     An admitted message ends exactly once: finish when its handler ran (after started), release
     when it left without running (dropped past its deadline, refused, cancelled while it waited).
@@ -628,6 +628,7 @@ class _Mailbox:
         self._episode: Optional[_OverloadEpisode] = None
         self._feeds: list = []  # the library subscriptions the mailbox is fed from
         self._closed = False
+        self._closing = asyncio.Event()  # set once the mailbox is closed
         self._room = asyncio.Event()  # set while the mailbox holds fewer than max messages
         self._room.set()
 
@@ -735,7 +736,12 @@ class _Mailbox:
         """Stop taking messages in: the thrall is stopping. What is already admitted is still
         finished; what still waits in the library is not, so it no longer counts towards the depth."""
         self._closed = True
+        self._closing.set()
         self._feeds = []
+
+    async def wait_closed(self) -> None:
+        """Return once the mailbox is closed."""
+        await self._closing.wait()
 
     # --- the heartbeat ---
 
@@ -1147,41 +1153,150 @@ def _or_new_trace(trace: str) -> str:
 
 # Durable consumer tuning (mirrors the Go/TS SDKs). Fetching a batch amortizes the per-message
 # server round-trip a fetch(1) loop pays per cast; the batch is processed and acked in arrival
-# order, so FIFO holds in the happy path. ack_wait bounds how long the last message in a batch
-# may sit unacked while earlier ones process; max_ack_pending (>= batch) bounds in-flight unacked.
+# order, so FIFO holds in the happy path. A batch is never larger than the room left in the
+# mailbox. The consumer config below applies only to a consumer this SDK creates: one that exists
+# already is attached as it is, and its own ack wait is read back. max_ack_pending (>= batch)
+# bounds the in-flight unacked casts the server hands out.
 _DURABLE_BATCH = 128
-_DURABLE_FETCH_TIMEOUT = 1  # seconds; keeps the stop check responsive
-_DURABLE_ACK_WAIT = 30  # seconds
+_DURABLE_FETCH_TIMEOUT = 1  # seconds, at most; keeps the loop turning
+_DURABLE_ACK_WAIT = 30  # seconds; also what is assumed when the consumer's own cannot be read
 _DURABLE_MAX_ACK_PENDING = 512
 
 
-async def _cast_pull_loop(nc, app: str, name: str, stop: asyncio.Event, on_cast: Callable[..., Any]) -> None:
-    """Drain casts from a durable JetStream consumer with explicit ack, in batches.
+class _DurableConsumer:
+    """The durable side of a thrall's mailbox: casts pulled from its JetStream consumer with
+    explicit ack. While the thrall is down, casts accumulate in the stream (the lord created it)
+    and are drained on its return. At-least-once -> on_cast must be idempotent.
 
-    While the thrall is down, casts accumulate in the stream (the lord created it) and are
-    drained on its return. At-least-once -> on_cast must be idempotent.
-    """
-    js = nc.jetstream()
-    psub = await js.pull_subscribe(
-        _sub_cast(app, name),
-        durable=name,
-        stream=_stream(app, name),
-        config=ConsumerConfig(
-            deliver_policy=DeliverPolicy.ALL,
-            ack_wait=_DURABLE_ACK_WAIT,
-            max_ack_pending=_DURABLE_MAX_ACK_PENDING,
-        ),
-    )
-    while not stop.is_set():
+    It fetches only as many casts as the mailbox has room for, by count (nats-py's fetch takes no
+    byte limit, so a batch may hold up to _DURABLE_BATCH x max_payload bytes), and waits for room
+    when there is none. Every cast of a batch is entered into the mailbox the moment it is fetched,
+    so the whole batch counts towards the depth; it is never refused, the consumer already has it.
+    on_cast(envelope, letter, ack_sync) handles one cast and ends its letter; ack_sync acknowledges
+    the cast synchronously, for a handler that escalates and must not have it redelivered into a
+    crash loop. Each cast is acked after on_cast returns, in arrival order.
+
+    Every fetched cast not yet acked - waiting for its turn or running - is reported in progress
+    every ack wait / 3, so neither a slow handler nor a long batch is redelivered while the process
+    lives and stays connected. A handler that blocks the event loop holds the reports up too.
+
+    Closing the mailbox (a drain) stops it: nothing more is fetched, the cast being handled is
+    finished and acked, and the rest of the batch is let go unacknowledged - its places in the
+    mailbox freed, the casts redelivered by the server to the next process after the ack wait.
+    Handling up to a whole batch could outlast the lord's grace period, and nothing is lost."""
+
+    def __init__(self, nc: Any, app: str, name: str, mailbox: _Mailbox, log: Any,
+                 on_cast: Callable[[dict, _Letter, Callable[[], Any]], Any]) -> None:
+        self._nc = nc
+        self._app = app
+        self._name = name
+        self._mailbox = mailbox
+        self._log = log
+        self._on_cast = on_cast
+        self._unacked: deque = deque()  # the fetched casts not yet acked, in arrival order
+
+    async def run(self) -> None:
+        """Fetch and handle casts until the mailbox closes."""
+        psub = await self._subscribe()
+        if psub is None:
+            return
+        ack_wait = await self._ack_wait(psub)
+        reporter = asyncio.create_task(self._report_in_progress(ack_wait / 3))
+        # A cast is not reported until its fetch returns: a fetch as long as the ack wait would let
+        # the first casts of a batch expire on their way in.
+        fetch_timeout = min(_DURABLE_FETCH_TIMEOUT, ack_wait / 3)
         try:
-            msgs = await psub.fetch(_DURABLE_BATCH, timeout=_DURABLE_FETCH_TIMEOUT)
-        except Exception:  # noqa: BLE001  (timeout / no messages)
-            continue
-        for m in msgs:
-            # On escalation on_cast acks (synchronously) before it crashes, so the poison cast is
-            # not redelivered; the happy path returns here and we ack in arrival order.
-            await on_cast(_decode(m.data), ack_durable=m.ack_sync)  # process ...
-            await m.ack()  #                                          ... and only then ack (FIFO)
+            while not self._mailbox.closed:
+                n = min(_DURABLE_BATCH, self._mailbox.room)
+                if n <= 0:
+                    await self._unless_closed(self._mailbox.wait_for_room())
+                    continue
+                try:
+                    msgs = await self._unless_closed(psub.fetch(n, timeout=fetch_timeout))
+                except asyncio.TimeoutError:
+                    continue  # nothing to fetch
+                except Exception as ex:  # noqa: BLE001  (the bus is away; try again shortly)
+                    self._log.debug("durable fetch failed", err=repr(ex))
+                    await self._unless_closed(asyncio.sleep(fetch_timeout))
+                    continue
+                if msgs:
+                    await self._handle(msgs)
+        finally:
+            reporter.cancel()
+
+    async def _subscribe(self) -> Any:
+        """Create the durable consumer, or attach to the one that exists; None when neither works."""
+        try:
+            return await self._nc.jetstream().pull_subscribe(
+                _sub_cast(self._app, self._name),
+                durable=self._name,
+                stream=_stream(self._app, self._name),
+                config=ConsumerConfig(
+                    deliver_policy=DeliverPolicy.ALL,
+                    ack_wait=_DURABLE_ACK_WAIT,
+                    max_ack_pending=_DURABLE_MAX_ACK_PENDING,
+                ),
+            )
+        except Exception as ex:  # noqa: BLE001
+            self._log.error("durable consumer setup failed", err=repr(ex))
+            return None
+
+    async def _ack_wait(self, psub: Any) -> float:
+        """The consumer's own ack wait in seconds (nats-py converts it from nanoseconds), or the
+        default when it cannot be read."""
+        try:
+            ack_wait = (await psub.consumer_info()).config.ack_wait
+        except Exception as ex:  # noqa: BLE001
+            self._log.warn("reading the durable consumer's ack wait failed, assuming the default",
+                           err=repr(ex), ack_wait_s=_DURABLE_ACK_WAIT)
+            return _DURABLE_ACK_WAIT
+        return ack_wait if ack_wait and ack_wait > 0 else _DURABLE_ACK_WAIT
+
+    async def _handle(self, msgs: list) -> None:
+        """Handle one fetched batch in arrival order, each cast acked after its handler. A drain
+        ends the batch before the next cast's turn."""
+        waiting = deque((m, self._mailbox.enter(len(m.data))) for m in msgs)
+        self._unacked.extend(msgs)
+        try:
+            while waiting and not self._mailbox.closed:
+                m, letter = waiting.popleft()  # from here on, the letter is on_cast's to end
+                e = _as_envelope(m.data, self._log, m.subject)
+                if e is None:
+                    self._mailbox.release(letter)  # acked below, or it would come back forever
+                else:
+                    await self._on_cast(e, letter, m.ack_sync)
+                self._unacked.popleft()
+                await m.ack()
+        finally:
+            # What a drain (or a cancel) leaves of the batch stays unacknowledged, to be redelivered;
+            # only its places in the mailbox are given back.
+            for _, letter in waiting:
+                self._mailbox.release(letter)
+            self._unacked.clear()
+
+    async def _report_in_progress(self, every: float) -> None:
+        """Tell the server, every interval, that each fetched cast not yet acked is still being
+        worked on, which restarts its ack wait."""
+        while True:
+            await asyncio.sleep(every)
+            for m in list(self._unacked):
+                try:
+                    await m.in_progress()
+                except Exception as ex:  # noqa: BLE001
+                    self._log.debug("reporting a durable cast in progress failed", err=repr(ex))
+
+    async def _unless_closed(self, aw: Awaitable[Any]) -> Any:
+        """The result of aw, or None when the mailbox closes first; aw is then abandoned (a fetch
+        cut short leaves what it was sent unacknowledged, to be redelivered)."""
+        work = asyncio.ensure_future(aw)
+        closing = asyncio.ensure_future(self._mailbox.wait_closed())
+        try:
+            done, _ = await asyncio.wait((work, closing), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            closing.cancel()
+            if not work.done():
+                work.cancel()
+        return work.result() if work in done else None
 
 
 # Handler shapes hold the GenServer semantics:
@@ -1760,13 +1875,9 @@ async def start(defn: ThrallDef) -> None:
             else:  # cancelled while it waited for the lock
                 mailbox.release(letter)
 
-    async def durable_cast(e: dict, ack_durable: Optional[Callable[[], Any]] = None) -> None:
-        # A durable cast is fetched by its consumer one at a time, which bounds it; it is accounted
-        # in the mailbox without the admission check.
-        await process_cast(e, mailbox.enter(), ack_durable)
-
     tasks: list[asyncio.Task] = [asyncio.create_task(queue.run())]
     inbound: list = []  # the core subscriptions messages are read from; a drain closes them first
+    consumer: Optional[asyncio.Task] = None  # the durable consumer's task; a drain waits for it
 
     if durable:
         # Durable: call/info over core, cast via a durable JetStream consumer.
@@ -1778,9 +1889,10 @@ async def start(defn: ThrallDef) -> None:
             async for _msg in info_sub.messages:
                 pass  # TODO handle_info
 
+        consumer = asyncio.create_task(_DurableConsumer(nc, app, name, mailbox, log, process_cast).run())
         tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast)))
         tasks.append(asyncio.create_task(info_loop()))
-        tasks.append(asyncio.create_task(_cast_pull_loop(nc, app, name, stop, durable_cast)))
+        tasks.append(consumer)
     else:
         # Non-durable: a single wildcard subscription (call/cast/info) -> FIFO.
         data_sub = await _subscribe_mailbox(nc, _sub_data(app, name), mailbox)
@@ -1797,13 +1909,16 @@ async def start(defn: ThrallDef) -> None:
                 # Stop reading first, as the Go SDK does: with the mailbox closed and the
                 # subscriptions gone nothing new is taken (a caller is told at once that nobody is
                 # listening, instead of waiting for a reply that will not come). Then finish all the
-                # mailbox admitted - the queued messages, the pooled calls that are running or
-                # waiting for a slot, then the handler holding the lock - and flush the replies
-                # before the connection goes.
+                # mailbox admitted - the queued messages, the durable cast in hand (the rest of its
+                # batch is left for redelivery), the pooled calls that are running or waiting for a
+                # slot, then the handler holding the lock - and flush the replies and acks before
+                # the connection goes.
                 mailbox.close()
                 for sub in inbound:
                     await sub.unsubscribe()
                 await queue.join()
+                if consumer is not None:
+                    await asyncio.wait((consumer,))
                 if pool is not None:
                     await pool.drain()
                 async with lock:
@@ -2344,12 +2459,14 @@ async def start_fsm(defn: FSM) -> None:
     def on_cast(e: dict, letter: _Letter) -> None:
         queue.put(lambda: handle_cast(e, letter))
 
-    async def durable_cast(e: dict, ack_durable: Optional[Callable[[], Any]] = None) -> None:
-        # Fetched by its consumer one at a time, which bounds it: accounted without the admission check.
-        await handle_cast(e, mailbox.enter())
+    async def durable_cast(e: dict, letter: _Letter, _ack_sync: Callable[[], Any]) -> None:
+        # A reaction cannot escalate (the machine contains every failure), so the cast is always
+        # acked by the consumer once the event has been handled.
+        await handle_cast(e, letter)
 
     tasks: list[asyncio.Task] = [asyncio.create_task(queue.run())]
     inbound: list = []  # the core subscriptions events are read from; a drain closes them first
+    consumer: Optional[asyncio.Task] = None  # the durable consumer's task; a drain waits for it
 
     if durable:
         call_sub = await _subscribe_mailbox(nc, _sub_call(app, name), mailbox)
@@ -2360,9 +2477,10 @@ async def start_fsm(defn: FSM) -> None:
             async for _msg in info_sub.messages:
                 pass  # info is out-of-band; not an FSM event yet
 
+        consumer = asyncio.create_task(_DurableConsumer(nc, app, name, mailbox, log, durable_cast).run())
         tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast)))
         tasks.append(asyncio.create_task(info_loop()))
-        tasks.append(asyncio.create_task(_cast_pull_loop(nc, app, name, stop, durable_cast)))
+        tasks.append(consumer)
     else:
         data_sub = await _subscribe_mailbox(nc, _sub_data(app, name), mailbox)
         inbound.append(data_sub)
@@ -2374,12 +2492,15 @@ async def start_fsm(defn: FSM) -> None:
         async for msg in ctl_sub.messages:
             e = _decode(msg.data)
             if e.get("op") in ("drain", "shutdown"):
-                # As start does: stop taking events in, handle every event already admitted, then
-                # let the machine settle before terminate sees its final state.
+                # As start does: stop taking events in, handle every event already admitted (of a
+                # durable batch, the event in hand), then let the machine settle before terminate
+                # sees its final state.
                 mailbox.close()
                 for sub in inbound:
                     await sub.unsubscribe()
                 await queue.join()
+                if consumer is not None:
+                    await asyncio.wait((consumer,))
                 await m.quiesce()
                 if defn.terminate:
                     defn.terminate(e.get("op"), m.state(), m.data)
@@ -2535,13 +2656,14 @@ async def start_event(defn: EventManager) -> None:
         # its turn comes, as the Go and TS SDKs do.
         queue.put(lambda: refuse_call(e, msg, letter))
 
-    async def durable_cast(e: dict, ack_durable: Optional[Callable[[], Any]] = None) -> None:
-        # Fetched by its consumer one at a time, which bounds it: accounted without the admission check.
-        await bus.send(Event(op=e.get("op"), payload=e.get("payload"), kind="cast"), e.get("trace") or "",
-                       mailbox.enter())
+    async def durable_cast(e: dict, letter: _Letter, _ack_sync: Callable[[], Any]) -> None:
+        # A handler cannot escalate (the bus contains every failure), so the cast is always acked by
+        # the consumer once every handler has seen the event.
+        await bus.send(Event(op=e.get("op"), payload=e.get("payload"), kind="cast"), e.get("trace") or "", letter)
 
     tasks: list[asyncio.Task] = [asyncio.create_task(queue.run())]
     inbound: list = []  # the core subscriptions events are read from; a drain closes them first
+    consumer: Optional[asyncio.Task] = None  # the durable consumer's task; a drain waits for it
 
     if durable:
         call_sub = await _subscribe_mailbox(nc, _sub_call(app, name), mailbox)
@@ -2552,9 +2674,10 @@ async def start_event(defn: EventManager) -> None:
             async for _msg in info_sub.messages:
                 pass  # info is out-of-band; not an event yet
 
+        consumer = asyncio.create_task(_DurableConsumer(nc, app, name, mailbox, log, durable_cast).run())
         tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast)))
         tasks.append(asyncio.create_task(info_loop()))
-        tasks.append(asyncio.create_task(_cast_pull_loop(nc, app, name, stop, durable_cast)))
+        tasks.append(consumer)
     else:
         data_sub = await _subscribe_mailbox(nc, _sub_data(app, name), mailbox)
         inbound.append(data_sub)
@@ -2567,11 +2690,13 @@ async def start_event(defn: EventManager) -> None:
             e = _decode(msg.data)
             if e.get("op") in ("drain", "shutdown"):
                 # As start does: stop taking events in and let every handler see each event already
-                # admitted before terminate.
+                # admitted (of a durable batch, the event in hand) before terminate.
                 mailbox.close()
                 for sub in inbound:
                     await sub.unsubscribe()
                 await queue.join()
+                if consumer is not None:
+                    await asyncio.wait((consumer,))
                 if defn.terminate:
                     defn.terminate(e.get("op"))
                 stop.set()
