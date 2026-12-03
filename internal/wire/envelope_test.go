@@ -66,6 +66,15 @@ func goldenCases() map[string]Envelope {
 		"hb_panics": {V: 1, Kind: KindHB, To: "web", TS: 1700000000010,
 			Payload: mustHeartbeatMetrics(HeartbeatMetrics{ProcessedTotal: 12, PanicsTotal: 2,
 				Describe: &ThrallDescribe{CallOps: []string{"http_request"}, LastError: "panic: index out of range", LastErrorMs: 1700000000009}})},
+		// The reply to a call refused because the callee's mailbox was full (at the default limits).
+		"reply_overloaded": {V: 1, ID: "c-11", Kind: KindReply, Status: StatusError,
+			Error: &WireError{Type: ErrOverloaded, Message: "mailbox full (at most 10000 messages or 67108864 bytes), call refused before it could be handled", Retryable: true}},
+		// A thrall at its mailbox limit: 100 of 100 messages held, calls refused and casts dropped by
+		// the mailbox, messages the NATS library discarded before it, and a durable cast given up as
+		// poison.
+		"hb_overload": {V: 1, Kind: KindHB, To: "flooder", TS: 1700000000011,
+			Payload: mustHeartbeatMetrics(HeartbeatMetrics{MailboxDepth: 100, MailboxLatencyMs: 2.5, ProcessedTotal: 900,
+				MailboxMax: 100, OverloadedTotal: 7, DroppedTotal: 12, NatsDroppedTotal: 3, PoisonTotal: 1})},
 	}
 }
 
@@ -186,8 +195,58 @@ func TestAdditiveFieldsKeepOldShapes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(metrics), "expired_total") {
-		t.Errorf("heartbeat without a dropped call unexpectedly contains expired_total: %s", metrics)
+	if got := string(metrics); got != `{"mailbox_depth":1,"mailbox_latency_ms":0,"processed_total":5}` {
+		t.Errorf("heartbeat without a dropped call or an overload: got %s", got)
+	}
+}
+
+// TestOverloadFieldsKeepOldShapes: the overload counters and the mailbox limit are additive. A
+// heartbeat or spawn request written before they existed decodes with zeros, and zeros are not
+// written back, so an old lord and a new thrall (or the reverse) exchange the bytes they always did.
+func TestOverloadFieldsKeepOldShapes(t *testing.T) {
+	const oldBeat = `{"mailbox_depth":2,"mailbox_latency_ms":1.5,"processed_total":10}`
+	var hm HeartbeatMetrics
+	if err := json.Unmarshal([]byte(oldBeat), &hm); err != nil {
+		t.Fatal(err)
+	}
+	if hm.MailboxMax != 0 || hm.OverloadedTotal != 0 || hm.DroppedTotal != 0 || hm.NatsDroppedTotal != 0 || hm.PoisonTotal != 0 {
+		t.Errorf("an old heartbeat decoded with overload values: %+v", hm)
+	}
+	again, err := json.Marshal(hm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(again) != oldBeat {
+		t.Errorf("an old heartbeat re-encoded as %s, want %s", again, oldBeat)
+	}
+
+	const oldSpawn = `{"name":"w","cmd":"./w","durable":true}`
+	var spec SpawnSpec
+	if err := json.Unmarshal([]byte(oldSpawn), &spec); err != nil {
+		t.Fatal(err)
+	}
+	if spec.MailboxMax != 0 || spec.MailboxMaxBytes != 0 || spec.MaxDeliver != 0 {
+		t.Errorf("an old spawn request decoded with mailbox limits: %+v", spec)
+	}
+	if again, err := json.Marshal(spec); err != nil || string(again) != oldSpawn {
+		t.Errorf("an old spawn request re-encoded as %s (%v), want %s", again, err, oldSpawn)
+	}
+}
+
+// TestOverloadContract pins the values the SDKs mirror: the error type and the defaults of the
+// mailbox limits and of the poison threshold, and the names that carry them in the environment.
+func TestOverloadContract(t *testing.T) {
+	if ErrOverloaded != "overloaded" {
+		t.Errorf("ErrOverloaded = %q", ErrOverloaded)
+	}
+	if DefaultMailboxMax != 10000 || DefaultMailboxMaxBytes != 64*1024*1024 || DefaultMaxDeliver != 5 {
+		t.Errorf("defaults = %d messages, %d bytes, %d deliveries", DefaultMailboxMax, DefaultMailboxMaxBytes, DefaultMaxDeliver)
+	}
+	if EnvMailboxMax != "AETHER_MAILBOX_MAX" || EnvMailboxMaxBytes != "AETHER_MAILBOX_MAX_BYTES" || EnvMaxDeliver != "AETHER_MAX_DELIVER" {
+		t.Errorf("env names = %q, %q, %q", EnvMailboxMax, EnvMailboxMaxBytes, EnvMaxDeliver)
+	}
+	if DeliveryBucket != "aether_deliveries" {
+		t.Errorf("DeliveryBucket = %q", DeliveryBucket)
 	}
 }
 

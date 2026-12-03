@@ -88,6 +88,41 @@ const (
 	// could not be sent; the caller gets this instead of waiting out its timeout. Not retryable:
 	// the same request produces the same reply.
 	ErrReplyTooLarge = "reply_too_large"
+	// ErrOverloaded: the thrall's mailbox was full when the call arrived, so it was refused at once
+	// and never queued or executed. Retryable, because nothing happened; the caller learns it
+	// immediately instead of waiting out its timeout behind a queue the thrall cannot work off.
+	ErrOverloaded = "overloaded"
+)
+
+// Mailbox limits. A thrall's mailbox holds every message it has received and not yet finished
+// (queued, taken from a durable consumer, or running), and it is bounded by a message count and a
+// byte total: the count alone would let messages near max_payload hold gigabytes. A message is
+// admitted while the mailbox holds fewer than DefaultMailboxMax messages and admitting it keeps the
+// total within DefaultMailboxMaxBytes; an empty mailbox admits any message, so a large one cannot
+// get stuck. A call that is not admitted is answered with ErrOverloaded, a cast is dropped and
+// counted.
+//
+// DefaultMailboxMax matches the default call timeout: a handler taking 0.5 ms works off 10 000
+// messages in 5 s, and a call queued any deeper would end as ErrDeadlineExceeded anyway.
+// DefaultMailboxMaxBytes is the pending-bytes limit nats.go applies to a subscription by default.
+const (
+	DefaultMailboxMax      = 10_000
+	DefaultMailboxMaxBytes = 64 << 20
+)
+
+// DefaultMaxDeliver is how many times a durable thrall starts its handler on one cast before it
+// gives the message up as poison: it terminates the message, logs it and counts it instead of
+// letting it crash the thrall on every redelivery. The attempts are counted in DeliveryBucket.
+const DefaultMaxDeliver = 5
+
+// Environment variables that override the mailbox limits for a thrall process. The lord injects
+// only the values its manifest sets; a thrall otherwise inherits them from the lord's environment,
+// so setting one on the lord makes it the node's default. A value that is not a positive integer is
+// ignored and the default applies.
+const (
+	EnvMailboxMax      = "AETHER_MAILBOX_MAX"
+	EnvMailboxMaxBytes = "AETHER_MAILBOX_MAX_BYTES"
+	EnvMaxDeliver      = "AETHER_MAX_DELIVER"
 )
 
 // DefaultDeadlineSkewMs is how far past a call's deadline the receiver's clock may read before the
@@ -164,6 +199,17 @@ func millis(ms int64) time.Duration {
 // panic in a Go web handler, an exception out of a TS or Python web handler. Each cost one request
 // a 500, not the process. An ordinary thrall never reports it - a panic there ends the process,
 // which the lord counts as a restart. Omitted while zero.
+//
+// The overload fields report the bounded mailbox (see DefaultMailboxMax), all omitted while zero,
+// so a thrall built with an SDK that predates the bound reports the shape it always did:
+//   - mailbox_max is the message limit the mailbox enforces, the scale mailbox_depth is read
+//     against;
+//   - overloaded_total counts calls refused with ErrOverloaded because the mailbox was full;
+//   - dropped_total counts casts dropped because the mailbox was full;
+//   - nats_dropped_total counts messages the NATS client library itself discarded before the
+//     mailbox saw them (its pending limit, the last line of defense behind the mailbox);
+//   - poison_total counts durable casts given up as poison after their last allowed handler start
+//     (see DefaultMaxDeliver).
 type HeartbeatMetrics struct {
 	MailboxDepth     int     `json:"mailbox_depth"`
 	MailboxLatencyMs float64 `json:"mailbox_latency_ms"`
@@ -171,6 +217,11 @@ type HeartbeatMetrics struct {
 	ExpiredTotal     uint64  `json:"expired_total,omitempty"`
 	InFlight         int     `json:"in_flight,omitempty"`
 	PanicsTotal      uint64  `json:"panics_total,omitempty"`
+	MailboxMax       int     `json:"mailbox_max,omitempty"`
+	OverloadedTotal  uint64  `json:"overloaded_total,omitempty"`
+	DroppedTotal     uint64  `json:"dropped_total,omitempty"`
+	NatsDroppedTotal uint64  `json:"nats_dropped_total,omitempty"`
+	PoisonTotal      uint64  `json:"poison_total,omitempty"`
 	// Describe is the thrall's self-description (its operations, version and last failure). It is
 	// optional so an older SDK - or a heartbeat that predates the feature - omits it entirely and
 	// the lord's liveness path is unaffected. Static fields (ops, version) repeat on every beat by

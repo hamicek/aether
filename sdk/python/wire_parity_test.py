@@ -79,6 +79,16 @@ CASES = {
                                            "last_error": "panic: index out of range",
                                            "last_error_ms": 1700000000009}},
                   "ts": 1700000000010},
+    "reply_overloaded": {"v": 1, "id": "c-11", "kind": "reply", "status": "error",
+                         "error": {"type": "overloaded",
+                                   "message": "mailbox full (at most 10000 messages or 67108864 bytes), "
+                                              "call refused before it could be handled",
+                                   "retryable": True}},
+    "hb_overload": {"v": 1, "kind": "hb", "to": "flooder",
+                    "payload": {"mailbox_depth": 100, "mailbox_latency_ms": 2.5, "processed_total": 900,
+                                "mailbox_max": 100, "overloaded_total": 7, "dropped_total": 12,
+                                "nats_dropped_total": 3, "poison_total": 1},
+                    "ts": 1700000000011},
 }
 
 
@@ -103,6 +113,19 @@ class WireParity(unittest.TestCase):
         self.assertEqual(aether._refused_reply(req, refusal), json.loads(golden("reply_refused")))
         self.assertEqual(aether._expired_reply(req, 1200), json.loads(golden("reply_deadline_exceeded")))
         self.assertEqual(aether._too_large_reply(req, 1500000, 1048576), json.loads(golden("reply_too_large")))
+
+    def test_sdk_builds_the_canonical_overloaded_reply(self):
+        req = {"v": 1, "id": "c-11", "kind": "call", "op": "withdraw"}
+        self.assertEqual(aether._overloaded_reply(req, aether.DEFAULT_MAILBOX_MAX, aether.DEFAULT_MAILBOX_MAX_BYTES),
+                         json.loads(golden("reply_overloaded")))
+
+    def test_overload_contract_matches_internal_wire(self):
+        # The values mirrored from internal/wire: the error type, the defaults and their env names.
+        self.assertEqual(aether.ERR_OVERLOADED, "overloaded")
+        self.assertEqual((aether.DEFAULT_MAILBOX_MAX, aether.DEFAULT_MAILBOX_MAX_BYTES, aether.DEFAULT_MAX_DELIVER),
+                         (10000, 67108864, 5))
+        self.assertEqual((aether._ENV_MAILBOX_MAX, aether._ENV_MAILBOX_MAX_BYTES, aether._ENV_MAX_DELIVER),
+                         ("AETHER_MAILBOX_MAX", "AETHER_MAILBOX_MAX_BYTES", "AETHER_MAX_DELIVER"))
 
     def test_heartbeat_metrics_payload_matches_the_contract(self):
         # A thrall that never dropped a call reports the payload it always did (no expired_total
@@ -152,6 +175,7 @@ class WireParity(unittest.TestCase):
         self.assertEqual(aether._sub_ctl(name), "aether._lord.counter.ctl")
         self.assertEqual(aether._sub_hb(name), "aether._lord.counter.hb")
         self.assertEqual(aether._sub_lord_ctl(), "aether._lord.ctl")
+        self.assertEqual(aether._DELIVERY_BUCKET, "aether_deliveries")
 
 
 if __name__ == "__main__":

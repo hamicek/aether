@@ -17,4 +17,7 @@ export const subjects = {
   // stream (eventLogStream) so it can be replayed in init - unlike the WorkQueue mailbox.
   eventLog: (app: string, name: string) => `aether.${app}.${name}.evt`,
   eventLogStream: (app: string, name: string) => `aether_${app}_${name}_evt`,
+  // deliveryBucket = the KV bucket in which durable thralls count the handler starts of a
+  // redelivered cast (keyed <app>.<name>.<stream sequence>), to give up a poison message.
+  deliveryBucket: "aether_deliveries",
 } as const;

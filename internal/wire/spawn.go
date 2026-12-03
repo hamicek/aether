@@ -19,6 +19,12 @@ type SpawnSpec struct {
 	// EventLogDedupWindowMs sets the event-log stream's duplicate window (0 = default). Within it,
 	// two Appends carrying the same Nats-Msg-Id land as one message.
 	EventLogDedupWindowMs int64 `json:"event_log_dedup_window_ms,omitempty"`
+	// MailboxMax and MailboxMaxBytes bound the child's mailbox (0 = DefaultMailboxMax and
+	// DefaultMailboxMaxBytes); MaxDeliver is how many handler starts a durable cast gets before it
+	// is given up as poison (0 = DefaultMaxDeliver).
+	MailboxMax      int   `json:"mailbox_max,omitempty"`
+	MailboxMaxBytes int64 `json:"mailbox_max_bytes,omitempty"`
+	MaxDeliver      int   `json:"max_deliver,omitempty"`
 }
 
 // StopSpec is the request payload to stop a child at runtime.

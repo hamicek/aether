@@ -28,6 +28,8 @@ export type CastOpts = Pick<CallOpts, "trace" | "idempotencyKey" | "app">;
 //   - type "handler_error" / "unknown_op" / "escalated": the request failed in the thrall.
 //   - type "deadline_exceeded": the thrall got to the call after its deadline and dropped it
 //     unexecuted (`retryable` is true).
+//   - type "overloaded": the thrall's mailbox was full, so the call was refused at once and never
+//     executed (`retryable` is true). See `overloaded` and isOverloaded.
 //
 // A thrall built with an SDK that predates refusals reports everything as "handler_error" with an
 // empty code. A call that got no reply at all rejects with the NATS error (timeout, no responders),
@@ -54,6 +56,18 @@ export class CallError extends Error {
   get refused(): boolean {
     return this.type === ErrorType.refused;
   }
+
+  // overloaded = the target refused the call because its mailbox was full. Nothing ran, so the
+  // call may be retried, preferably after a pause, or sent elsewhere.
+  get overloaded(): boolean {
+    return this.type === ErrorType.overloaded;
+  }
+}
+
+// isOverloaded reports whether err is a call refused by a full mailbox. It is false for every other
+// outcome, including a transport error.
+export function isOverloaded(err: unknown): boolean {
+  return err instanceof CallError && err.overloaded;
 }
 
 // asRefusal returns the refusal behind err, or null when err is not one - a failure of the thrall,
@@ -270,6 +284,9 @@ export interface SpawnSpec {
   restart?: string; // permanent | transient | temporary (default permanent)
   durable?: boolean; // true -> casts go through JetStream
   eventLog?: boolean; // true -> provision an event-sourcing log (Append/Rebuild)
+  mailboxMax?: number; // mailbox limit in messages (default DEFAULT_MAILBOX_MAX)
+  mailboxMaxBytes?: number; // mailbox limit in bytes (default DEFAULT_MAILBOX_MAX_BYTES)
+  maxDeliver?: number; // handler starts a durable cast gets before it is poison (default DEFAULT_MAX_DELIVER)
 }
 
 // lordControl sends a spawn/stop request on the lord's control channel and returns the
@@ -299,6 +316,9 @@ export async function startChild(nc: NatsConnection, spec: SpawnSpec, opts: Call
     restart: spec.restart,
     durable: spec.durable,
     event_log: spec.eventLog,
+    mailbox_max: spec.mailboxMax,
+    mailbox_max_bytes: spec.mailboxMaxBytes,
+    max_deliver: spec.maxDeliver,
   };
   const reply = (await lordControl(nc, "spawn", payload, opts)) as { name: string };
   return reply.name;

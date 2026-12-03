@@ -355,6 +355,11 @@ def _stream(app: str, name: str) -> str:
     return f"aether_{app}_{name}"
 
 
+# The KV bucket in which durable thralls count the handler starts of a redelivered cast (keyed
+# <app>.<name>.<stream sequence>), to give up a poison message. Mirrors internal/wire DeliveryBucket.
+_DELIVERY_BUCKET = "aether_deliveries"
+
+
 def _sub_evt(app: str, name: str) -> str:
     # Event-sourcing append subject (opt-in), captured by a retention stream so it can be
     # replayed in init - unlike the WorkQueue mailbox.
@@ -398,6 +403,7 @@ ERR_ESCALATED = "escalated"  # the handler asked to be crashed; the thrall resta
 ERR_REFUSED = "refused"  # the thrall declined the request by a domain rule; error.code says which
 ERR_DEADLINE_EXCEEDED = "deadline_exceeded"  # the call was dropped unexecuted past its deadline
 ERR_REPLY_TOO_LARGE = "reply_too_large"  # the handler ran, but its reply did not fit one bus message
+ERR_OVERLOADED = "overloaded"  # the mailbox was full: the call was refused at once, nothing ran
 
 
 class CallError(RuntimeError):
@@ -409,6 +415,8 @@ class CallError(RuntimeError):
     - type "handler_error" / "unknown_op" / "escalated": the request failed in the thrall.
     - type "deadline_exceeded": the thrall got to the call after its deadline and dropped it
       unexecuted (retryable is True).
+    - type "overloaded": the thrall's mailbox was full, so the call was refused at once and never
+      executed (retryable is True). See overloaded and is_overloaded.
 
     A thrall built with an SDK that predates refusals reports everything as "handler_error" with an
     empty code. A call that got no reply at all raises the NATS error (timeout, no responders), not
@@ -431,6 +439,18 @@ class CallError(RuntimeError):
     def refused(self) -> bool:
         """Whether the target declined the request (as opposed to failing at it)."""
         return self.type == ERR_REFUSED
+
+    @property
+    def overloaded(self) -> bool:
+        """Whether the target refused the call because its mailbox was full. Nothing ran, so the
+        call may be retried, preferably after a pause, or sent elsewhere."""
+        return self.type == ERR_OVERLOADED
+
+
+def is_overloaded(err: Any) -> bool:
+    """Whether err is a call refused by a full mailbox. False for every other outcome, including a
+    transport error."""
+    return isinstance(err, CallError) and err.overloaded
 
 
 def as_refusal(err: Any) -> Optional[CallError]:
@@ -545,6 +565,44 @@ def _expired_reply(req: dict, overdue_ms: int) -> dict:
         "status": "error",
         "error": {"type": ERR_DEADLINE_EXCEEDED,
                   "message": f"call expired {overdue_ms} ms before it could be handled", "retryable": True},
+    }
+
+
+# --- mailbox limits (mirrors internal/wire DefaultMailboxMax / DefaultMailboxMaxBytes / DefaultMaxDeliver) ---
+#
+# A thrall's mailbox holds every message it has received and not yet finished, bounded by a message
+# count and a byte total (the count alone would let messages near max_payload hold gigabytes). A
+# message is admitted while the mailbox holds fewer than the count and admitting it keeps the total
+# within the bytes; an empty mailbox admits any message, so a large one cannot get stuck. A call that
+# is not admitted is answered with ERR_OVERLOADED, a cast is dropped and counted.
+
+DEFAULT_MAILBOX_MAX = 10_000
+DEFAULT_MAILBOX_MAX_BYTES = 64 * 1024 * 1024
+# How many times a durable thrall starts its handler on one cast before it gives the message up as
+# poison (terminated, logged and counted).
+DEFAULT_MAX_DELIVER = 5
+
+# The environment variables that override the limits above (mirrors the wire.Env* names). The lord
+# injects only the values its manifest sets; a thrall otherwise inherits them from the lord's
+# environment. A value that is not a positive integer is ignored.
+_ENV_MAILBOX_MAX = "AETHER_MAILBOX_MAX"
+_ENV_MAILBOX_MAX_BYTES = "AETHER_MAILBOX_MAX_BYTES"
+_ENV_MAX_DELIVER = "AETHER_MAX_DELIVER"
+
+
+def _overloaded_reply(req: dict, mailbox_max: int, mailbox_max_bytes: int) -> dict:
+    """The reply to a call refused because the mailbox was full: retryable, since the call was never
+    queued or executed. The text is part of the wire contract's golden fixtures, so every SDK words
+    it the same way."""
+    return {
+        "v": 1,
+        "id": req.get("id"),
+        "kind": "reply",
+        "status": "error",
+        "error": {"type": ERR_OVERLOADED,
+                  "message": f"mailbox full (at most {mailbox_max} messages or {mailbox_max_bytes} bytes), "
+                             "call refused before it could be handled",
+                  "retryable": True},
     }
 
 
@@ -934,6 +992,9 @@ class SpawnSpec:
     restart: str = ""  # permanent | transient | temporary (default permanent)
     durable: bool = False  # true -> casts go through JetStream
     event_log: bool = False  # true -> provision an event-sourcing log (append/rebuild)
+    mailbox_max: int = 0  # mailbox limit in messages (0 = DEFAULT_MAILBOX_MAX)
+    mailbox_max_bytes: int = 0  # mailbox limit in bytes (0 = DEFAULT_MAILBOX_MAX_BYTES)
+    max_deliver: int = 0  # handler starts a durable cast gets before it is poison (0 = DEFAULT_MAX_DELIVER)
 
     def _payload(self) -> dict:
         # Omit empty optional fields for wire parity with the Go/TS json (omitempty).
@@ -944,6 +1005,12 @@ class SpawnSpec:
             p["durable"] = self.durable
         if self.event_log:
             p["event_log"] = self.event_log
+        if self.mailbox_max:
+            p["mailbox_max"] = self.mailbox_max
+        if self.mailbox_max_bytes:
+            p["mailbox_max_bytes"] = self.mailbox_max_bytes
+        if self.max_deliver:
+            p["max_deliver"] = self.max_deliver
         return p
 
 

@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -245,6 +248,8 @@ func TestCallReturnsTypedError(t *testing.T) {
 			return ErrorReply(req, WireError{Type: ErrRefused, Code: "insufficient_funds", Message: "the balance is 3, the withdrawal 5"})
 		case "expired":
 			return ErrorReply(req, WireError{Type: ErrDeadlineExceeded, Message: "call expired 9 ms before it could be handled", Retryable: true})
+		case "flood":
+			return overloadedReply(req, 100, 1<<20)
 		default:
 			return ErrorReply(req, WireError{Type: ErrHandler, Message: "disk on fire"})
 		}
@@ -262,6 +267,9 @@ func TestCallReturnsTypedError(t *testing.T) {
 	if !refused.Refused() {
 		t.Fatal("Refused() = false for a refusal")
 	}
+	if refused.Overloaded() || IsOverloaded(err) {
+		t.Fatal("a refusal must not read as an overload")
+	}
 	if got := err.Error(); got != "refused: the balance is 3, the withdrawal 5" {
 		t.Fatalf("error text = %q", got)
 	}
@@ -277,8 +285,11 @@ func TestCallReturnsTypedError(t *testing.T) {
 
 	_, err = client.Call("account", "broken", nil, clientTimeout)
 	var failed *CallError
-	if !errors.As(err, &failed) || failed.Type != ErrHandler || failed.Code != "" || failed.Refused() {
+	if !errors.As(err, &failed) || failed.Type != ErrHandler || failed.Code != "" || failed.Refused() || failed.Overloaded() {
 		t.Fatalf("a handler failure = %+v (%v)", failed, err)
+	}
+	if IsOverloaded(err) {
+		t.Fatal("a handler failure must not read as an overload")
 	}
 	if _, ok := AsRefusal(err); ok {
 		t.Fatal("a handler failure must not read as a refusal")
@@ -292,8 +303,36 @@ func TestCallReturnsTypedError(t *testing.T) {
 
 	_, err = client.Call("account", "expired", nil, clientTimeout)
 	var expired *CallError
-	if !errors.As(err, &expired) || expired.Type != ErrDeadlineExceeded || !expired.Retryable {
+	if !errors.As(err, &expired) || expired.Type != ErrDeadlineExceeded || !expired.Retryable || expired.Overloaded() {
 		t.Fatalf("a dropped call = %+v (%v)", expired, err)
+	}
+
+	_, err = client.Call("account", "flood", nil, clientTimeout)
+	var overloaded *CallError
+	if !errors.As(err, &overloaded) || overloaded.Type != ErrOverloaded || !overloaded.Retryable || overloaded.Refused() {
+		t.Fatalf("a call refused by a full mailbox = %+v (%v)", overloaded, err)
+	}
+	if !overloaded.Overloaded() || !IsOverloaded(fmt.Errorf("account flood: %w", err)) {
+		t.Fatal("a call refused by a full mailbox must read as an overload, also through wrapping")
+	}
+	if got := err.Error(); got != "overloaded: mailbox full (at most 100 messages or 1048576 bytes), call refused before it could be handled" {
+		t.Fatalf("error text = %q", got)
+	}
+	if IsOverloaded(nil) || IsOverloaded(errors.New("overloaded")) {
+		t.Fatal("only a CallError of type overloaded reads as an overload")
+	}
+}
+
+// TestOverloadedReplyIsCanonical: the reply this SDK sends for a call refused by a full mailbox is
+// the golden wire form every other SDK builds and parses.
+func TestOverloadedReplyIsCanonical(t *testing.T) {
+	golden, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "wire", "reply_overloaded.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := mustJSON(overloadedReply(Envelope{V: 1, ID: "c-11", Kind: KindCall, Op: "withdraw"}, wire.DefaultMailboxMax, wire.DefaultMailboxMaxBytes))
+	if string(got) != strings.TrimSpace(string(golden)) {
+		t.Fatalf("overloaded reply drift\n got: %s\nwant: %s", got, strings.TrimSpace(string(golden)))
 	}
 }
 

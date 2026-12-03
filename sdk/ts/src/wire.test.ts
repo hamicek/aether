@@ -1,7 +1,20 @@
 import { test, expect } from "bun:test";
 import { readFileSync } from "fs";
 import { join } from "path";
-import { decode, encode, type Envelope } from "./envelope";
+import {
+  decode,
+  encode,
+  overloadedReply,
+  DEFAULT_MAILBOX_MAX,
+  DEFAULT_MAILBOX_MAX_BYTES,
+  DEFAULT_MAX_DELIVER,
+  ENV_MAILBOX_MAX,
+  ENV_MAILBOX_MAX_BYTES,
+  ENV_MAX_DELIVER,
+  ErrorType,
+  type Envelope,
+  type HeartbeatMetrics,
+} from "./envelope";
 import { subjects } from "./subjects";
 import { MailboxStats, RefuseError, refusedReply, tooLargeReply } from "./thrall";
 import { expiredReply } from "./deadline";
@@ -81,6 +94,22 @@ const cases: Record<string, Envelope> = {
     },
     ts: 1700000000010,
   },
+  reply_overloaded: {
+    v: 1, id: "c-11", kind: "reply", status: "error",
+    error: {
+      type: "overloaded",
+      message: "mailbox full (at most 10000 messages or 67108864 bytes), call refused before it could be handled",
+      retryable: true,
+    },
+  },
+  hb_overload: {
+    v: 1, kind: "hb", to: "flooder",
+    payload: {
+      mailbox_depth: 100, mailbox_latency_ms: 2.5, processed_total: 900, mailbox_max: 100,
+      overloaded_total: 7, dropped_total: 12, nats_dropped_total: 3, poison_total: 1,
+    } satisfies HeartbeatMetrics,
+    ts: 1700000000011,
+  },
 };
 
 for (const [name, env] of Object.entries(cases)) {
@@ -108,6 +137,7 @@ test("subject convention matches the contract", () => {
   expect(subjects.hb(name)).toBe("aether._lord.counter.hb");
   expect(subjects.lordCtl()).toBe("aether._lord.ctl");
   expect(subjects.events).toBe("aether._lord.events");
+  expect(subjects.deliveryBucket).toBe("aether_deliveries");
 });
 
 // The replies the SDK itself builds must be the canonical wire form too: the refusal a handler's
@@ -119,6 +149,24 @@ test("the SDK builds the canonical refusal, deadline and too-large replies", () 
   expect(parse(encode(refusedReply(req, refusal)))).toEqual(parse(golden("reply_refused")));
   expect(parse(encode(expiredReply(req, 1200)))).toEqual(parse(golden("reply_deadline_exceeded")));
   expect(parse(encode(tooLargeReply(req, 1500000, 1048576)))).toEqual(parse(golden("reply_too_large")));
+});
+
+test("the SDK builds the canonical overloaded reply", () => {
+  const req: Envelope = { v: 1, id: "c-11", kind: "call", op: "withdraw" };
+  expect(parse(encode(overloadedReply(req, DEFAULT_MAILBOX_MAX, DEFAULT_MAILBOX_MAX_BYTES)))).toEqual(parse(golden("reply_overloaded")));
+});
+
+// The values mirrored from internal/wire: the error type, the defaults and their env names.
+test("the overload contract matches internal/wire", () => {
+  expect(ErrorType.overloaded).toBe("overloaded");
+  expect(DEFAULT_MAILBOX_MAX).toBe(10000);
+  expect(DEFAULT_MAILBOX_MAX_BYTES).toBe(67108864);
+  expect(DEFAULT_MAX_DELIVER).toBe(5);
+  expect([ENV_MAILBOX_MAX, ENV_MAILBOX_MAX_BYTES, ENV_MAX_DELIVER]).toEqual([
+    "AETHER_MAILBOX_MAX",
+    "AETHER_MAILBOX_MAX_BYTES",
+    "AETHER_MAX_DELIVER",
+  ]);
 });
 
 // A thrall that never dropped a call reports the heartbeat payload it always did (no

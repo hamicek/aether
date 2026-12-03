@@ -1,0 +1,1 @@
+{"v":1,"kind":"hb","to":"flooder","payload":{"mailbox_depth":100,"mailbox_latency_ms":2.5,"processed_total":900,"mailbox_max":100,"overloaded_total":7,"dropped_total":12,"nats_dropped_total":3,"poison_total":1},"ts":1700000000011}

@@ -39,6 +39,11 @@ const DedupHeader = "Nats-Msg-Id"
 // is a deliberate, inspectable choice rather than an implicit server default.
 const DefaultEventLogDedupWindowMs = 2 * 60 * 1000
 
+// DeliveryBucket = the KV bucket in which durable thralls count the handler starts of a redelivered
+// cast, keyed <app>.<name>.<stream sequence>. A cast whose handler keeps crashing the thrall reaches
+// DefaultMaxDeliver starts there and is given up as poison. One bucket serves every durable thrall.
+const DeliveryBucket = "aether_deliveries"
+
 // Supervision channels (lord <-> thrall): aether._lord.<name>.<verb>
 func Ctl(name string) string       { return fmt.Sprintf("aether._lord.%s.ctl", name) }
 func Heartbeat(name string) string { return fmt.Sprintf("aether._lord.%s.hb", name) }

@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import type { NatsConnection } from "nats";
-import { Client, CallError, asRefusal, refusalCode, call, useConnection } from "./client";
-import { decode, encode, type Envelope, type WireError } from "./envelope";
+import { Client, CallError, asRefusal, isOverloaded, refusalCode, call, useConnection } from "./client";
+import { decode, encode, overloadedReply, type Envelope, type WireError } from "./envelope";
 
 // fakeBus is a NatsConnection that records what a client sends and answers calls through `reply`,
 // so the client side is tested without a server (the real bus is covered by dispatch.test.ts).
@@ -148,6 +148,34 @@ test("a failure and a dropped call are CallErrors but not refusals", async () =>
   expect(dropped.type).toBe("deadline_exceeded");
   expect(dropped.retryable).toBe(true);
   expect(dropped.refused).toBe(false);
+  expect(dropped.overloaded).toBe(false);
+  expect(isOverloaded(dropped)).toBe(false);
+  expect(failed.overloaded).toBe(false);
+  expect(isOverloaded(failed)).toBe(false);
+});
+
+test("a call refused by a full mailbox rejects with a retryable CallError that reads as an overload", async () => {
+  const bus = fakeBus((req) => overloadedReply(req, 100, 1048576));
+
+  const err: unknown = await failure(new Client(bus.nc, "shop").call("account", "flood"));
+
+  expect(err).toBeInstanceOf(CallError);
+  const overloaded = err as CallError;
+  expect(overloaded.type).toBe("overloaded");
+  expect(overloaded.overloaded).toBe(true);
+  expect(overloaded.retryable).toBe(true);
+  expect(overloaded.refused).toBe(false);
+  expect(overloaded.code).toBe("");
+  expect(overloaded.message).toBe("overloaded: mailbox full (at most 100 messages or 1048576 bytes), call refused before it could be handled");
+  expect(isOverloaded(err)).toBe(true);
+  expect(asRefusal(err)).toBeNull();
+
+  // Only a CallError of that type reads as an overload: a refusal, a transport error or nothing does not.
+  const refusal = await failure(new Client(fakeBus(errorReply({ type: "refused", code: "busy", message: "", retryable: false })).nc, "shop").call("account", "x"));
+  expect(refusal.overloaded).toBe(false);
+  expect(isOverloaded(refusal)).toBe(false);
+  expect(isOverloaded(new Error("overloaded"))).toBe(false);
+  expect(isOverloaded(undefined)).toBe(false);
 });
 
 test("an old thrall's replies read as the generic error type, and a malformed one still rejects", async () => {
