@@ -827,12 +827,13 @@ reimplement it. Auth splits into three layers with a clear boundary:
   plumbing (nkey/CA from the manifest, injected into thralls; see §9). For a **secured embedded
   server**, aether also *generates* the server-side policy: `[nats.security]`'s least-privilege tier
   renders per-role nkey users (lord/thrall/operator) whose subject permissions keep `aether._lord.>`
-  node-local by construction (§14), so no manual rule is needed. For an **external** bus (or the hub
+  node-local against a client's own publishes (§14), so no manual rule is needed - within the
+  reply-subject limit below. For an **external** bus (or the hub
   side of a leaf topology) the bus policy - accounts, exports/imports, subject permissions - stays
   operator-authored NATS configuration; there the supervision subjects `aether._lord.>` should be
   permission-restricted to the lord/thrall users under network exposure (ordinary clients deny them).
-  The generated operator role also denies JetStream administration and every consumer access:
-  `$JS.API.STREAM.{CREATE,RESTORE,DELETE,PURGE,UPDATE,MSG.DELETE}.*`,
+  The generated operator role also denies JetStream administration, stream snapshots and every
+  consumer access: `$JS.API.STREAM.{CREATE,RESTORE,DELETE,PURGE,UPDATE,MSG.DELETE,SNAPSHOT}.*`,
   `$JS.API.STREAM.TEMPLATE.CREATE.*`, `$JS.API.CONSUMER.CREATE.>`,
   `$JS.API.CONSUMER.{DURABLE.CREATE,MSG.NEXT,DELETE}.*.*`, `$JS.ACK.>`, and appends to event logs
   (`aether.*.*.evt`). Every piece of runtime state (registry, fencing leases, delivery ledger,
@@ -843,14 +844,29 @@ reimplement it. Auth splits into three layers with a clear boundary:
   `aether._lord.ctl`, and a push consumer delivers to the deliver subject named in the body of its
   create request, so an operator could store a spawn envelope in an application's KV bucket and
   have it delivered onto `aether._lord.ctl` as a command the lord runs, or a rollup into a runtime
-  bucket, or a forged lifecycle event. The create subject also updates a durable consumer, so a
-  thrall's consumer cannot be reconfigured either. Known limit: nats.go runs KV `Keys()` and
-  `Watch()` over a consumer, so the operator has neither; the CLI needs no consumer (`ps` reads the
-  registry's keys from its stream's subjects), and an operator tool that needs them runs with the
-  lord identity. An operator-authored policy for an external bus should deny the same subjects to
-  its operator users, `$JS.API.CONSUMER.CREATE.>` included, and where JetStream domains are in play
-  (a hub with leaf spokes) the domain-prefixed form `$JS.*.API.>` as well, since a request for a
-  spoke's domain crosses the leaf connection.
+  bucket, or a forged lifecycle event. A stream snapshot names its deliver subject in the request
+  body the same way and is denied for it (its chunks are the stream's archive, not chosen by the
+  operator, but they would land on LordCtl or in a runtime bucket). The create subject also updates
+  a durable consumer, so a thrall's consumer cannot be reconfigured either. These denies close the
+  paths whose destination travels in a stream's configuration or a request body. Known limits:
+  nats.go runs KV `Keys()` and `Watch()` over a consumer, so the operator has neither; the CLI needs
+  no consumer (`ps` reads the registry's keys from its stream's subjects), and an operator tool that
+  needs them runs with the lord identity. More seriously, **the reply subject of a request is not
+  checked**: the server checks a publish's subject against the client's permissions but never its
+  reply subject, and JetStream publishes every answer (an API response, a PubAck, the stored message
+  of a direct get) from its internal client onto that reply subject. The operator, and the thrall,
+  can therefore still have server-generated content or a message it stored published onto a denied
+  subject: an API response into `aether_lords` overwrites the app's liveness lease, so every fenced
+  thrall exits; a spawn envelope stored in an application's KV and direct-got with
+  `aether._lord.ctl` as the reply reaches the lord as a command; a stored rollup direct-got into a
+  runtime bucket wipes it; a cast into a durable mailbox whose reply is an event log appends to the
+  log. Subject permissions cannot express this, so the role tier guards against mistakes, not
+  against a deliberate misuse of the operator or thrall identity; the boundary that would hold is a
+  separate NATS account (§14). An operator-authored policy for an external bus should deny the same
+  subjects to its operator users, `$JS.API.CONSUMER.CREATE.>` and `$JS.API.STREAM.SNAPSHOT.*`
+  included (the reply-subject limit holds there too), and where JetStream domains are in play (a hub
+  with leaf spokes) the domain-prefixed form `$JS.*.API.>` as well, since a request for a spoke's
+  domain crosses the leaf connection.
 - **Operator (control of aether)** - the dashboard, `/metrics`, and the control channels. This is
   aether's job (kept small - an auth gate and a permission recipe), not an application concern.
 - **Application users and roles** - login, RBAC, "who may acknowledge this". This is the **domain's**
@@ -1880,16 +1896,28 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   exposed on the network with server-side TLS and mandatory nkey auth (`[nats.security]`); absent, it
   stays loopback with no auth. Two tiers: one shared identity (`nkey_seed`), or three least-privilege
   roles (`lord_nkey` / `thrall_nkey` / `operator_nkey`, mutually exclusive with the shared seed) with
-  a deny-based, role-scoped permission set - which is what makes `aether._lord.>` node-local *by
-  permission* on a networked bus, not only by non-export (a thrall cannot drive supervision, an
-  operator cannot forge control, administer JetStream or drain a mailbox). The role boundary is
-  lord / thrall / operator; a shared thrall
+  a deny-based, role-scoped permission set - which is what keeps `aether._lord.>` node-local *by
+  permission* on a networked bus, not only by non-export (a thrall cannot command sibling thralls
+  or forge lifecycle events, an operator cannot forge control, administer JetStream, create a
+  consumer or drain a mailbox), against mistakes rather than a deliberate misuse of a role identity
+  (see the account boundary below). The role boundary is lord / thrall / operator; a shared thrall
   identity does not isolate one thrall from another (that would need per-thrall identities).
   Credentials rotate without downtime: replacing a cert/key (or nkey) file in place and sending
   `SIGHUP` makes the embedded server reload it via `ReloadOptions` - a TLS rotation keeps live
   connections up, an nkey rotation closes a connection using the removed key (it reconnects with the
-  new one), and structural changes (listen, role set) still need a restart. Still open: mutual TLS -
-  the last increment of the same arc.
+  new one), and structural changes (listen, role set) still need a restart. Still open: mutual TLS,
+  and the account boundary below.
+- **An account boundary against a deliberate misuse of a role identity.** Subject
+  permissions check the subject a client publishes to, never the reply subject of its request, and
+  JetStream answers every request (API response, PubAck, direct get) from its internal client onto
+  that reply subject. So an operator or a thrall can still have server-generated content or a
+  message it stored published onto `aether._lord.ctl`, a per-thrall ctl or heartbeat subject, the
+  lifecycle events, a runtime KV bucket or an event log (§11b lists the consequences, from a
+  liveness lease overwritten to a stored spawn delivered to the lord). No subject rule can express
+  this; the boundary that holds is a separate NATS account for the runtime state and the lord's
+  control subjects, exporting to the clients' account only what they legitimately use (the data
+  plane, reads of the state). That is a design of its own, not built yet; until then the role tier guards against mistakes, not against an attacker holding
+  the operator or thrall identity.
 - **Cross-node placement and scheduling - deliberately outside aether.** Which node runs what,
   re-placement on node failure, capacity-aware scheduling and scaling an instance count across nodes
   are **not** aether's job: they are scheduling *policy*, the deployer / orchestrator's domain, not a
@@ -1930,8 +1958,8 @@ single-instance *within an app*, not cluster-wide), client-side nkey auth over s
 (`[nats.tls]` / `[nats.auth]`), structured logs + a Prometheus `/metrics` endpoint + the observer
 dashboard (§13b), fleet health across lords and leaf sites (§12, `[observability] fleet_health`), the
 embedded leaf spoke (`[nats.leaf]`, §11b), the secured embedded server (`[nats.security]`: a networked
-bind with server TLS + nkey, least-privilege lord/thrall/operator roles making `aether._lord.>`
-node-local by permission, and SIGHUP credential rotation - §11b/§14), a Docker image and recipe
+bind with server TLS + nkey, least-privilege lord/thrall/operator roles keeping `aether._lord.>`
+node-local by permission against mistakes, and SIGHUP credential rotation - §11b/§14), a Docker image and recipe
 (see the README), and overload protection (the bounded mailbox, durable progress reports and the
 poison ledger, §13d). The chaos and soak suite (`scripts/soak.sh`, out of CI) exercises these under failure.
 
@@ -1955,4 +1983,4 @@ poison ledger, §13d). The chaos and soak suite (`scripts/soak.sh`, out of CI) e
 | Observability | structured logs + a Prometheus `/metrics` endpoint + heartbeat miss detection + `trace` propagation + the per-lord observer dashboard + fleet health across lords (§13b); `$SYS` liveness still planned |
 | NATS features | do NOT hide them from thralls - `ctx.nats` is freely available |
 | Multi-node | one lord per NATS node; distribution at the bus (leaf nodes + per-site accounts, §11b), not several lords over one bus; a within-app singleton via a KV-CAS lock + liveness fencing; fleet health across lords/sites |
-| Security | client-side auth to an external bus (`[nats.tls]` / `[nats.auth]`); the embedded server secured for a networked bind (`[nats.security]`: server TLS + nkey, one shared identity or three least-privilege roles making `aether._lord.>` node-local by permission, SIGHUP credential rotation, §11b/§14); mutual TLS still open |
+| Security | client-side auth to an external bus (`[nats.tls]` / `[nats.auth]`); the embedded server secured for a networked bind (`[nats.security]`: server TLS + nkey, one shared identity or three least-privilege roles keeping `aether._lord.>` node-local by permission against mistakes, SIGHUP credential rotation, §11b/§14); mutual TLS and an account boundary against deliberate misuse of a role identity still open |
