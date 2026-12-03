@@ -245,8 +245,8 @@ func TestOverloadContract(t *testing.T) {
 	if EnvMailboxMax != "AETHER_MAILBOX_MAX" || EnvMailboxMaxBytes != "AETHER_MAILBOX_MAX_BYTES" || EnvMaxDeliver != "AETHER_MAX_DELIVER" {
 		t.Errorf("env names = %q, %q, %q", EnvMailboxMax, EnvMailboxMaxBytes, EnvMaxDeliver)
 	}
-	if DeliveryBucket != "aether_deliveries" {
-		t.Errorf("DeliveryBucket = %q", DeliveryBucket)
+	if DeliveryBucket != "aether_deliveries" || DeliveryBucketMaxAge != 24*time.Hour {
+		t.Errorf("DeliveryBucket = %q with max age %s", DeliveryBucket, DeliveryBucketMaxAge)
 	}
 }
 

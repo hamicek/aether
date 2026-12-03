@@ -286,8 +286,8 @@ func describeCmd(argv []string) {
 }
 
 // printDescribe renders one thrall's registry entry as the `aether describe` key/value listing:
-// identity and liveness, version and rollout check, operations, mailbox and what it turned away,
-// deployment metadata and the last failure. The last error's time is shown in local time.
+// identity and liveness, version and rollout check, operations, mailbox and what it turned away, the
+// durable consumer and the casts given up as poison, deployment metadata and the last failure. The last error's time is shown in local time.
 func printDescribe(w io.Writer, name string, entry registry.Entry) {
 	fmt.Fprintf(w, "%-12s %s\n", "name", name)
 	fmt.Fprintf(w, "%-12s %s\n", "status", entry.Status)
@@ -312,6 +312,9 @@ func printDescribe(w io.Writer, name string, entry registry.Entry) {
 	// and dropped nothing by construction, so the line would only repeat zeros it cannot vouch for.
 	if entry.MailboxMax > 0 || overloaded(entry) {
 		fmt.Fprintf(w, "%-12s %s\n", "overload", describeOverload(entry))
+	}
+	if entry.Durable {
+		fmt.Fprintf(w, "%-12s %s\n", "durable", describeDurable(entry))
 	}
 	if entry.PoisonTotal > 0 {
 		fmt.Fprintf(w, "%-12s %s terminated after max_deliver handler starts\n", "poison", plural(entry.PoisonTotal, "durable cast"))
@@ -356,6 +359,12 @@ func describeOverload(e registry.Entry) string {
 		s += ", " + plural(e.NatsDroppedTotal, "message") + " dropped by the NATS library"
 	}
 	return s
+}
+
+// describeDurable renders the durable line of `aether describe`: the durable consumer's casts
+// waiting in the stream, delivered and not yet acknowledged, and redelivered among those.
+func describeDurable(e registry.Entry) string {
+	return fmt.Sprintf("backlog %d, unacked %d, redelivered %d", e.DurableBacklog, e.DurableAckPending, e.DurableRedelivered)
 }
 
 // plural renders a count with its noun, adding an "s" unless the count is one.

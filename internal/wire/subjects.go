@@ -1,6 +1,9 @@
 package wire
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // Thrall addressing: aether.<app>.<name>.<verb>
 func Call(app, name string) string { return fmt.Sprintf("aether.%s.%s.call", app, name) }
@@ -43,6 +46,12 @@ const DefaultEventLogDedupWindowMs = 2 * 60 * 1000
 // cast, keyed <app>.<name>.<stream sequence>. A cast whose handler keeps crashing the thrall reaches
 // DefaultMaxDeliver starts there and is given up as poison. One bucket serves every durable thrall.
 const DeliveryBucket = "aether_deliveries"
+
+// DeliveryBucketMaxAge bounds how long a DeliveryBucket entry outlives its last write. A thrall
+// deletes its key once the handler finishes, so the age only clears orphans: the keys of casts whose
+// thrall died for good or whose stream was purged before the handler ever finished. Whoever creates
+// the bucket (the lord, or an SDK that finds it missing) uses this age, file storage and history 1.
+const DeliveryBucketMaxAge = 24 * time.Hour
 
 // Supervision channels (lord <-> thrall): aether._lord.<name>.<verb>
 func Ctl(name string) string       { return fmt.Sprintf("aether._lord.%s.ctl", name) }

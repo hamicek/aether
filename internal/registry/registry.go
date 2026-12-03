@@ -46,6 +46,15 @@ type Entry struct {
 	DroppedTotal     uint64 `json:"dropped_total,omitempty"`
 	NatsDroppedTotal uint64 `json:"nats_dropped_total,omitempty"`
 	PoisonTotal      uint64 `json:"poison_total,omitempty"`
+
+	// Durable marks a thrall with a durable mailbox (durable = true in the manifest). The three counts
+	// after it are its JetStream consumer as the lord last sampled it: the casts waiting in the
+	// stream, the casts delivered and not yet acknowledged, and how many of those were delivered more
+	// than once. They read zero until the lord's first sample after the thrall created its consumer.
+	Durable            bool   `json:"durable,omitempty"`
+	DurableBacklog     uint64 `json:"durable_backlog,omitempty"`
+	DurableAckPending  int    `json:"durable_ack_pending,omitempty"`
+	DurableRedelivered int    `json:"durable_redelivered,omitempty"`
 }
 
 // NamedEntry = an Entry together with its key (the thrall's name) - for listing.

@@ -16,25 +16,27 @@ import (
 // Runtime metric names exposed on /metrics. Kept together so the exposition schema is
 // visible in one place and mirrored by the docs.
 const (
-	metricUp             = "aether_up"
-	metricThralls        = "aether_thralls"
-	metricRestarts       = "aether_restarts_total"
-	metricGaveUp         = "aether_gave_up_total"
-	metricHeartbeatMiss  = "aether_heartbeat_misses_total"
-	metricMailboxDepth   = "aether_mailbox_depth"
-	metricMailboxLat     = "aether_mailbox_latency_ms"
-	metricProcessed      = "aether_processed_total"
-	metricExpired        = "aether_expired_total"
-	metricInFlight       = "aether_in_flight"
-	metricPanics         = "aether_panics_total"
-	metricMailboxMax     = "aether_mailbox_max"
-	metricOverloaded     = "aether_overloaded_total"
-	metricDropped        = "aether_dropped_total"
-	metricNatsDropped    = "aether_nats_dropped_total"
-	metricPoison         = "aether_poison_total"
-	metricDurableBacklog = "aether_durable_backlog"
-	metricThrallRSS      = "aether_thrall_rss_bytes"
-	metricThrallCPU      = "aether_thrall_cpu_percent"
+	metricUp                 = "aether_up"
+	metricThralls            = "aether_thralls"
+	metricRestarts           = "aether_restarts_total"
+	metricGaveUp             = "aether_gave_up_total"
+	metricHeartbeatMiss      = "aether_heartbeat_misses_total"
+	metricMailboxDepth       = "aether_mailbox_depth"
+	metricMailboxLat         = "aether_mailbox_latency_ms"
+	metricProcessed          = "aether_processed_total"
+	metricExpired            = "aether_expired_total"
+	metricInFlight           = "aether_in_flight"
+	metricPanics             = "aether_panics_total"
+	metricMailboxMax         = "aether_mailbox_max"
+	metricOverloaded         = "aether_overloaded_total"
+	metricDropped            = "aether_dropped_total"
+	metricNatsDropped        = "aether_nats_dropped_total"
+	metricPoison             = "aether_poison_total"
+	metricDurableBacklog     = "aether_durable_backlog"
+	metricDurableAckPending  = "aether_durable_ack_pending"
+	metricDurableRedelivered = "aether_durable_redelivered"
+	metricThrallRSS          = "aether_thrall_rss_bytes"
+	metricThrallCPU          = "aether_thrall_cpu_percent"
 )
 
 // knownStatuses is the closed set of thrall statuses the lord assigns; the thralls gauge
@@ -47,7 +49,8 @@ var knownStatuses = []string{"starting", "ready", "down", "stale"}
 // accumulate frozen series (memory and scrape-cardinality growth).
 var perThrallMetrics = []string{
 	metricRestarts, metricGaveUp, metricHeartbeatMiss,
-	metricMailboxDepth, metricMailboxLat, metricProcessed, metricExpired, metricInFlight, metricPanics, metricDurableBacklog,
+	metricMailboxDepth, metricMailboxLat, metricProcessed, metricExpired, metricInFlight, metricPanics,
+	metricDurableBacklog, metricDurableAckPending, metricDurableRedelivered,
 	metricMailboxMax, metricOverloaded, metricDropped, metricNatsDropped, metricPoison,
 	metricThrallRSS, metricThrallCPU,
 }
@@ -56,18 +59,18 @@ var perThrallMetrics = []string{
 // registry so the dashboard can read them back as structured data without parsing the text
 // exposition. Guarded by lordMetrics.mu.
 type thrallRaw struct {
-	mailbox        mailboxState
-	mailboxLatMs   float64
-	processed      uint64
-	expired        uint64
-	inFlight       int
-	panics         uint64
-	durableBacklog float64
-	restarts       uint64
-	gaveUp         uint64
-	heartbeatMiss  uint64
-	rssBytes       int64
-	cpuPercent     float64
+	mailbox       mailboxState
+	mailboxLatMs  float64
+	processed     uint64
+	expired       uint64
+	inFlight      int
+	panics        uint64
+	durable       durableState
+	restarts      uint64
+	gaveUp        uint64
+	heartbeatMiss uint64
+	rssBytes      int64
+	cpuPercent    float64
 }
 
 // mailboxState is a thrall's bounded mailbox as its last heartbeat reported it: how full it is
@@ -83,22 +86,38 @@ type mailboxState struct {
 	poison      uint64
 }
 
+// durableState is a durable thrall's JetStream consumer as the lord last sampled it: the casts
+// waiting in the stream, the casts delivered and not yet acknowledged (running, queued in the
+// thrall's mailbox, or lost with a process that died holding them), and how many of those
+// unacknowledged casts were delivered more than once. A redelivered count that stays up points at a
+// cast that keeps crashing its thrall, or a handler that outlives the ack wait without reporting
+// progress.
+type durableState struct {
+	backlog     uint64
+	ackPending  int
+	redelivered int
+}
+
 // thrallMetricSnapshot is the read-only per-thrall view the observer dashboard consumes.
 type thrallMetricSnapshot struct {
-	Status         string               `json:"status"`
-	MailboxDepth   int                  `json:"mailbox_depth"`
-	MailboxLatMs   float64              `json:"mailbox_latency_ms"`
-	Processed      uint64               `json:"processed"`
-	Expired        uint64               `json:"expired"`   // calls dropped unexecuted past their deadline
-	InFlight       int                  `json:"in_flight"` // handlers running now; mailbox_depth - in_flight is waiting
-	Panics         uint64               `json:"panics"`    // handler crashes a web thrall contained
-	DurableBacklog float64              `json:"durable_backlog"`
-	Restarts       uint64               `json:"restarts"`
-	GaveUp         uint64               `json:"gave_up"`
-	HeartbeatMiss  uint64               `json:"heartbeat_misses"`
-	RSSBytes       int64                `json:"rss_bytes"`
-	CPUPercent     float64              `json:"cpu_percent"`
-	Describe       *wire.ThrallDescribe `json:"describe,omitempty"`
+	Status         string  `json:"status"`
+	MailboxDepth   int     `json:"mailbox_depth"`
+	MailboxLatMs   float64 `json:"mailbox_latency_ms"`
+	Processed      uint64  `json:"processed"`
+	Expired        uint64  `json:"expired"`   // calls dropped unexecuted past their deadline
+	InFlight       int     `json:"in_flight"` // handlers running now; mailbox_depth - in_flight is waiting
+	Panics         uint64  `json:"panics"`    // handler crashes a web thrall contained
+	DurableBacklog float64 `json:"durable_backlog"`
+	// DurableAckPending and DurableRedelivered are the rest of the durable consumer's last sample
+	// (see durableState); zero for a thrall without a durable mailbox, like DurableBacklog.
+	DurableAckPending  int                  `json:"durable_ack_pending"`
+	DurableRedelivered int                  `json:"durable_redelivered"`
+	Restarts           uint64               `json:"restarts"`
+	GaveUp             uint64               `json:"gave_up"`
+	HeartbeatMiss      uint64               `json:"heartbeat_misses"`
+	RSSBytes           int64                `json:"rss_bytes"`
+	CPUPercent         float64              `json:"cpu_percent"`
+	Describe           *wire.ThrallDescribe `json:"describe,omitempty"`
 }
 
 // lordMetrics owns the runtime metric registry and the derived per-status gauge. It tracks each
@@ -150,6 +169,8 @@ func newLordMetrics() *lordMetrics {
 	reg.Counter(metricNatsDropped, "messages the NATS client library discarded before a thrall's mailbox saw them")
 	reg.Counter(metricPoison, "durable casts a thrall gave up as poison after their last allowed handler start")
 	reg.Gauge(metricDurableBacklog, "pending casts in a thrall's durable stream")
+	reg.Gauge(metricDurableAckPending, "durable casts delivered to a thrall and not yet acknowledged")
+	reg.Gauge(metricDurableRedelivered, "unacknowledged durable casts that were delivered to a thrall more than once")
 	reg.Gauge(metricThrallRSS, "thrall resident memory in bytes (summed over its process group)")
 	reg.Gauge(metricThrallCPU, "thrall CPU usage in percent (summed over its process group)")
 
@@ -191,7 +212,9 @@ func (lm *lordMetrics) snapshot() map[string]thrallMetricSnapshot {
 			s.Expired = r.expired
 			s.InFlight = r.inFlight
 			s.Panics = r.panics
-			s.DurableBacklog = r.durableBacklog
+			s.DurableBacklog = float64(r.durable.backlog)
+			s.DurableAckPending = r.durable.ackPending
+			s.DurableRedelivered = r.durable.redelivered
 			s.Restarts = r.restarts
 			s.GaveUp = r.gaveUp
 			s.HeartbeatMiss = r.heartbeatMiss
@@ -222,6 +245,17 @@ func (lm *lordMetrics) mailboxFor(name string) mailboxState {
 		return r.mailbox
 	}
 	return mailboxState{}
+}
+
+// durableFor returns a durable thrall's consumer as of the lord's last sample (the zero value before
+// the first one, or for a thrall without a durable mailbox), for the registry entry.
+func (lm *lordMetrics) durableFor(name string) durableState {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	if r := lm.raw[name]; r != nil {
+		return r.durable
+	}
+	return durableState{}
 }
 
 // setStatus records a thrall's new status and refreshes the per-status gauge.
@@ -328,9 +362,9 @@ func (lm *lordMetrics) recordHeartbeat(name string, hm wire.HeartbeatMetrics) {
 	lm.reg.Set(metricPoison, labels, float64(hm.PoisonTotal))
 }
 
-// pollDurableBacklog periodically samples the pending-message count of each durable thrall's
-// JetStream consumer and exposes it as a gauge. This is the accurate backlog (server-side
-// num_pending), complementing the thrall's own best-effort mailbox depth.
+// pollDurableBacklog periodically samples each durable thrall's JetStream consumer and exposes its
+// backlog, unacknowledged and redelivered counts as gauges. The backlog is the accurate one
+// (server-side num_pending), complementing the thrall's own best-effort mailbox depth.
 func (l *Lord) pollDurableBacklog() {
 	if l.backlogPollEvery <= 0 {
 		return
@@ -347,8 +381,9 @@ func (l *Lord) pollDurableBacklog() {
 	}
 }
 
-// pollDurableBacklogOnce reads num_pending for every durable child's consumer. A consumer that
-// does not exist yet (the thrall has not subscribed) is skipped, not reported as zero.
+// pollDurableBacklogOnce reads num_pending, num_ack_pending and num_redelivered for every durable
+// child's consumer. A consumer that does not exist yet (the thrall has not subscribed) is skipped,
+// not reported as zero.
 func (l *Lord) pollDurableBacklogOnce() {
 	js, err := l.ether.Conn().JetStream()
 	if err != nil {
@@ -360,17 +395,25 @@ func (l *Lord) pollDurableBacklogOnce() {
 		if err != nil {
 			continue // consumer not created yet, or stream gone - nothing to report
 		}
-		l.metrics.recordBacklog(ch.spec.Name, float64(ci.NumPending))
+		l.metrics.recordDurable(ch.spec.Name, durableState{
+			backlog:     ci.NumPending,
+			ackPending:  ci.NumAckPending,
+			redelivered: ci.NumRedelivered,
+		})
 	}
 }
 
-// recordBacklog stores a durable thrall's pending-message count in both the registry and the raw
-// snapshot.
-func (lm *lordMetrics) recordBacklog(name string, pending float64) {
+// recordDurable stores a durable thrall's consumer sample in both the metric registry and the raw
+// snapshot. The registry entry picks it up with the thrall's next status write.
+func (lm *lordMetrics) recordDurable(name string, st durableState) {
 	lm.mu.Lock()
-	lm.rawFor(name).durableBacklog = pending
+	lm.rawFor(name).durable = st
 	lm.mu.Unlock()
-	lm.reg.Set(metricDurableBacklog, lm.labels(name), pending)
+
+	labels := lm.labels(name)
+	lm.reg.Set(metricDurableBacklog, labels, float64(st.backlog))
+	lm.reg.Set(metricDurableAckPending, labels, float64(st.ackPending))
+	lm.reg.Set(metricDurableRedelivered, labels, float64(st.redelivered))
 }
 
 // recordProcStats stores a thrall's process-group resident memory (bytes) and CPU usage (percent)

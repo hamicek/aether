@@ -12,9 +12,10 @@ import (
 var psNow = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 
 // psFixture covers each mailbox state a row can show: a healthy bounded mailbox, one that refused
-// calls and dropped casts with the NATS library dropping more, one that only dropped casts and gave
-// a durable cast up as poison, a thrall on an SDK that reports no limit, and a dead thrall with a
-// rollout mismatch and a last error. Out of order on purpose: ps sorts by name.
+// calls and dropped casts with the NATS library dropping more, a durable thrall that only dropped
+// casts and gave a durable cast up as poison, an idle durable thrall, a thrall on an SDK that reports
+// no limit, and a dead thrall with a rollout mismatch and a last error. Out of order on purpose: ps
+// sorts by name.
 func psFixture() []registry.NamedEntry {
 	ago := func(d time.Duration) int64 { return psNow.Add(-d).UnixMilli() }
 	return []registry.NamedEntry{
@@ -28,7 +29,10 @@ func psFixture() []registry.NamedEntry {
 		{Name: "flooder", Entry: registry.Entry{PID: 4400, Node: "n1", Status: "ready", UpdatedMs: ago(time.Second),
 			Version: "1.2.0", MailboxDepth: 100, MailboxMax: 100, OverloadedTotal: 7, DroppedTotal: 12, NatsDroppedTotal: 3}},
 		{Name: "ledger", Entry: registry.Entry{PID: 4500, Node: "n1", Status: "ready", UpdatedMs: ago(time.Second),
-			Version: "2.0.0", MailboxMax: 10000, DroppedTotal: 5, PoisonTotal: 1}},
+			Version: "2.0.0", MailboxMax: 10000, DroppedTotal: 5, PoisonTotal: 1,
+			Durable: true, DurableBacklog: 120, DurableAckPending: 128, DurableRedelivered: 3}},
+		{Name: "jobs", Entry: registry.Entry{PID: 4700, Node: "n1", Status: "ready", UpdatedMs: ago(time.Second),
+			Version: "2.0.0", MailboxMax: 10000, Durable: true}},
 	}
 }
 
@@ -39,6 +43,7 @@ func TestPrintPSGolden(t *testing.T) {
 	const want = `NAME           PID      STATUS     DEPTH        VERSION    AGE
 counter        4321     ready      3/10000      1.2.0      2s
 flooder        4400     ready      100/100      1.2.0      1s  ! overloaded (refused 7, dropped 12, nats 3)
+jobs           4700     ready      0/10000      2.0.0      1s
 ledger         4500     ready      0/10000      2.0.0      1s  ! overloaded (refused 0, dropped 5)  ! poison 1
 legacy         4600     ready      -            -          1s
 worker         -        down       0/10000      1.0.0      30s  ! version mismatch (want 1.1.0)  ! boom
@@ -62,7 +67,8 @@ func TestPrintPSEmpty(t *testing.T) {
 // TestPrintDescribeGolden pins the mailbox and overload lines of describe for each mailbox state:
 // a quiet bounded mailbox ("none"), an overloaded one with the NATS library's count, one with a
 // poison cast (its own line, singular), and an SDK that reports no limit (the bare depth and no
-// overload line, since such a thrall cannot report one).
+// overload line, since such a thrall cannot report one). The durable line shows only for a durable
+// thrall, zeros included: an idle durable consumer is a fact worth stating, not an absent one.
 func TestPrintDescribeGolden(t *testing.T) {
 	// describe prints the last error's time in local time; pin the zone so the output is stable.
 	local := time.Local
@@ -99,7 +105,19 @@ call ops     -
 cast ops     -
 mailbox      0/10000 messages
 overload     0 calls refused, 5 casts dropped
+durable      backlog 120, unacked 128, redelivered 3
 poison       1 durable cast terminated after max_deliver handler starts
+`,
+		"jobs": `name         jobs
+status       ready
+pid          4700
+node         n1
+version      2.0.0
+call ops     -
+cast ops     -
+mailbox      0/10000 messages
+overload     none
+durable      backlog 0, unacked 0, redelivered 0
 `,
 		"legacy": `name         legacy
 status       ready

@@ -7,6 +7,7 @@ package lord
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -79,6 +80,11 @@ type Lord struct {
 	procCtx    context.Context
 	procCancel context.CancelFunc
 	draining   atomic.Bool
+
+	// deliveryLedgerReady is set once the delivery ledger bucket exists (see provisionDeliveryLedger),
+	// so later durable children skip the lookup. It stays unset after a failed attempt, which lets
+	// the next durable child (a dynamic spawn) try again.
+	deliveryLedgerReady atomic.Bool
 
 	// childrenMu guards the children slice. Static children are appended once in New;
 	// dynamic children (ctx.StartChild) are appended/removed at runtime from the control
@@ -485,6 +491,9 @@ func (l *Lord) provisionStream(ch *child) error {
 	if err != nil {
 		return err
 	}
+	// Before the early return for an existing stream: a lord upgraded over a running app finds its
+	// mailboxes in place but no ledger yet.
+	l.provisionDeliveryLedger(js)
 	stream := wire.Stream(l.manifest.App, ch.spec.Name)
 	subject := wire.Cast(l.manifest.App, ch.spec.Name)
 	if _, err := js.StreamInfo(stream); err == nil {
@@ -500,6 +509,41 @@ func (l *Lord) provisionStream(ch *child) error {
 	}
 	l.log.Info("durable mailbox provisioned", slog.String("stream", stream), slog.String("subject", subject))
 	return nil
+}
+
+// provisionDeliveryLedger idempotently creates the KV bucket in which durable thralls count the
+// handler starts of a redelivered cast (wire.DeliveryBucket), so one that keeps crashing its thrall
+// is given up as poison instead of looping forever. One bucket serves every durable thrall; the
+// first durable child creates it and the rest find it in place.
+//
+// A failure is a warning, not a provisioning error. The ledger only protects against poison casts,
+// the mailbox works without it, and every SDK creates the bucket itself when it finds it missing
+// (with this same configuration) and, when it cannot, runs without one and never gives a cast up.
+// Failing the lord here would take the whole app down over a safety net, for instance when the
+// account's stream limit leaves no room for one more stream. An existing bucket is used as it is.
+func (l *Lord) provisionDeliveryLedger(js nats.JetStreamContext) {
+	if l.deliveryLedgerReady.Load() {
+		return
+	}
+	_, err := js.KeyValue(wire.DeliveryBucket)
+	if errors.Is(err, nats.ErrBucketNotFound) {
+		_, err = js.CreateKeyValue(&nats.KeyValueConfig{
+			Bucket:  wire.DeliveryBucket,
+			History: 1,
+			TTL:     wire.DeliveryBucketMaxAge,
+			Storage: nats.FileStorage,
+		})
+		if err == nil {
+			l.log.Info("delivery ledger provisioned", slog.String("bucket", wire.DeliveryBucket),
+				slog.Duration("max_age", wire.DeliveryBucketMaxAge))
+		}
+	}
+	if err != nil {
+		l.log.Warn("delivery ledger unavailable; durable thralls will create it themselves or run without poison detection",
+			slog.String("bucket", wire.DeliveryBucket), slog.String("err", err.Error()))
+		return
+	}
+	l.deliveryLedgerReady.Store(true)
 }
 
 // startChild starts a local thrall and attaches a watcher that reports its exit.
@@ -1063,9 +1107,16 @@ func (l *Lord) setStatus(name string, pid int, status string) {
 	entry.DroppedTotal = mb.dropped
 	entry.NatsDroppedTotal = mb.natsDropped
 	entry.PoisonTotal = mb.poison
+	// The durable consumer as of the last backlog poll, which runs on its own cadence and reaches
+	// the registry with the next heartbeat's status write.
+	ds := l.metrics.durableFor(name)
+	entry.DurableBacklog = ds.backlog
+	entry.DurableAckPending = ds.ackPending
+	entry.DurableRedelivered = ds.redelivered
 	if ch := l.childByName(name); ch != nil {
 		entry.Metadata = ch.spec.Metadata
 		entry.ExpectedVersion = ch.spec.ExpectedVersion
+		entry.Durable = ch.spec.Durable
 	}
 	if err := l.reg.Set(name, entry); err != nil {
 		l.log.Error("registry set failed", slog.String("name", name), slog.Any("err", err))

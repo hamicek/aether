@@ -161,7 +161,7 @@ func TestMetricsSnapshotReflectsRecordedValues(t *testing.T) {
 	lm.incGaveUp("worker")
 	lm.incHeartbeatMiss("worker")
 	lm.recordHeartbeat("worker", wire.HeartbeatMetrics{MailboxDepth: 3, MailboxLatencyMs: 1.5, ProcessedTotal: 100, ExpiredTotal: 4, InFlight: 2})
-	lm.recordBacklog("worker", 7)
+	lm.recordDurable("worker", durableState{backlog: 7, ackPending: 5, redelivered: 2})
 
 	w, ok := lm.snapshot()["worker"]
 	if !ok {
@@ -182,8 +182,9 @@ func TestMetricsSnapshotReflectsRecordedValues(t *testing.T) {
 	if w.InFlight != 2 {
 		t.Errorf("in flight = %d, want 2", w.InFlight)
 	}
-	if w.DurableBacklog != 7 {
-		t.Errorf("durable backlog = %v, want 7", w.DurableBacklog)
+	if w.DurableBacklog != 7 || w.DurableAckPending != 5 || w.DurableRedelivered != 2 {
+		t.Errorf("durable = backlog %v / unacked %d / redelivered %d, want 7/5/2",
+			w.DurableBacklog, w.DurableAckPending, w.DurableRedelivered)
 	}
 }
 
@@ -424,5 +425,39 @@ func TestForgetDeletesOverloadSeries(t *testing.T) {
 	}
 	if mb := l.metrics.mailboxFor("dyn"); mb != (mailboxState{}) {
 		t.Errorf("mailbox after forget = %+v, want the zero value", mb)
+	}
+}
+
+// TestDurableConsumerMetricsAreExposed: a durable thrall's consumer sample is three gauges, and a
+// stopped dynamic thrall leaves none of them behind, in the exposition or in the raw state the
+// registry entry is built from.
+func TestDurableConsumerMetricsAreExposed(t *testing.T) {
+	l := newTestLord()
+	l.metrics.recordDurable("jobs", durableState{backlog: 40, ackPending: 128, redelivered: 3})
+	body := scrape(t, l)
+	for series, want := range map[string]float64{
+		`aether_durable_backlog{name="jobs"}`:     40,
+		`aether_durable_ack_pending{name="jobs"}`: 128,
+		`aether_durable_redelivered{name="jobs"}`: 3,
+	} {
+		if v, ok := metricValue(t, body, series); !ok || v != want {
+			t.Errorf("%s = %v (present %v), want %v", series, v, ok, want)
+		}
+	}
+	for _, typ := range []string{"# TYPE aether_durable_ack_pending gauge", "# TYPE aether_durable_redelivered gauge"} {
+		if !strings.Contains(body, typ) {
+			t.Errorf("/metrics missing %q", typ)
+		}
+	}
+
+	l.metrics.forget("jobs")
+	out := scrape(t, l)
+	for _, metric := range []string{metricDurableBacklog, metricDurableAckPending, metricDurableRedelivered} {
+		if series := metric + `{name="jobs"}`; strings.Contains(out, series) {
+			t.Errorf("forget left behind %q\n%s", series, out)
+		}
+	}
+	if ds := l.metrics.durableFor("jobs"); ds != (durableState{}) {
+		t.Errorf("durable state after forget = %+v, want the zero value", ds)
 	}
 }
