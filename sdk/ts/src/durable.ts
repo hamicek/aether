@@ -21,7 +21,7 @@ import type { Mailbox, Slot } from "./mailbox";
 const durableAckWaitMs = 30_000;
 const durableMaxAckPending = 512;
 
-// One fetch asks for at most this many casts, and never for more than the mailbox has vacancies.
+// One fetch asks for at most this many casts, and never for more than the mailbox has room for.
 const durableBatchSize = 128;
 // How long one fetch stays open. Each cast is handed over the moment it arrives, so this adds no
 // latency: it only spaces the pull requests of an idle thrall, and closing the mailbox cuts it short.
@@ -39,9 +39,12 @@ export type DurableCastHandler = (e: Envelope, slot: Slot, ackDurable: () => Pro
 // ack, into mailbox. While the thrall is down, casts accumulate in the stream (the lord created
 // it) and are drained on its return. At-least-once -> handlers must be idempotent.
 //
-//   - Casts are taken only into vacant places: a fetch asks for min(128, mailbox.vacancies()), and
-//     with no vacancy the loop waits for one. Every cast holds its place from the moment it is
-//     taken, so mailbox_depth counts the whole batch.
+//   - Casts are taken only into the room the mailbox has: a fetch asks for min(128, room), where
+//     room counts the free places and, once the reader knows how large its casts run (the largest
+//     of its previous batch), no more of that size than fit in the free bytes (see Mailbox.room).
+//     With no room the loop waits for the mailbox to change. Every cast holds its place from the
+//     moment it is taken, so mailbox_depth and the bytes count the whole batch, and a backlog of
+//     large casts leaves the byte limit to the calls that arrive while it drains.
 //   - The casts are handed to onCast one at a time in delivery order, each acknowledged after its
 //     handler, exactly as before.
 //   - When a redelivered cast's turn comes, the delivery ledger (deliveries.ts) counts the start of
@@ -80,18 +83,27 @@ export async function consumeDurableCast(
   void mailbox.whenClosed().then(stopFetching);
   void nc.closed().then(stopFetching);
 
-  // take runs ahead of the handlers: it fetches into vacancies while they work through what it
-  // has taken, so the next batch is on its way before the last one is done.
+  // take runs ahead of the handlers: it fetches into the mailbox's room while they work through
+  // what it has taken, so the next batch is on its way before the last one is done. The size of a
+  // batch is chosen when it is asked for; a cast that arrives in it takes its place whatever the
+  // mailbox holds by then, since the server has handed it over already.
   const take = async (): Promise<void> => {
+    let largest = 0; // the largest cast of the previous batch; 0 until one has arrived
     while (!stopping()) {
-      await mailbox.whenVacant();
-      const batchSize = Math.min(durableBatchSize, mailbox.vacancies());
-      if (batchSize === 0) continue; // full again (a call was admitted meanwhile), or closed
+      const batchSize = Math.min(durableBatchSize, mailbox.room(largest));
+      if (batchSize === 0) {
+        // Full by count or by bytes, so something is held: only its release, or a drain, changes
+        // that. A closed connection is seen once the held messages are done.
+        await mailbox.whenReleased();
+        continue;
+      }
+      let batchLargest = 0;
       try {
         fetching = await consumer.fetch({ max_messages: batchSize, expires: durableFetchExpiresMs });
         if (stopping()) break; // stopped while the fetch was being set up, before it could be cut short
         for await (const msg of fetching) {
           if (stopping()) break; // arrived after the stop: left unacknowledged for redelivery
+          batchLargest = Math.max(batchLargest, msg.data.length);
           taken.take(msg);
         }
       } catch (err) {
@@ -102,6 +114,7 @@ export async function consumeDurableCast(
         fetching?.stop();
         fetching = undefined;
       }
+      if (batchLargest > 0) largest = batchLargest; // a batch that brought nothing tells nothing new
     }
     taken.close();
   };
@@ -181,6 +194,23 @@ export async function consumeDurableCast(
   };
 
   await Promise.all([take(), handOver()]);
+}
+
+// readDurableCasts runs a thrall's durable reader (see consumeDurableCast). A consumer it cannot
+// reach is logged, as the Go SDK logs it and returns: the thrall carries on with its calls but reads
+// no durable casts until it is restarted. The returned promise never rejects, so a drain that awaits
+// it still reaches its exit, and no unhandled rejection ends the process in the meantime.
+export function readDurableCasts(
+  nc: NatsConnection,
+  app: string,
+  name: string,
+  mailbox: Mailbox,
+  log: Logger,
+  onCast: DurableCastHandler,
+): Promise<void> {
+  return consumeDurableCast(nc, app, name, mailbox, log, onCast).catch((err) => {
+    log.error("the durable consumer cannot be reached; no durable casts are read until a restart", { err: String(err) });
+  });
 }
 
 // attachConsumer creates the thrall's durable consumer, or attaches to the one that already exists

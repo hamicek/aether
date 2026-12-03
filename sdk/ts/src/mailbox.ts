@@ -52,14 +52,19 @@ export function mailboxLimitsFromEnv(env: Record<string, string | undefined> = p
 }
 
 // positiveInt reads a limit from the environment (the mailbox limits, AETHER_MAX_DELIVER): ASCII
-// decimal digits only, untrimmed and unsigned, the rule every SDK applies, so " 5" or "+5" falls back
-// to the default here exactly as it does in Go and Python. A value beyond the safe integer range is
-// ignored too; no limit comes near it.
+// decimal digits only, untrimmed and unsigned, a positive value that fits an int64 - the rule every
+// SDK applies, so " 5", "+5" or a value past int64 falls back to the default here exactly as it does
+// in Go and Python. A value Go and Python accept but a JS number cannot hold exactly (above
+// Number.MAX_SAFE_INTEGER) is read as Number.MAX_SAFE_INTEGER: a limit that large is in effect no
+// limit, which is what it means in the other SDKs too.
 export function positiveInt(raw: string | undefined): number | undefined {
   if (raw === undefined || !/^[0-9]+$/.test(raw)) return undefined;
-  const n = Number(raw);
-  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+  const n = BigInt(raw);
+  if (n <= 0n || n > INT64_MAX) return undefined;
+  return n > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(n);
 }
+
+const INT64_MAX = (1n << 63n) - 1n;
 
 // Slot is the place one message holds in the mailbox, from its admission until it is finished.
 // It is handed back to exactly one of finish, expire or release.
@@ -92,7 +97,7 @@ export class Mailbox {
 
   // The serialized queue: tail settles when the last enqueued job has, and never rejects.
   private tail: Promise<void> = Promise.resolve();
-  private vacancyWaiters: Array<() => void> = [];
+  private releaseWaiters: Array<() => void> = [];
   private isClosed = false;
   private readonly closing: Promise<void>;
   private signalClosed!: () => void;
@@ -116,8 +121,8 @@ export class Mailbox {
 
   // occupy takes a place without asking the admission rule, for what the mailbox must never turn
   // away: an FSM state timeout, and a durable cast already taken from its stream (the durable
-  // reader takes only as many as there are vacancies, and nothing once the mailbox is closed; see
-  // vacancies, whenVacant and close).
+  // reader asks for only as many as there is room for, and for nothing once the mailbox is closed;
+  // see room, whenReleased and close).
   occupy(bytes: number): Slot {
     this.depth++;
     this.bytes += bytes;
@@ -170,20 +175,24 @@ export class Mailbox {
 
   // release gives a place back without counting the message as handled: one that could not be
   // decoded, or a call to an event manager, which no handler runs.
+  //
+  // An episode of a full mailbox ends once the mailbox is down to half of both of its limits: an
+  // episode the byte limit opened would otherwise end with the next release while the count is low,
+  // and every message turned away after it would open a new one, a warning and a recovery line each.
   release(slot: Slot): void {
     this.depth--;
     this.bytes -= slot.bytes;
-    if (this.episode && this.depth <= Math.floor(this.max / 2)) {
+    if (this.episode && this.depth <= Math.floor(this.max / 2) && this.bytes <= Math.floor(this.maxBytes / 2)) {
       this.log.info(`mailbox recovered: refused ${this.episode.refused} calls and dropped ${this.episode.dropped} casts while full`);
       this.episode = undefined;
     }
-    if (this.depth < this.max) this.wakeVacancyWaiters();
+    this.wakeReleaseWaiters();
   }
 
-  private wakeVacancyWaiters(): void {
-    if (this.vacancyWaiters.length === 0) return;
-    const waiters = this.vacancyWaiters;
-    this.vacancyWaiters = [];
+  private wakeReleaseWaiters(): void {
+    if (this.releaseWaiters.length === 0) return;
+    const waiters = this.releaseWaiters;
+    this.releaseWaiters = [];
     for (const wake of waiters) wake();
   }
 
@@ -198,18 +207,32 @@ export class Mailbox {
     this.poison++;
   }
 
-  // vacancies is how many more messages the count limit admits right now; none once the mailbox
-  // is closed.
-  vacancies(): number {
-    return this.isClosed ? 0 : Math.max(0, this.max - this.depth);
+  // room is how many more messages a reader that takes them in batches - the durable reader - may
+  // take right now, the same rule in every SDK. It is the places the count limit has left and, once
+  // the reader knows how large its messages run (largest: the largest of its previous batch, 0 while
+  // it does not know), no more of that size than fit in the bytes left, so a batch of large casts
+  // does not push the mailbox past its byte limit and refuse the calls behind it. An empty mailbox
+  // has room for one whatever its size, as admit lets one in, so a message larger than the byte
+  // limit is still taken. A closed mailbox has no room.
+  room(largest: number): number {
+    if (this.isClosed) return 0;
+    let room = Math.max(0, this.max - this.depth);
+    if (largest > 0) room = Math.min(room, Math.max(0, Math.floor((this.maxBytes - this.bytes) / largest)));
+    if (this.depth === 0) room = Math.max(room, 1);
+    return room;
   }
 
-  // whenVacant resolves once the mailbox holds fewer than max messages - at once if it already
-  // does - or once it is closed, so a waiter is never left behind by a drain. For a durable
-  // thrall, which takes casts from its stream only into vacant places.
-  whenVacant(): Promise<void> {
-    if (this.isClosed || this.depth < this.max) return Promise.resolve();
-    return new Promise((resolve) => this.vacancyWaiters.push(resolve));
+  // whenReleased resolves at the next release, or once the mailbox is closed (at once if it already
+  // is), so a waiter is never left behind by a drain. For the durable reader, which waits for the
+  // mailbox to change when it has no room, rather than asking again and again.
+  whenReleased(): Promise<void> {
+    if (this.isClosed) return Promise.resolve();
+    return new Promise((resolve) => this.releaseWaiters.push(resolve));
+  }
+
+  // heldBytes is the size of every message admitted and not yet finished.
+  get heldBytes(): number {
+    return this.bytes;
   }
 
   // close marks the end of reading: a drain closes the mailbox once it has stopped its
@@ -219,7 +242,7 @@ export class Mailbox {
     if (this.isClosed) return;
     this.isClosed = true;
     this.signalClosed();
-    this.wakeVacancyWaiters();
+    this.wakeReleaseWaiters();
   }
 
   get closed(): boolean {

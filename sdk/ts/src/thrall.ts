@@ -10,7 +10,7 @@ import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv }
 import { DedupCache, dedupKey } from "./dedup";
 import { deadlineSkewMs, expiredReply, expiresInMs, overdueMs } from "./deadline";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
-import { consumeDurableCast } from "./durable";
+import { readDurableCasts } from "./durable";
 
 // Handler shapes hold the GenServer semantics:
 //   handleCall: (payload, state) => [reply, newState]
@@ -113,6 +113,50 @@ export function refusedReply(req: Envelope, refusal: RefuseError): Envelope {
 // exitProcess terminates the thrall process on escalation. A module-local seam (mirrors the Go
 // SDK's exitProcess var) so it stays swappable; production exits for real.
 let exitProcess: (code: number) => void = (code) => process.exit(code);
+
+// EscalationExit is what ending the process after an escalation takes from the thrall.
+export interface EscalationExit {
+  log: Logger;
+  setLastError: (msg: string) => void;
+  // dyingBreath publishes the final heartbeat carrying the last error and flushes it.
+  dyingBreath: () => Promise<void>;
+  // exit ends the process; exitProcess unless a test stands in for it.
+  exit?: (code: number) => void;
+}
+
+// exitEscalated ends the thrall after a handler escalated (the caller of a call has already been
+// answered). A durable cast is acknowledged first (ackDurable), so it is not redelivered into a crash
+// loop; then the reason becomes the last error, the dying breath carries it to the lord, and the
+// process exits abnormally so the lord restarts it. The exit is certain: a thrall that escalated
+// must not carry on, so an acknowledgement or a dying breath that fails (the bus is gone) is logged
+// and the process exits all the same. An unacknowledged cast comes back after the restart, where the
+// delivery ledger gives it up once it has crashed the thrall max_deliver times.
+export async function exitEscalated(
+  kind: "call" | "cast",
+  op: string | undefined,
+  esc: EscalateError,
+  path: EscalationExit,
+  ackDurable?: () => Promise<void>,
+): Promise<void> {
+  const { log, exit = exitProcess } = path;
+  if (ackDurable) {
+    try {
+      await ackDurable();
+    } catch (err) {
+      log.error("acknowledging the escalated durable cast failed; the server will deliver it again", { op, err: String(err) });
+    }
+  }
+  path.setLastError(`escalated: ${esc.reason}`);
+  try {
+    await path.dyingBreath(); // let the lord record the reason before the process dies
+  } catch (err) {
+    log.warn("the dying breath failed; the lord sees only the exit", { op, err: String(err) });
+  } finally {
+    const what = kind === "call" ? "handler" : "cast handler";
+    log.error(`${what} escalated - self-terminating for restart`, { op, reason: esc.reason });
+    exit(1);
+  }
+}
 
 // trace and msgId describe the message being handled, so a Ctx is only valid for the handler
 // invocation it was passed to: do not keep it for later. A serialized thrall reuses one Ctx for
@@ -295,6 +339,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     publishHeartbeat(nc, name, snapshot, describe);
     return nc.flush();
   };
+  const escalationExit: EscalationExit = { log, setLastError, dyingBreath };
 
   // handleCall/handleCast over the serialized mailbox (shared by the core and durable branches).
   // Every message arrives with the slot the mailbox admitted it into, so mailbox_depth counts it
@@ -326,10 +371,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       // hanging until timeout; the dying breath then flushes both the reply and the final
       // heartbeat (carrying the reason) before the process exits.
       send(errReply(e, ErrorType.escalated, esc.reason));
-      setLastError(`escalated: ${esc.reason}`);
-      await dyingBreath();
-      log.error("handler escalated - self-terminating for restart", { op: e.op, reason: esc.reason });
-      exitProcess(1);
+      await exitEscalated("call", e.op, esc, escalationExit);
       return;
     }
     const refusal = asRefuse(err);
@@ -459,13 +501,9 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
         } catch (err) {
           const esc = asEscalate(err);
           if (esc) {
-            // Ack the poison cast before crashing so JetStream does not redeliver it into a
+            // The durable cast is acked before the crash so JetStream does not redeliver it into a
             // crash loop; a non-durable cast (no ackDurable) is simply dropped, as it is today.
-            if (ackDurable) await ackDurable();
-            setLastError(`escalated: ${esc.reason}`);
-            await dyingBreath(); // let the lord record the reason before the process dies
-            log.error("cast handler escalated - self-terminating for restart", { op: e.op, reason: esc.reason });
-            exitProcess(1);
+            await exitEscalated("cast", e.op, esc, escalationExit, ackDurable);
             return;
           }
           const refusal = asRefuse(err);
@@ -498,11 +536,11 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   let durableCasts: Promise<void> | undefined;
   if (durable) {
     // Durable thrall: call/info over core (synchronous), cast via JetStream (survives a crash). The
-    // reader takes casts from the stream into the mailbox's vacant places, each already holding its
+    // reader takes casts from the stream into the mailbox's room, each already holding its
     // place, so no admission rule applies to them.
     inbound.push(subscribeMailbox(nc, subjects.call(env.app, name), mailbox, routes, log));
     inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // TODO handleInfo
-    durableCasts = consumeDurableCast(nc, env.app, name, mailbox, log, onCast);
+    durableCasts = readDurableCasts(nc, env.app, name, mailbox, log, onCast);
   } else {
     // Non-durable thrall: a single wildcard subscription over call/cast/info (FIFO).
     inbound.push(subscribeMailbox(nc, subjects.data(env.app, name), mailbox, routes, log));

@@ -1,6 +1,6 @@
 import { test, expect, afterAll } from "bun:test";
 import { connect, type NatsConnection } from "nats";
-import { Mailbox, mailboxLimitsFromEnv, mailboxReceiver, subscribeMailbox, type MailboxLimits, type MailboxMsg, type MailboxRoutes, type Slot } from "./mailbox";
+import { Mailbox, mailboxLimitsFromEnv, mailboxReceiver, positiveInt, subscribeMailbox, type MailboxLimits, type MailboxMsg, type MailboxRoutes, type Slot } from "./mailbox";
 import { createMachine, type FSMDef } from "./fsm";
 import { createEventBus } from "./event";
 import { newLogger, type Logger } from "./log";
@@ -72,12 +72,23 @@ const limits = (max: number, maxBytes = DEFAULT_MAILBOX_MAX_BYTES): MailboxLimit
 test("the limits come from the environment, and a value that is not a positive integer is ignored", () => {
   expect(mailboxLimitsFromEnv({})).toEqual({ max: DEFAULT_MAILBOX_MAX, maxBytes: DEFAULT_MAILBOX_MAX_BYTES });
   expect(mailboxLimitsFromEnv({ AETHER_MAILBOX_MAX: "50", AETHER_MAILBOX_MAX_BYTES: "1048576" })).toEqual({ max: 50, maxBytes: 1048576 });
-  for (const bad of ["", "0", "-5", "+5", " 5", "5 ", "abc", "1.5", "1e3", "12abc", "\u0665", "99999999999999999999"]) {
+  // Past int64 is no number Go or Python accepts either.
+  for (const bad of ["", "0", "00", "-5", "+5", " 5", "5 ", "abc", "1.5", "1e3", "12abc", "\u0665", "9223372036854775808", "99999999999999999999"]) {
     expect(mailboxLimitsFromEnv({ AETHER_MAILBOX_MAX: bad, AETHER_MAILBOX_MAX_BYTES: bad })).toEqual({
       max: DEFAULT_MAILBOX_MAX,
       maxBytes: DEFAULT_MAILBOX_MAX_BYTES,
     });
   }
+});
+
+test("a limit Go and Python accept but a JS number cannot hold exactly means no limit, not the default", () => {
+  const safe = Number.MAX_SAFE_INTEGER;
+  expect(positiveInt(String(safe))).toBe(safe);
+  for (const huge of [String(BigInt(safe) + 1n), "9007199254740993", "9223372036854775807", "0009223372036854775807"]) {
+    expect(positiveInt(huge)).toBe(safe);
+    expect(mailboxLimitsFromEnv({ AETHER_MAILBOX_MAX: huge, AETHER_MAILBOX_MAX_BYTES: huge })).toEqual({ max: safe, maxBytes: safe });
+  }
+  expect(positiveInt("007")).toBe(7);
 });
 
 test("a call into a full mailbox is answered overloaded at once and never reaches its handler", async () => {
@@ -245,6 +256,33 @@ test("a full mailbox logs one warning when it starts turning messages away and o
   expect(mailbox.snapshot()).toMatchObject({ mailbox_depth: 0, overloaded_total: 2, dropped_total: 3 });
 });
 
+test("an episode the byte limit opened lasts until the bytes are down to half too: one warning, one recovery", () => {
+  const { lines, log } = capturingLogger();
+  // A count limit far away and room for three messages of 300 bytes: the byte limit alone turns
+  // messages away, while the count stays below half of its limit throughout.
+  const mailbox = new Mailbox(limits(100, 1000), log);
+  const held = [mailbox.admit(300)!, mailbox.admit(300)!, mailbox.admit(300)!];
+  for (let round = 0; round < 20; round++) {
+    expect(mailbox.admit(300)).toBeUndefined(); // 1200 > 1000
+    mailbox.drop();
+    mailbox.release(held.shift()!); // handled: 600 bytes left, above half the byte limit
+    held.push(mailbox.admit(300)!); // the next one is admitted: 900 bytes
+  }
+  expect(lines.map((l) => l.msg)).toEqual([
+    "mailbox full (3 messages, 900 bytes; limit 100 messages, 1000 bytes): refusing calls and dropping casts",
+  ]);
+
+  mailbox.release(held.shift()!); // 600 bytes: still above half
+  expect(lines).toHaveLength(1);
+  mailbox.release(held.shift()!); // 300 bytes: below half of both limits
+  expect(lines.map((l) => l.msg)).toEqual([
+    "mailbox full (3 messages, 900 bytes; limit 100 messages, 1000 bytes): refusing calls and dropping casts",
+    "mailbox recovered: refused 0 calls and dropped 20 casts while full",
+  ]);
+  mailbox.release(held.shift()!);
+  expect(lines).toHaveLength(2);
+});
+
 test("a mailbox of one recovers once it is empty", () => {
   const { lines, log } = capturingLogger();
   const mailbox = new Mailbox(limits(1), log);
@@ -292,32 +330,48 @@ test("a job that fails does not stop the queue", async () => {
   expect(ran).toEqual(["next"]);
 });
 
-test("whenVacant resolves once the count limit has room again", async () => {
+test("room counts the places the count limit has left; whenReleased waits for the next release", async () => {
   const mailbox = new Mailbox(limits(2), quiet);
-  expect(mailbox.vacancies()).toBe(2);
+  expect(mailbox.room(0)).toBe(2);
   const a = mailbox.occupy(0);
   const b = mailbox.occupy(0);
   const c = mailbox.occupy(0); // occupy ignores the limit: the mailbox may run over it
-  expect(mailbox.vacancies()).toBe(0);
+  expect(mailbox.room(0)).toBe(0);
 
-  let vacant = false;
-  const waiting = mailbox.whenVacant().then(() => (vacant = true));
-  mailbox.release(a);
+  let released = 0;
+  const waiting = mailbox.whenReleased().then(() => released++);
   await Bun.sleep(0);
-  expect(vacant).toBe(false); // 2 of 2: still no room
-  mailbox.release(b);
+  expect(released).toBe(0); // nothing has changed: no wake-up
+  mailbox.release(a);
   await waiting;
-  expect(mailbox.vacancies()).toBe(1);
-  await mailbox.whenVacant(); // resolves at once while there is room
+  expect(released).toBe(1);
+  expect(mailbox.room(0)).toBe(0); // 2 of 2: still no room
+  mailbox.release(b);
+  expect(mailbox.room(0)).toBe(1);
   mailbox.release(c);
+  expect(mailbox.room(0)).toBe(2);
 });
 
-test("a closed mailbox has no vacancies and wakes whoever waits for one", async () => {
+test("room takes no more casts of the last batch's largest size than fit in the bytes left", () => {
+  const mailbox = new Mailbox(limits(100, 1000), quiet);
+  expect(mailbox.room(0)).toBe(100); // the sizes are not known yet: the count alone
+  expect(mailbox.room(300)).toBe(3);
+  const held = mailbox.occupy(300);
+  expect(mailbox.room(300)).toBe(2); // 700 bytes left
+  expect(mailbox.room(1)).toBe(99); // the count still caps it
+  const over = mailbox.occupy(900); // a cast taken whatever the room: 1200 bytes
+  expect(mailbox.room(300)).toBe(0); // past the limit: none, not a negative number
+  mailbox.release(held);
+  mailbox.release(over);
+  expect(mailbox.room(5000)).toBe(1); // empty: one, however large, as admit lets one in
+});
+
+test("a closed mailbox has no room and wakes whoever waits for a release", async () => {
   const mailbox = new Mailbox(limits(1), quiet);
   const held = mailbox.occupy(0);
   let closed = false;
   const closing = mailbox.whenClosed().then(() => (closed = true));
-  const waiting = mailbox.whenVacant();
+  const waiting = mailbox.whenReleased();
 
   mailbox.close();
   await waiting; // the durable reader waiting for room is not left behind by a drain
@@ -325,8 +379,8 @@ test("a closed mailbox has no vacancies and wakes whoever waits for one", async 
   expect(closed).toBe(true);
   expect(mailbox.closed).toBe(true);
   mailbox.release(held);
-  expect(mailbox.vacancies()).toBe(0); // room again, but nothing more is to be taken
-  await mailbox.whenVacant(); // resolves at once: the reader sees closed and stops
+  expect(mailbox.room(0)).toBe(0); // empty, but nothing more is to be taken
+  await mailbox.whenReleased(); // resolves at once: the reader sees closed and stops
   mailbox.close(); // idempotent
   expect(mailbox.snapshot().mailbox_depth).toBe(0);
 });

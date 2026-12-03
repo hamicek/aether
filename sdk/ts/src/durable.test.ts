@@ -91,6 +91,19 @@ async function publishCasts(name: string, from: number, count: number): Promise<
   }
 }
 
+// publishLargeCasts publishes casts padded to about padBytes each and returns the size of the
+// largest, as the mailbox accounts it (the length of its data).
+async function publishLargeCasts(name: string, from: number, count: number, padBytes: number): Promise<number> {
+  const js = nc!.jetstream();
+  let largest = 0;
+  for (let n = from; n < from + count; n++) {
+    const data = encode({ v: 1, kind: "cast", op: "work", payload: { n, pad: "x".repeat(padBytes) } });
+    largest = Math.max(largest, data.length);
+    await js.publish(subjects.cast(app, name), data);
+  }
+  return largest;
+}
+
 async function consumerInfo(name: string): Promise<ConsumerInfo> {
   const jsm = await nc!.jetstreamManager();
   return jsm.consumers.info(subjects.stream(app, name), name);
@@ -295,7 +308,7 @@ test("a full mailbox pauses fetching; nothing is lost once it has room again", a
     }),
   );
 
-  // The reader fills the vacancies and takes no more: the batch holds its places in the mailbox,
+  // The reader fills the free places and takes no more: the batch holds its places in the mailbox,
   // and the server has handed out no more than the mailbox can hold. Measured at a standstill -
   // the first handler holds and the reader waits for room - since the server handles acks and
   // pull requests on separate queues and a count taken in passing could be either side of one.
@@ -316,6 +329,112 @@ test("a full mailbox pauses fetching; nothing is lost once it has room again", a
   const info = await consumerInfo(name);
   expect(info.num_ack_pending).toBe(0);
   expect(info.num_pending).toBe(0);
+});
+
+test("a backlog of large casts keeps the mailbox within its byte limit, so a call is admitted while it drains", async () => {
+  if (!hasServer) return;
+  const name = "large";
+  await provisionCast(name);
+  const total = 400;
+  const castBytes = await publishLargeCasts(name, 0, total, 10 * 1024); // about 4 MiB of backlog
+  const maxBytes = 1 << 20;
+  const mailbox = new Mailbox({ max: 10_000, maxBytes }, quiet);
+
+  // The bytes the mailbox holds right after each message takes its place: every cast, and the call.
+  const heldAfterTake: number[] = [];
+  const occupy = mailbox.occupy.bind(mailbox);
+  mailbox.occupy = (bytes) => {
+    const slot = occupy(bytes);
+    heldAfterTake.push(mailbox.heldBytes);
+    return slot;
+  };
+
+  // The first batch is asked for before any size is known, so it may overshoot; from then on a
+  // core call has to find room while the backlog drains.
+  const firstBatch = 128;
+  let callAdmittedAfter = -1;
+  const handled: number[] = [];
+  const reader = await startReader(
+    name,
+    mailbox,
+    serialCasts(mailbox, async (n) => {
+      if (callAdmittedAfter < 0 && handled.length >= firstBatch) {
+        const call = mailbox.admit(200);
+        if (call) {
+          callAdmittedAfter = handled.length;
+          mailbox.release(call);
+        }
+      }
+      await Bun.sleep(1);
+      handled.push(n);
+    }),
+  );
+  await until(() => handled.length === total, 20_000);
+  await reader.stop();
+
+  expect(handled).toEqual(Array.from({ length: total }, (_, i) => i)); // nothing lost, FIFO
+  expect(heldAfterTake).toHaveLength(total + 1);
+  expect(Math.max(...heldAfterTake.slice(firstBatch))).toBeLessThanOrEqual(maxBytes + castBytes);
+  // Admitted soon after the first batch, with more than half the backlog still in the stream.
+  expect(callAdmittedAfter).toBeGreaterThanOrEqual(firstBatch);
+  expect(callAdmittedAfter).toBeLessThan(total / 2);
+  expect(mailbox.heldBytes).toBe(0);
+}, 30_000);
+
+test("a cast larger than the byte limit is still taken and handled", async () => {
+  if (!hasServer) return;
+  const name = "huge";
+  await provisionCast(name);
+  const castBytes = await publishLargeCasts(name, 0, 2, 5 * 1024);
+  await publishCasts(name, 2, 1);
+  const mailbox = new Mailbox({ max: 10_000, maxBytes: 1000 }, quiet);
+  expect(castBytes).toBeGreaterThan(1000);
+
+  const handled: number[] = [];
+  const reader = await startReader(name, mailbox, serialCasts(mailbox, (n) => void handled.push(n)));
+  await until(() => handled.length === 3);
+  await reader.stop();
+  expect(handled).toEqual([0, 1, 2]);
+});
+
+test("with no room for another cast the reader waits for a release instead of asking again", async () => {
+  if (!hasServer) return;
+  const name = "noroom";
+  await provisionCast(name);
+  // A whole first batch and a few behind it: the first batch ends as soon as it is full, and the
+  // reader is left with casts to take and no room for them.
+  const total = 130;
+  await publishLargeCasts(name, 0, total, 10 * 1024);
+  // Room for three casts of this size by bytes, and for thousands by count.
+  const mailbox = new Mailbox({ max: 10_000, maxBytes: 32 * 1024 }, quiet);
+  let asked = 0;
+  const room = mailbox.room.bind(mailbox);
+  mailbox.room = (largest) => {
+    asked++;
+    return room(largest);
+  };
+
+  const hold = gate();
+  const handled: number[] = [];
+  const reader = await startReader(
+    name,
+    mailbox,
+    serialCasts(mailbox, async (n) => {
+      await hold.opened;
+      handled.push(n);
+    }),
+  );
+  await until(() => mailbox.snapshot().mailbox_depth === 128);
+  await Bun.sleep(100); // the first batch is in and the reader has found no room
+  const askedWhileHeld = asked;
+  await Bun.sleep(300); // a reader that polled would ask again and again by now
+  expect(asked).toBe(askedWhileHeld);
+  expect(asked).toBeLessThanOrEqual(3);
+
+  hold.open();
+  await until(() => handled.length === total);
+  await reader.stop();
+  expect(handled).toEqual(Array.from({ length: total }, (_, i) => i));
 });
 
 test("a drain finishes the cast in its handler and leaves the rest of the batch for redelivery", async () => {
@@ -424,9 +543,11 @@ test("max_deliver comes from AETHER_MAX_DELIVER when it is a positive integer, e
   expect(maxDeliverFromEnv({})).toBe(DEFAULT_MAX_DELIVER);
   expect(maxDeliverFromEnv({ AETHER_MAX_DELIVER: "3" })).toBe(3);
   expect(maxDeliverFromEnv({ AETHER_MAX_DELIVER: "1" })).toBe(1);
-  for (const invalid of ["", "0", "-1", "+3", " 3", "3 ", "3.0", "abc", "0x3", "9007199254740993"]) {
+  for (const invalid of ["", "0", "-1", "+3", " 3", "3 ", "3.0", "abc", "0x3", "9223372036854775808"]) {
     expect(maxDeliverFromEnv({ AETHER_MAX_DELIVER: invalid })).toBe(DEFAULT_MAX_DELIVER);
   }
+  // Go and Python accept anything up to int64: past what a JS number holds exactly it means no limit.
+  expect(maxDeliverFromEnv({ AETHER_MAX_DELIVER: "9007199254740993" })).toBe(Number.MAX_SAFE_INTEGER);
 });
 
 test("a cast that keeps crashing its process is given up after max_deliver starts; the innocent casts of its batches survive", async () => {
