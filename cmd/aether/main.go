@@ -630,6 +630,23 @@ func truncate(s string, n int) string {
 	return string(r[:n-3]) + "..."
 }
 
+// payloadArg returns the JSON payload of a call or cast: the third positional argument, or an empty
+// object when there is none. A payload that is not valid JSON is an error, checked before anything
+// connects: the envelope could not carry it, and the command must fail rather than send a message
+// without it.
+func payloadArg(rest []string) (json.RawMessage, error) {
+	if len(rest) < 3 {
+		return json.RawMessage("{}"), nil
+	}
+	payload := json.RawMessage(rest[2])
+	// Unmarshal validates the whole input before it decodes, and unlike json.Valid it says where the
+	// input went wrong.
+	if err := json.Unmarshal(payload, new(json.RawMessage)); err != nil {
+		return nil, fmt.Errorf("payload is not valid JSON: %w", err)
+	}
+	return payload, nil
+}
+
 // castCmd sends a fire-and-forget cast: `aether cast <name> <op> [json-payload]`.
 func castCmd(argv []string) {
 	fs := flag.NewFlagSet("cast", flag.ExitOnError)
@@ -642,9 +659,9 @@ func castCmd(argv []string) {
 		log.Fatal("usage: aether cast <name> <op> [json-payload]")
 	}
 	name, op := rest[0], rest[1]
-	payload := json.RawMessage("{}")
-	if len(rest) >= 3 {
-		payload = json.RawMessage(rest[2])
+	payload, err := payloadArg(rest)
+	if err != nil {
+		log.Fatalf("cast %s %s: %v", name, op, err)
 	}
 
 	ep := resolveEndpoint(*url, *app, *ca, *nkey)
@@ -652,7 +669,10 @@ func castCmd(argv []string) {
 	defer nc.Close()
 
 	env := wire.Envelope{V: 1, ID: nats.NewInbox(), Trace: nats.NewInbox(), Kind: wire.KindCast, To: name, Op: op, Payload: payload, TS: time.Now().UnixMilli()}
-	data, _ := json.Marshal(env)
+	data, err := json.Marshal(env)
+	if err != nil {
+		log.Fatalf("cast %s %s: encode envelope: %v", name, op, err)
+	}
 	if err := nc.Publish(wire.Cast(ep.App, name), data); err != nil {
 		log.Fatalf("publish: %v", err)
 	}
@@ -673,9 +693,9 @@ func callCmd(argv []string) {
 		log.Fatal("usage: aether call <name> <op> [json-payload]")
 	}
 	name, op := rest[0], rest[1]
-	payload := json.RawMessage("{}")
-	if len(rest) >= 3 {
-		payload = json.RawMessage(rest[2])
+	payload, err := payloadArg(rest)
+	if err != nil {
+		log.Fatalf("call %s %s: %v", name, op, err)
 	}
 
 	ep := resolveEndpoint(*url, *app, *ca, *nkey)
@@ -685,7 +705,10 @@ func callCmd(argv []string) {
 	now := time.Now()
 	req := wire.Envelope{V: 1, ID: nats.NewInbox(), Trace: nats.NewInbox(), Kind: wire.KindCall, To: name, Op: op, Payload: payload,
 		TS: now.UnixMilli(), Deadline: wire.DeadlineAfter(now, *timeout)}
-	data, _ := json.Marshal(req)
+	data, err := json.Marshal(req)
+	if err != nil {
+		log.Fatalf("call %s %s: encode envelope: %v", name, op, err)
+	}
 	msg, err := nc.Request(wire.Call(ep.App, name), data, *timeout)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "call %s %s: %v\n", name, op, err)
