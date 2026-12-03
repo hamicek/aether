@@ -242,9 +242,9 @@ drops a call that arrives past its deadline.
 **The bounded mailbox (§13d) follows the same rule**, in both directions:
 
 - *A new lord with an older thrall* (any SDK before the bound, and the thin C# client). The
-  heartbeat simply lacks `mailbox_max` and the overload counters, which decode as zero. The depth
-  is still shown, without a scale: `ps` prints a dash in `DEPTH`, `describe` prints
-  `(no limit reported)` and no overload line, and `aether_mailbox_max` has no series for it. Such
+  heartbeat simply lacks `mailbox_max` and the overload counters, which decode as zero. Its depth
+  has no scale: `ps` prints a dash in `DEPTH`, `describe` prints `- (no limit reported)` and no
+  overload line, the dashboard shows the bare depth, and `aether_mailbox_max` has no series for it. Such
   a thrall keeps its old behaviour under load (the library's limits, see §13d). The lord still
   creates the delivery ledger bucket, which the old thrall never reads.
 - *An older lord with a new thrall.* The lord ignores the heartbeat fields it does not know and
@@ -467,7 +467,10 @@ escalation trips the same restart-intensity cap as any crash loop.
 When a **durable** cast handler escalates, the SDK acks the source JetStream message before the
 crash (clearing the cast's delivery-ledger count first, §13). The poison cast is consumed once and the restart is clean - it is not redelivered into a loop
 that would crash every restart until restart-intensity gives up (which is what an unacked exit would
-cause, since durable delivery is at-least-once with redelivery on crash).
+cause, since durable delivery is at-least-once with redelivery on crash). The exit itself is certain
+in every SDK: an ack or a dying breath that fails (the bus is away) is logged and the thrall exits
+all the same, and the unacked cast comes back after `AckWait`. Outside an escalation, a failed ack
+of a durable cast is likewise logged and the server redelivers the cast.
 
 ### A panic is not an outcome - what it costs depends on the thrall
 
@@ -944,8 +947,9 @@ unchanged. Each request is translated to a wire envelope: a `call` route waits f
 returns it as the body (200), a `cast` route hands the message to the ether and returns 202. Errors
 map deterministically - an application error reply -> 502 (a refusal included: the edge does not
 know a thrall's refusal codes, §8), no responders -> 503, a reply timeout -> 504, a call the thrall
-dropped past its deadline -> 504 as well (it is the same timeout seen from the other side, §9c), an
-unknown route -> 404. The edge connects with the same client path as the CLI (`wire` +
+dropped past its deadline -> 504 as well (it is the same timeout seen from the other side, §9c), a
+call refused by a full mailbox (`overloaded`, §13d) -> 503, an unknown route -> 404. Every 503
+carries `Retry-After: 1`: nothing ran, so the client may retry. The edge connects with the same client path as the CLI (`wire` +
 `nats.Conn`), not the thrall runtime, so it carries no mailbox. Multiple `[[edge.http]]` servers
 coexist in one manifest, each on its own port. Demo: `examples/webserver/`.
 
@@ -1164,15 +1168,24 @@ guaranteed under redelivery: an `AckWait` timeout or a crash re-queues a cast, w
 then arrive after later ones. That is the honest reading of at-least-once - **idempotent
 handlers, not ordering, are the correctness contract** (§13c).
 
-**Fetch into free places, never drop.** A fetch asks for `min(128, free places in the mailbox)`,
-and with the mailbox full it fetches nothing and waits for a place to free up. Every cast of a
-batch holds its place in the mailbox (and counts toward `mailbox_depth`) from the moment it is
-fetched until its handler is done, and it is never refused: the consumer already has it. So the
-bound of §13d never costs a durable cast; under overload the casts simply wait in the stream, where
-`aether_durable_backlog` shows them. The room is counted in messages, not bytes (nats-py's fetch
-takes no byte limit), so one batch may take the mailbox past `mailbox_max_bytes` by at most 128
-messages of `max_payload`, and the depth past `mailbox_max` only by core calls admitted while a
-batch was on its way.
+**Fetch into the mailbox's room, never drop.** Every SDK sizes a batch by the same rule:
+
+- at most `min(128, free places in the mailbox)`;
+- once the consumer knows how large its casts run (`largest`, the largest cast of its previous
+  batch), also at most `floor((mailbox_max_bytes - bytes held) / largest)`, clamped at 0;
+- at least 1 when the mailbox is empty, as an empty mailbox admits any message.
+
+With no room it fetches nothing and waits for the next release (or the mailbox closing for a
+drain), with no polling. Every cast of a batch holds its place in the mailbox (and counts toward
+`mailbox_depth` and the bytes) from the moment it is fetched until its handler is done, and it is
+never refused: the consumer already has it. So the bound of §13d never costs a durable cast; under
+overload the casts simply wait in the stream, where `aether_durable_backlog` shows them, and a
+backlog of large casts leaves room under the byte limit for the calls that arrive while it
+drains. The bytes are estimated from the previous batch because a fetch cannot be bounded by
+bytes in every client
+(nats-py's takes no byte limit): the first batch, whose sizes are not known yet, and a batch whose
+casts grew can take the mailbox past `mailbox_max_bytes`, by at most one batch. The depth passes
+`mailbox_max` only by core calls admitted while a batch was on its way.
 
 **A slow handler is not redelivered.** A batch of 128 used to have one `AckWait` for all of its
 casts, so a handler slower than about `AckWait / 128` (some 234 ms) let the casts waiting behind it
@@ -1219,7 +1232,11 @@ casts included. Escalation and an ordinary handler error still ack the cast as b
 decisions or outcomes the handler reached, not crashes. The ledger never drops what it cannot
 account for: with the bucket unreachable, or a read or write failing, the handler runs uncounted
 (one warning per episode). The lord creates the bucket with its first durable child and an SDK
-creates it when it is missing (an older lord). With least-privilege roles (§11b) the operator role
+creates it when it is missing (an older lord). When the lord creates a thrall's durable stream anew
+(not when it finds one in place), it purges that thrall's keys from the bucket (a stream purge
+filtered to `$KV.aether_deliveries.<app>.<name>.>`): a new stream numbers its casts from 1 again,
+and a count left by an earlier stream of the same name would otherwise be charged to an unrelated
+cast. A failed purge is only a warning; the old counts then expire with the bucket's max age. With least-privilege roles (§11b) the operator role
 is denied writes to it, since a forged count would have a thrall give a healthy cast up; the thrall
 role keeps them. The lord also reads each
 durable consumer's `NumAckPending` and `NumRedelivered` (§13b), so a redelivery loop is visible
@@ -1425,10 +1442,14 @@ mailbox (§13d) adds its limit and what it turned away to the same heartbeat: `m
 `overloaded_total`, `dropped_total`, `nats_dropped_total` and `poison_total`, all omitted while
 zero. The lord exposes them as `aether_mailbox_max` (only for a thrall that reports a limit),
 `aether_overloaded_total`, `aether_dropped_total`, `aether_nats_dropped_total` and
-`aether_poison_total`, next to `aether_durable_ack_pending` and `aether_durable_redelivered`, and
-writes them into the registry entry, where `ps`, `describe`, fleet health and the dashboard read
-them (§13d lists what each shows). A dead thrall's entry keeps its last figures, which is what
-explains a thrall that went down overloaded. The endpoint is the lord's own HTTP server, independent of the
+`aether_poison_total`, next to `aether_durable_ack_pending` and `aether_durable_redelivered`.
+Fleet health and the dashboard render the lord's in-memory metrics; the lord also writes the figures
+into the registry entry with every status write, which is where `ps` and `describe` read them (§13d
+lists what each shows). The registry entry is built from the in-memory figures, and the mailbox
+ones change only with a heartbeat, so both keep a dead thrall's last mailbox figures until its
+restarted process reports
+(the in-memory ones go only when a stopped thrall is forgotten), which is what explains a thrall
+that went down overloaded. The endpoint is the lord's own HTTP server, independent of the
 NATS mode, so it works the same embedded or external - satisfying "not built on the embedded
 privilege" (see §9/§10) without depending on `$SYS`. The metric model is exporter-agnostic, leaving
 room for an OTLP bridge later.
@@ -1562,7 +1583,9 @@ other two.
   end as `deadline_exceeded` anyway, and 64 MiB is the pending-bytes limit nats.go applies by
   default. Both are set per thrall (`mailbox_max`, `mailbox_max_bytes`, §9) or by
   `AETHER_MAILBOX_MAX` / `AETHER_MAILBOX_MAX_BYTES`; on the lord those act as the node's default. A
-  value that is not a run of ASCII digits forming a positive number is ignored by every SDK alike.
+  value that is not a run of ASCII digits forming a positive number that fits an int64 falls back to
+  the default in every SDK alike. TS, whose numbers are exact only up to 2^53, reads a value between
+  2^53 and the int64 maximum as `Number.MAX_SAFE_INTEGER`: in effect no limit, as in Go and Python.
 - **One point of admission, at the subscription.** Calls and casts go through it; supervision
   (`ctl`) and `info` never do, so the lord can always reach a thrall however full it is. GenServer,
   FSM, event manager and the concurrent web pool share it. FIFO holds for what is admitted.
@@ -1572,8 +1595,9 @@ other two.
   end as `deadline_exceeded`.
 - **Logs per episode, not per message.** The first message turned away logs a warning,
   `mailbox full (<depth> messages, <bytes> bytes; limit <max> messages, <max bytes> bytes):
-  refusing calls and dropping casts`; once the depth is down to half the limit an info line closes
-  the episode, `mailbox recovered: refused <n> calls and dropped <m> casts while full`. Nothing is
+  refusing calls and dropping casts`; once both the depth and the bytes are down to half their
+  limits (`depth <= mailbox_max / 2` and `bytes <= mailbox_max_bytes / 2`, integer halves) an info
+  line closes the episode, `mailbox recovered: refused <n> calls and dropped <m> casts while full`. Nothing is
   logged in between, so a flood cannot flood the log.
 - **The library's own limit stays behind the mailbox, set so the mailbox decides.** The Go and
   Python client libraries queue a whole socket read before the mailbox sees any of it, so a library
@@ -1588,7 +1612,8 @@ other two.
 - **`mailbox_depth` means the same everywhere:** the messages the mailbox holds plus those the
   client library has received and not yet handed to it (0 in TS). `mailbox_depth - in_flight` is
   what waits.
-- **The durable mailbox never drops for the bound** (§13): it fetches only into free places, reports
+- **The durable mailbox never drops for the bound** (§13): it fetches only into the mailbox's room
+  (by count, and by bytes at the size of the previous batch's largest cast), reports
   long handlers as in progress every `AckWait / 3`, and gives up a cast that keeps crashing the
   thrall after `max_deliver` handler starts (default 5, `AETHER_MAX_DELIVER`).
 - **Drain finishes what was admitted** (§9b, §12b), within the lord's grace period.
@@ -1609,7 +1634,9 @@ floods one thrall (`mailbox_max = 100`, a slow handler) with casts and calls for
 while calling its neighbour every 10 ms: the flooder stays at its limit, its callers get
 `overloaded`, and the neighbour answers every call. The out-of-CI harness `scripts/overload-perf.sh`
 measures the neighbour's p99 call latency against a target of under 50 ms and at most 20 ms above
-calm; on a development machine it measured 1.04 ms calm and 2.42 ms under the flood. Each SDK has a
+calm, and fails as well when the flood never bit (no call refused, no cast dropped); on a
+development machine it measured 1.04 ms calm and 2.42 ms under the flood, and 1.5 ms and 1.39 ms in
+a later run (`examples/overload-perf/REPORT.md`). Each SDK has a
 memory test that floods about 100 MiB into a mailbox bounded to 1 MiB and checks that the process
 grows within a fixed budget far below the flood.
 
@@ -1694,8 +1721,9 @@ Stated here so nobody has to discover them:
 
 - **TS reads the durable fetch iterator and handles casts concurrently with it** (the take and the
   handling are two loops), where Go and Python fetch a batch and then work through it. Otherwise the
-  casts in the iterator's buffer would hold no place in the mailbox and get no progress reports. The
-  depth stays within the limit through the vacancy check before each fetch.
+  casts in the iterator's buffer would hold no place in the mailbox and get no progress reports.
+  Each fetch is sized by the mailbox's room when it is asked for (§13), so the bound holds as in Go
+  and Python.
 - **The order of the ack and the ledger delete differs on a normal result.** Go deletes the ledger
   key before the ack; TS and Python ack first and then delete. A crash in between leaves only an
   orphan key, which expires after 24 h; the acked cast does not come back to meet it. On escalation
@@ -1711,17 +1739,18 @@ Stated here so nobody has to discover them:
 - **The ledger fails open.** When it cannot be reached (no bucket, a KV error), nothing is ever given
   up; the handler runs uncounted, with one warning per episode.
 - **A failed termination leaves the key**, so the poison cast is given up the moment it comes back
-  after `AckWait`. The termination is not confirmed by the server in any SDK (it is sent like a
-  plain ack): one lost on the way brings the cast back with its count already cleared, and it gets
-  another round of starts.
+  after `AckWait`. The termination is sent unconfirmed in all three SDKs (like a plain ack): one lost
+  on the way brings the cast back with its count already cleared, and it gets another round of
+  starts. A confirmed termination, which waits for the server's answer, is deferred.
 - **Warn texts are not identical across SDKs.** The poison error line and the two mailbox episode
   lines are the same in all three; other warnings (a ledger failure, an unreadable count) say the
   same thing in different words.
 - **The reported depth can briefly exceed `mailbox_max` mid-flood**, because it also counts what the
   client library holds before the mailbox has judged it. It settles at or below the limit once the
   library has handed everything over.
-- **A durable batch is not bounded by bytes** (see §13): up to 128 x `max_payload` above
-  `mailbox_max_bytes`.
+- **A durable batch can overshoot `mailbox_max_bytes` by at most one batch** (see §13): the first
+  batch, whose cast sizes are not known yet, and a batch whose casts are larger than the previous
+  batch's largest. Otherwise a batch fits the bytes left.
 - **The thin C# client** has no bounded mailbox, progress reports or ledger; it is not one of the
   three SDKs this covers (§14).
 
@@ -1800,8 +1829,8 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   lease over. Cross-node single-instance is achieved by leaf-node isolation (§11b: one lord per
   node, its own app), not by lords racing for a shared lock on one bus.
 - ~~**Overload protection**~~ - *implemented (AE-086, §13d).* A bounded mailbox in all three SDKs
-  (`overloaded` for a call, a counted drop for a cast), a durable consumer that fetches into free
-  places, reports progress and gives up poison casts through a delivery ledger, and the counts in
+  (`overloaded` for a call, a counted drop for a cast), a durable consumer that fetches only into
+  the mailbox's room (by count and by bytes), reports progress and gives up poison casts through a delivery ledger, and the counts in
   the heartbeat, metrics, `ps` / `describe`, fleet health and the dashboard. Consciously left open:
   - **A stuck handler.** A handler that never returns holds its thrall's mailbox until it fills;
     the thrall answers `overloaded` but nothing restarts it. Watching the age of the running
@@ -1810,6 +1839,8 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
     operator writes the account limits (§13d gives the recommended shape).
   - **A dead-letter stream** that keeps a poison cast's content for inspection or replay; today
     it is terminated and its log line is the record.
+  - **A confirmed termination** of a poison cast. Every SDK sends it unconfirmed today, so one lost
+    on the way gives the cast another round of starts (§13d).
   - **Predictive refusal** (refusing a call that would expire in the queue anyway); a call admitted
     under the limit can still end as `deadline_exceeded`.
   - **Connection health in the heartbeat** (reconnects, a server-side slow-consumer cut), which

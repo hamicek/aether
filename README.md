@@ -645,10 +645,12 @@ messages it cannot take is the mailbox's job, and it behaves the same in Go, TS 
   ingress and the built-in edge turn it into **503 with `Retry-After`**.
 - **A cast to a full mailbox is dropped and counted** - never dropped without a count.
 - **One warning per episode** (`mailbox full (...): refusing calls and dropping casts`) and one info
-  line when the depth is back to half the limit (`mailbox recovered: refused N calls and dropped M
-  casts while full`), so a flood does not flood the log.
+  line once both the depth and the bytes are back to half their limits (`mailbox recovered: refused
+  N calls and dropped M casts while full`), so a flood does not flood the log.
 - **A durable cast is never dropped for the bound.** The durable consumer fetches only as many casts
-  as the mailbox has room for, so under load they wait in the stream. A long handler is reported to
+  as the mailbox has room for, by count and by bytes (sized from the largest cast of its previous
+  batch, so only the first batch or one of larger casts can overshoot the byte limit, by at most a
+  batch), so under load they wait in the stream. A long handler is reported to
   the server as in progress every `AckWait/3`, so neither it nor the casts behind it are redelivered
   while the process lives. A cast whose handler keeps crashing the thrall (a panic, an OOM kill) is
   given up as **poison** after `max_deliver` handler starts (default 5, `AETHER_MAX_DELIVER`):
@@ -666,19 +668,21 @@ ledger         4500     ready      0/10000      2.0.0      1s  ! overloaded (ref
 
 `nats` counts messages the NATS client library itself discarded before the mailbox saw them, which
 it seldom does: the mailbox fills first. `aether describe` adds `mailbox`, `overload`, `durable`
-(backlog, unacked, redelivered) and `poison` lines, `aether fleet` the same markers per thrall, the
-dashboard a `depth/max` tile and warning tiles for non-zero counters, and `/metrics` the series in
-[Observability](#observability).
+(backlog, unacked, redelivered) and `poison` lines (`- (no limit reported)` for a thrall whose SDK
+predates the bound), `aether fleet` the same overload and poison markers per thrall, the dashboard a
+`depth/max` tile and warning tiles for non-zero counters (refused, dropped, nats dropped, poison,
+redelivered), and `/metrics` the series in [Observability](#observability).
 
 The bound covers the runtime only. Bus quotas (`max_payload`, `max_pending`, connections, JetStream
 storage) belong to the NATS account and memory and CPU to the OS (cgroups); [DESIGN.md §13d](./DESIGN.md)
 draws that boundary, recommends a configuration for a bus shared by tenants, and lists the known
 deviations between the SDKs. A flooded thrall keeps its overload to itself: its neighbour on the
 same node answered every call in the noisy-neighbour test, and `scripts/overload-perf.sh` measures
-the neighbour's p99 under the flood (target under 50 ms; measured 2.42 ms against 1.04 ms calm).
+the neighbour's p99 under the flood (target under 50 ms; measured 2.42 ms against 1.04 ms calm, see
+[examples/overload-perf/REPORT.md](./examples/overload-perf/REPORT.md)).
 
 **Compatibility.** Every new wire field is optional. An older thrall under a new lord reports no
-limit (its depth shows without a scale); a new thrall under an older lord runs with the SDK
+limit (a dash in `ps` and `describe`); a new thrall under an older lord runs with the SDK
 defaults; an older caller sees `overloaded` as an ordinary error reply. Details:
 [DESIGN.md §7](./DESIGN.md).
 
@@ -921,7 +925,7 @@ Erlang's `observer` / Phoenix LiveDashboard. Enable `dashboard = true` (it share
 server, so it needs `metrics_addr`) and open `http://127.0.0.1:7391/`. It shows the live tree -
 each thrall's status (`starting`/`ready`/`down`/`stale`), scope, restart policy, `durable`/
 `event_log` flags and self-metrics (memory/CPU, mailbox depth against its limit, latency, processed, durable backlog and
-unacked casts, restarts, plus warning tiles for refused, dropped, poison and redelivered messages once they are non-zero) -
+unacked casts, restarts, plus warning tiles for refused, dropped, nats dropped, poison and redelivered messages once they are non-zero) -
 and a live event feed pushed over SSE from the lifecycle stream, so the tree updates within ~1s of
 a spawn/crash/restart without a page refresh. It is a consumer of signals the lord already holds
 (no SDK change) and works the same embedded or external. It deliberately does **not** chart metrics
@@ -936,7 +940,8 @@ the bus**, opt in with `fleet_health = true` and each lord publishes a curated s
 fleet from those summaries - which lords are live or stale, their thralls, states and the verbs each
 thrall declares (call/cast, the same op names in the same order that `aether describe` shows; a
 thrall declaring none reads as a dash, and a long list is shortened with a `+N` tail while `describe`
-keeps it complete) - from one
+keeps it complete) and the same alert markers as `aether ps` (rollout mismatch, `! overloaded
+(...)`, `! poison N`, last error) - from one
 place. It is deliberately a separate subject from supervision: `_fleet` is a curated summary meant to
 be seen across lords, whereas the raw `aether._lord.>` channels are node-local. The payload is a JSON
 contract, so an application dashboard can consume it in any language; a *domain* dashboard
@@ -964,8 +969,9 @@ fleet_health_interval_ms = 5000    # publish cadence (default 5000)
 **Self-description (what a thrall is, and what build runs).** Every thrall reports a
 self-description on its heartbeat, so you can ask what it is without an ssh: the operations it
 answers, its self-declared version, and the reason of its most recent failure. `aether describe
-<name>` prints it; `aether ps` shows a version column, the mailbox depth and a compact last-error marker; `aether fleet`
-shows the version and last error per thrall across the network.
+<name>` prints it; `aether ps` shows a version column, the mailbox depth and compact markers (rollout mismatch,
+`! overloaded (...)`, `! poison N`, last error); `aether fleet` shows the version and the same markers per
+thrall across the network.
 
 ```bash
 aether describe counter
