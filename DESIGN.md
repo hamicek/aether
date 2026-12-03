@@ -831,11 +831,19 @@ reimplement it. Auth splits into three layers with a clear boundary:
   side of a leaf topology) the bus policy - accounts, exports/imports, subject permissions - stays
   operator-authored NATS configuration; there the supervision subjects `aether._lord.>` should be
   permission-restricted to the lord/thrall users under network exposure (ordinary clients deny them).
-  The generated operator role also denies `$JS.API.STREAM.{DELETE,PURGE,UPDATE,MSG.DELETE}.*`: every
-  piece of runtime state (registry, fencing leases, delivery ledger, durable mailboxes, event logs)
-  lives in a stream, and since a stream name is one subject token that no wildcard can match by
-  prefix, the deny covers every stream. An operator-authored policy for an external bus should deny
-  the same subjects to its operator users.
+  The generated operator role also denies JetStream administration and consumer draining:
+  `$JS.API.STREAM.{CREATE,RESTORE,DELETE,PURGE,UPDATE,MSG.DELETE}.*`,
+  `$JS.API.STREAM.TEMPLATE.CREATE.*`, `$JS.API.CONSUMER.{MSG.NEXT,DELETE,DURABLE.CREATE}.*.*`,
+  `$JS.ACK.>`, and appends to event logs (`aether.*.*.evt`). Every piece of runtime state (registry,
+  fencing leases, delivery ledger, durable mailboxes, event logs) lives in a stream, and since a
+  stream name is one subject token that no wildcard can match by prefix, the deny covers every
+  stream. Creation is denied because JetStream acts through its own internal client, outside
+  publish permissions: a stream's RePublish would otherwise forward into a runtime KV bucket (a
+  rollup wipes it) or onto `aether._lord.ctl`. The consumer create subject stays open, since KV
+  watches need it and a durable consumer update shares it. An operator-authored policy for an
+  external bus should deny the same subjects to its operator users, and where JetStream domains
+  are in play (a hub with leaf spokes) the domain-prefixed form `$JS.*.API.>` as well, since a
+  request for a spoke's domain crosses the leaf connection.
 - **Operator (control of aether)** - the dashboard, `/metrics`, and the control channels. This is
   aether's job (kept small - an auth gate and a permission recipe), not an application concern.
 - **Application users and roles** - login, RBAC, "who may acknowledge this". This is the **domain's**
@@ -1243,7 +1251,7 @@ filtered to `$KV.aether_deliveries.<app>.<name>.>`): a new stream numbers its ca
 and a count left by an earlier stream of the same name would otherwise be charged to an unrelated
 cast. A failed purge is only a warning; the old counts then expire with the bucket's max age. With least-privilege roles (§11b) the operator role
 is denied writes to it, since a forged count would have a thrall give a healthy cast up, and it may
-not delete or purge the bucket's stream either (§11b); the thrall role keeps them. The lord also reads each
+not create, delete or purge streams either (§11b); the thrall role keeps them. The lord also reads each
 durable consumer's `NumAckPending` and `NumRedelivered` (§13b), so a redelivery loop is visible
 before the ledger ends it. A dead-letter stream that keeps the poison cast's content is deferred
 (§14); today the log line is its record.
@@ -1370,7 +1378,8 @@ Two honest limits, both inherent to JetStream dedup rather than worked around:
   cover slower retries, at the cost of a larger dedup index. The window is fixed at stream
   creation, like the retention bounds; the lord does not update an existing stream, so changing it
   in the manifest against an already-provisioned stream is **rejected at startup** (a config drift
-  the lord names and fails on) rather than silently ignored - recreate the stream to apply it.
+  the lord names and fails on) rather than silently ignored - recreate the stream to apply it (under least-privilege roles that
+  takes the lord identity, since the operator role may not delete, update or create streams).
 - **The id, not the intent.** Keying on `ctx.MsgID` deduplicates *the same message*. Two
   logically identical commands a client sends as two separate casts have two ids and are two
   events - correctly, since the runtime cannot know they were meant to be one. For client-driven
@@ -1676,8 +1685,9 @@ manifest. aether reads some of them and deliberately leaves the rest to the depl
   only discard the oldest stored casts (losing exactly what `durable` promised) or refuse new ones
   (which only a confirmed cast learns of; a plain cast is then lost silently). Which loss is
   acceptable, and how much disk a node has, is the deployment's decision, and the account's
-  JetStream limit bounds the total in the meantime. An operator may set limits on the stream
-  directly; the lord uses an existing stream as it finds it.
+  JetStream limit bounds the total in the meantime. The limits can be set on the stream
+  directly (under least-privilege roles with the lord identity, not the operator's); the lord uses an
+  existing stream as it finds it.
 
 ### What the OS does
 
@@ -1865,7 +1875,8 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   roles (`lord_nkey` / `thrall_nkey` / `operator_nkey`, mutually exclusive with the shared seed) with
   a deny-based, role-scoped permission set - which is what makes `aether._lord.>` node-local *by
   permission* on a networked bus, not only by non-export (a thrall cannot drive supervision, an
-  operator cannot forge control or destroy JetStream state). The role boundary is lord / thrall / operator; a shared thrall
+  operator cannot forge control, administer JetStream or drain a mailbox). The role boundary is
+  lord / thrall / operator; a shared thrall
   identity does not isolate one thrall from another (that would need per-thrall identities).
   Credentials rotate without downtime: replacing a cert/key (or nkey) file in place and sending
   `SIGHUP` makes the embedded server reload it via `ReloadOptions` - a TLS rotation keeps live

@@ -179,9 +179,11 @@ external bus (server TLS + nkeys) pass `--ca <file>` / `--nkey <seed>` (or the
 > env. Against a secured cluster `aether up` writes the credential paths into
 `.aether-endpoint`, so the other tools pick them up automatically.
 
-`ps`, `describe` and `fleet` print what thralls report (names, versions, op names, metadata, the
-last error) with every control character replaced by `?`, so a thrall cannot send escape sequences
-or forged rows to the operator's terminal.
+`ps`, `describe`, `fleet`, `events` and the error of a failed `call` print what thralls report
+(names, versions, op names, metadata, the last error, the error reply) with every control character
+replaced by `?`, so a thrall cannot send escape sequences or forged rows to the operator's terminal.
+The reply payload of `call` and `describe --json` are machine output for tools like `jq` and are
+printed as they are.
 
 ## A thrall in TS (example)
 
@@ -1182,22 +1184,30 @@ operator_nkey = "/etc/aether/operator.nk"  # CLI / dashboard: call/cast and obse
 
 The server then enforces a role-scoped permission set: a thrall cannot command sibling thralls,
 forge lifecycle events, or write the fencing leases it only reads; an operator cannot drive
-supervision, write the runtime KV buckets, or destroy JetStream state; only the lord may use
+supervision, write the runtime KV buckets or event logs, or administer JetStream; only the lord may use
 `aether._lord.>`. This is what makes `aether._lord.>` node-local **by permission** on a
 networked bus, not merely by non-export. The lord connects as the lord, injects the thrall identity
 into thralls, and the operator endpoint carries the operator identity. A reference manifest is [`examples/counter/aether-secure-embedded.toml`](./examples/counter/aether-secure-embedded.toml).
 
-The operator may not delete, purge or reconfigure a stream or delete one of its
-messages: the registry, the fencing leases, the delivery ledger, the durable mailboxes and the event
+The operator may not create, restore, delete, purge or reconfigure a stream, delete one of its
+messages, fetch from or acknowledge on a consumer, or delete a consumer. Creation is on the list
+because JetStream acts through its own internal client, which publish permissions do not reach: a
+stream of the operator's own could RePublish into a runtime KV bucket or onto the lord's control
+subject. The registry, the fencing leases, the delivery ledger, the durable mailboxes and the event
 logs all live in streams, and a stream name is a single subject token that cannot be matched by
 prefix, so the ban covers every stream, the application's own included. JetStream administration
-belongs to the lord identity (or whoever runs NATS); the operator still creates streams and reads
-everything. An operator script that purges or deletes streams needs the lord identity.
+belongs to the lord identity (or whoever runs NATS); the operator still reads every stream and KV
+bucket (`ps`, `describe`, KV watches). An operator script that creates, purges, updates or deletes
+streams needs the lord identity. A refused JetStream request gets no error reply: the server only
+reports the violation asynchronously, so the client waits out its JetStream timeout.
 
-Two honest limits: the permissions are **deny-based** (allow all, subtract the dangerous subjects),
-chosen so JetStream and KV keep working - it is not a strict allow-list. And a single shared thrall
+Three honest limits: the permissions are **deny-based** (allow all, subtract the dangerous subjects),
+chosen so JetStream and KV keep working - it is not a strict allow-list. A single shared thrall
 identity does **not** isolate one thrall from another (name-scoped channels stay open across
-thralls); the roles isolate the lord / thrall / operator boundaries, not thrall-vs-thrall.
+thralls); the roles isolate the lord / thrall / operator boundaries, not thrall-vs-thrall. And the
+operator can still reconfigure a durable thrall's consumer (its ack wait or max deliver): a consumer
+update shares its subject with the consumer create that KV watches need. It cannot take a cast out
+of a mailbox.
 
 **Rotating credentials without downtime.** To renew a certificate or a key on a running node, replace
 the file in place (the same path the manifest points at) and send the process **`SIGHUP`**; the
