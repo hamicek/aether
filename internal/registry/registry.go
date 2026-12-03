@@ -6,6 +6,8 @@ package registry
 import (
 	"encoding/json"
 	"errors"
+	"sort"
+	"strings"
 
 	"github.com/nats-io/nats.go"
 )
@@ -65,6 +67,7 @@ type NamedEntry struct {
 
 // Registry wraps the registry KV bucket.
 type Registry struct {
+	js nats.JetStreamContext
 	kv nats.KeyValue
 }
 
@@ -81,7 +84,7 @@ func Open(nc *nats.Conn) (*Registry, error) {
 			return nil, err
 		}
 	}
-	return &Registry{kv: kv}, nil
+	return &Registry{js: js, kv: kv}, nil
 }
 
 // Set writes/updates a thrall's state.
@@ -111,11 +114,14 @@ func (r *Registry) Get(name string) (Entry, bool, error) {
 }
 
 // List returns all registry records.
+//
+// The keys come from the subjects the bucket's stream holds, not from KV Keys. Keys reads them
+// through an ordered consumer it deletes when done, and the least-privilege operator role may not
+// delete a consumer (it could otherwise stall a durable thrall), so for `aether ps` that delete
+// would wait out the JetStream timeout on every call. A key whose last message is a delete or purge
+// marker is still a subject of the stream; Get reports it missing and it is skipped below.
 func (r *Registry) List() ([]NamedEntry, error) {
-	keys, err := r.kv.Keys()
-	if errors.Is(err, nats.ErrNoKeysFound) {
-		return nil, nil
-	}
+	keys, err := r.keys()
 	if err != nil {
 		return nil, err
 	}
@@ -128,4 +134,20 @@ func (r *Registry) List() ([]NamedEntry, error) {
 		out = append(out, NamedEntry{Name: k, Entry: e})
 	}
 	return out, nil
+}
+
+// keys returns, in sorted order, the key of every subject the bucket's stream holds a message on.
+// StreamInfo pages through the subjects itself, so a large registry is listed whole.
+func (r *Registry) keys() ([]string, error) {
+	prefix := "$KV." + Bucket + "."
+	info, err := r.js.StreamInfo("KV_"+Bucket, &nats.StreamInfoRequest{SubjectsFilter: prefix + ">"})
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(info.State.Subjects))
+	for subject := range info.State.Subjects {
+		keys = append(keys, strings.TrimPrefix(subject, prefix))
+	}
+	sort.Strings(keys)
+	return keys, nil
 }
