@@ -164,7 +164,8 @@ func (h *handler) startWriting(w http.ResponseWriter) {
 // the inside of the node.
 func writeFailure(w http.ResponseWriter, f failure) {
 	if f.status == http.StatusServiceUnavailable {
-		// Both 503s are passing states: a thrall being restarted, a registry being asked again.
+		// Every 503 is a passing state: a thrall being restarted or working off a full mailbox, a
+		// registry being asked again.
 		w.Header().Set("Retry-After", retryAfterSeconds)
 	}
 	http.Error(w, http.StatusText(f.status), f.status)
@@ -173,13 +174,15 @@ func writeFailure(w http.ResponseWriter, f failure) {
 // failureForCall maps a failed call to the web thrall to what the HTTP client is told:
 //
 //   - nobody subscribed (the thrall is not running) -> 503;
+//   - the thrall's mailbox was full, so it refused the call at once without running it -> 503.
+//     Overload is a passing state like the one above, and the client may come back;
 //   - no reply within the timeout -> 504, and so is a call the thrall dropped because its deadline
 //     had passed: that is the same timeout seen from the thrall's side;
 //   - a response too large for one bus message -> 502. The thrall produced it but could not send
 //     it, and says so instead (a thrall on an SDK older than that answer drops the reply, and the
 //     request ends as the 504 above);
 //   - any other error reply -> 502. A refusal included: a web thrall answers its own "no" as an
-//     HTTP response, so an error reply here is the thrall failing, whatever its type.
+//     HTTP response, so an error reply here is the thrall failing, whatever its type;
 //   - anything else (an undecodable reply) -> 502.
 //
 // A request that passed the body limit and still did not fit one bus message (its headers took
@@ -191,6 +194,8 @@ func failureForCall(err error) failure {
 		return failure{status: http.StatusRequestEntityTooLarge, cause: "request_too_large", err: err}
 	case errors.Is(err, nats.ErrNoResponders):
 		return failure{status: http.StatusServiceUnavailable, cause: "thrall_unavailable", err: err}
+	case thrall.IsOverloaded(err):
+		return failure{status: http.StatusServiceUnavailable, cause: "thrall_overloaded", err: err}
 	case errors.Is(err, nats.ErrTimeout):
 		return failure{status: http.StatusGatewayTimeout, cause: "thrall_timeout", err: err}
 	case errors.As(err, &ce) && ce.Type == thrall.ErrDeadlineExceeded:

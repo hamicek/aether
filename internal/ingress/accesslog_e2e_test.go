@@ -122,6 +122,9 @@ func TestEveryIngressMadeFailureIsExplained(t *testing.T) {
 	startStubThrall(t, nc, "bloated", func(req wire.Envelope) wire.Envelope {
 		return thrall.ErrorReply(req, wire.WireError{Type: wire.ErrReplyTooLarge, Message: "reply of 2000000 bytes does not fit one bus message"})
 	})
+	startStubThrall(t, nc, "busy", func(req wire.Envelope) wire.Envelope {
+		return thrall.ErrorReply(req, wire.WireError{Type: wire.ErrOverloaded, Message: "mailbox full", Retryable: true})
+	})
 	startStubThrall(t, nc, "statusless", func(req wire.Envelope) wire.Envelope {
 		return thrall.OKReply(req, map[string]any{})
 	})
@@ -134,6 +137,7 @@ func TestEveryIngressMadeFailureIsExplained(t *testing.T) {
 	routes := ingress.StaticRoutes{
 		"broken.test": "broken", "expired.test": "expired", "bloated.test": "bloated",
 		"statusless.test": "statusless", "silent.test": "silent", "down.test": "nobody", "upload.test": "broken",
+		"busy.test": "busy",
 	}
 	var logged lockedBuffer
 	url := front(t, nc, routes, ingress.Options{
@@ -152,6 +156,7 @@ func TestEveryIngressMadeFailureIsExplained(t *testing.T) {
 		{host: "unknown.test", status: 404, cause: "no_route", level: "INFO"},
 		{host: "upload.test", body: "more than eight bytes", status: 413, cause: "body_too_large", level: "INFO", thrall: "broken", errHas: "exceeds the limit of 8 bytes"},
 		{host: "down.test", status: 503, cause: "thrall_unavailable", level: "WARN", thrall: "nobody", errHas: "no responders"},
+		{host: "busy.test", status: 503, cause: "thrall_overloaded", level: "WARN", thrall: "busy", errHas: "mailbox full"},
 		{host: "silent.test", status: 504, cause: "thrall_timeout", level: "WARN", thrall: "silent", errHas: "timeout"},
 		{host: "expired.test", status: 504, cause: "thrall_timeout", level: "WARN", thrall: "expired", errHas: "deadline_exceeded"},
 		{host: "broken.test", status: 502, cause: "thrall_error", level: "WARN", thrall: "broken", errHas: "disk on fire"},

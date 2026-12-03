@@ -50,6 +50,9 @@ func TestEdgeHandlerBridge(t *testing.T) {
 		case "fail":
 			reply.Status = "error"
 			reply.Error = &wire.WireError{Type: "boom", Message: "handler failed"}
+		case "busy":
+			reply.Status = "error"
+			reply.Error = &wire.WireError{Type: wire.ErrOverloaded, Message: "mailbox full", Retryable: true}
 		}
 		data, _ := json.Marshal(reply)
 		_ = m.Respond(data)
@@ -72,6 +75,7 @@ func TestEdgeHandlerBridge(t *testing.T) {
 			"GET /value": {Thrall: "counter", Op: "value", Kind: "call"},
 			"POST /inc":  {Thrall: "counter", Op: "inc", Kind: "cast"},
 			"GET /fail":  {Thrall: "counter", Op: "fail", Kind: "call"},
+			"GET /busy":  {Thrall: "counter", Op: "busy", Kind: "call"},
 			"GET /dead":  {Thrall: "ghost", Op: "x", Kind: "call"},
 		},
 	}
@@ -175,13 +179,29 @@ func TestEdgeHandlerBridge(t *testing.T) {
 		}
 	})
 
-	// missing thrall (no responders) -> 503
-	t.Run("no responders maps to 503", func(t *testing.T) {
-		status, _ := get(t, srv.URL+"/dead")
-		if status != http.StatusServiceUnavailable {
-			t.Fatalf("status = %d, want 503", status)
-		}
-	})
+	// Both 503s are passing states, so both tell the client when to come back; a 502 does not.
+	for _, tc := range []struct {
+		name, path, retryAfter string
+		status                 int
+	}{
+		{"no responders maps to 503", "/dead", "1", http.StatusServiceUnavailable},
+		{"full mailbox maps to 503", "/busy", "1", http.StatusServiceUnavailable},
+		{"handler failure is a 502 with no retry hint", "/fail", "", http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := http.Get(srv.URL + tc.path)
+			if err != nil {
+				t.Fatalf("get %s: %v", tc.path, err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.status)
+			}
+			if got := resp.Header.Get("Retry-After"); got != tc.retryAfter {
+				t.Fatalf("Retry-After = %q, want %q", got, tc.retryAfter)
+			}
+		})
+	}
 }
 
 func get(t *testing.T, url string) (int, string) {

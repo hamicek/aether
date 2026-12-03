@@ -130,7 +130,7 @@ func TestSlowThrallIs504AndQueuedCallIsNotExecuted(t *testing.T) {
 // TestErrorRepliesMapToGatewayStatuses covers the replies a call can end with other than a
 // response: a call the thrall dropped past its deadline is a 504 like the ingress's own timeout,
 // a failed handler is a 502, a reply that is not a usable http_response is a 502, and a thrall
-// that is not running is a 503.
+// that is not running or whose mailbox is full is a 503 with Retry-After.
 func TestErrorRepliesMapToGatewayStatuses(t *testing.T) {
 	srv := embeddedNATS(t)
 	nc := connect(t, srv)
@@ -140,6 +140,9 @@ func TestErrorRepliesMapToGatewayStatuses(t *testing.T) {
 	startStubThrall(t, nc, "broken", func(req wire.Envelope) wire.Envelope {
 		return thrall.ErrorReply(req, wire.WireError{Type: wire.ErrHandler, Message: "boom"})
 	})
+	startStubThrall(t, nc, "busy", func(req wire.Envelope) wire.Envelope {
+		return thrall.ErrorReply(req, wire.WireError{Type: wire.ErrOverloaded, Message: "mailbox full", Retryable: true})
+	})
 	startStubThrall(t, nc, "statusless", func(req wire.Envelope) wire.Envelope {
 		return thrall.OKReply(req, map[string]any{"headers": map[string][]string{}})
 	})
@@ -148,7 +151,7 @@ func TestErrorRepliesMapToGatewayStatuses(t *testing.T) {
 	})
 	routes := ingress.StaticRoutes{
 		"expired.test": "expired", "broken.test": "broken", "statusless.test": "statusless",
-		"wildstatus.test": "wildstatus", "down.test": "nobody",
+		"wildstatus.test": "wildstatus", "down.test": "nobody", "busy.test": "busy",
 	}
 	url := front(t, nc, routes, ingress.Options{Timeout: time.Second})
 
@@ -158,6 +161,7 @@ func TestErrorRepliesMapToGatewayStatuses(t *testing.T) {
 		"statusless.test": http.StatusBadGateway,
 		"wildstatus.test": http.StatusBadGateway,
 		"down.test":       http.StatusServiceUnavailable,
+		"busy.test":       http.StatusServiceUnavailable,
 	} {
 		res := get(t, url+"/", host)
 		if res.status != want {
@@ -165,6 +169,11 @@ func TestErrorRepliesMapToGatewayStatuses(t *testing.T) {
 		}
 		if res.header.Get(ingress.TraceHeader) == "" {
 			t.Errorf("%s: an ingress-produced %d must carry the trace header", host, res.status)
+		}
+		// Only a passing state tells the client to come back.
+		wantRetryAfter := want == http.StatusServiceUnavailable
+		if got := res.header.Get("Retry-After") != ""; got != wantRetryAfter {
+			t.Errorf("%s: Retry-After present = %v, want %v", host, got, wantRetryAfter)
 		}
 	}
 }

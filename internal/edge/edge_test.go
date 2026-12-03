@@ -2,7 +2,9 @@ package edge
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/nats-io/nats.go"
@@ -82,22 +84,28 @@ func TestBuildEnvelopeQueryFallback(t *testing.T) {
 }
 
 func TestStatusForReply(t *testing.T) {
-	if got := StatusForReply(wire.Envelope{Status: "ok"}); got != http.StatusOK {
-		t.Errorf("ok reply -> %d, want 200", got)
+	errorReply := func(typ string) wire.Envelope {
+		return wire.Envelope{Status: wire.StatusError, Error: &wire.WireError{Type: typ}}
 	}
 	// A call the thrall dropped past its deadline is the edge's own timeout seen from the other
-	// side; a refusal and a failure stay 502.
-	expired := wire.Envelope{Status: "error", Error: &wire.WireError{Type: wire.ErrDeadlineExceeded, Retryable: true}}
-	if got := StatusForReply(expired); got != http.StatusGatewayTimeout {
-		t.Errorf("deadline_exceeded reply: got %d, want 504", got)
+	// side, and one refused by a full mailbox is a passing state; a refusal and a failure stay 502.
+	cases := []struct {
+		name  string
+		reply wire.Envelope
+		want  int
+	}{
+		{"ok", wire.Envelope{Status: wire.StatusOK}, http.StatusOK},
+		{"deadline exceeded", errorReply(wire.ErrDeadlineExceeded), http.StatusGatewayTimeout},
+		{"mailbox full", errorReply(wire.ErrOverloaded), http.StatusServiceUnavailable},
+		{"refusal", errorReply(wire.ErrRefused), http.StatusBadGateway},
+		{"handler error", errorReply(wire.ErrHandler), http.StatusBadGateway},
+		{"reply too large", errorReply(wire.ErrReplyTooLarge), http.StatusBadGateway},
+		{"error without detail", wire.Envelope{Status: wire.StatusError}, http.StatusBadGateway},
 	}
-	for _, typ := range []string{wire.ErrRefused, wire.ErrHandler} {
-		if got := StatusForReply(wire.Envelope{Status: "error", Error: &wire.WireError{Type: typ}}); got != http.StatusBadGateway {
-			t.Errorf("%s reply: got %d, want 502", typ, got)
+	for _, c := range cases {
+		if got := StatusForReply(c.reply); got != c.want {
+			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
 		}
-	}
-	if got := StatusForReply(wire.Envelope{Status: "error"}); got != http.StatusBadGateway {
-		t.Errorf("error reply -> %d, want 502", got)
 	}
 }
 
@@ -113,6 +121,35 @@ func TestStatusForError(t *testing.T) {
 	for _, tc := range cases {
 		if got := StatusForError(tc.err); got != tc.want {
 			t.Errorf("StatusForError(%v) = %d, want %d", tc.err, got, tc.want)
+		}
+	}
+}
+
+// TestWriteStatus: a passing state (a thrall not running, or one whose mailbox is full) tells the
+// client when to come back; a failure does not.
+func TestWriteStatus(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		retryAfter string
+	}{
+		{"mailbox full", StatusForReply(wire.Envelope{Status: wire.StatusError, Error: &wire.WireError{Type: wire.ErrOverloaded}}), retryAfterSeconds},
+		{"no responders", StatusForError(nats.ErrNoResponders), retryAfterSeconds},
+		{"handler error", StatusForReply(wire.Envelope{Status: wire.StatusError, Error: &wire.WireError{Type: wire.ErrHandler}}), ""},
+		{"timeout", StatusForError(nats.ErrTimeout), ""},
+	}
+	for _, c := range cases {
+		rr := httptest.NewRecorder()
+		WriteStatus(rr, c.status)
+		res := rr.Result()
+		if res.StatusCode != c.status {
+			t.Errorf("%s: status = %d, want %d", c.name, res.StatusCode, c.status)
+		}
+		if got := res.Header.Get("Retry-After"); got != c.retryAfter {
+			t.Errorf("%s: Retry-After = %q, want %q", c.name, got, c.retryAfter)
+		}
+		if !strings.Contains(rr.Body.String(), http.StatusText(c.status)) {
+			t.Errorf("%s: body = %q, want the bare status text", c.name, rr.Body.String())
 		}
 	}
 }
