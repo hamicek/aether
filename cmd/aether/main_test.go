@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/hamicek/aether/internal/fleet"
 	"github.com/hamicek/aether/internal/natstest"
@@ -130,6 +133,67 @@ func TestDescribeErrorReply(t *testing.T) {
 		if got := describeErrorReply(tc.err); got != tc.want {
 			t.Errorf("describeErrorReply(%+v) = %q, want %q", tc.err, got, tc.want)
 		}
+	}
+}
+
+// TestDescribeErrorReplyStripsControlChars: the type, code and message of an error reply are the
+// thrall's own words, so a control character in any of them reaches the operator's terminal as one
+// '?', never as an escape, with or without a refusal code.
+func TestDescribeErrorReplyStripsControlChars(t *testing.T) {
+	noisyError := func(noise, code string) *wire.WireError {
+		return &wire.WireError{Type: "refu" + noise + "sed", Code: code, Message: "bal" + noise + "ance"}
+	}
+	for name, code := range map[string]func(noise string) string{
+		"with code":    func(noise string) string { return "insuf" + noise + "ficient" },
+		"without code": func(string) string { return "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			noisy := describeErrorReply(noisyError(controlNoise, code(controlNoise)))
+			clean := describeErrorReply(noisyError(cleanNoise, code(cleanNoise)))
+			if i := strings.IndexFunc(noisy, unicode.IsControl); i >= 0 {
+				t.Errorf("carries control character %U: %q", []rune(noisy[i:])[0], noisy)
+			}
+			if want := strings.ReplaceAll(clean, "#", "?"); noisy != want {
+				t.Errorf("describeErrorReply = %q, want each control character as one '?': %q", noisy, want)
+			}
+		})
+	}
+}
+
+// TestFormatEvent: an `aether events` line shows the event's time in the given zone, the event, the
+// thrall and its pid in fixed columns; a message that is not an event is skipped.
+func TestFormatEvent(t *testing.T) {
+	data := []byte(`{"event":"restarted","name":"counter","pid":4321,"ts":` + strconv.FormatInt(psNow.UnixMilli(), 10) + `}`)
+	line, ok := formatEvent(data, time.UTC)
+	if want := "12:00:00  restarted   counter      pid=4321"; !ok || line != want {
+		t.Errorf("formatEvent = %q, %v; want %q, true", line, ok, want)
+	}
+	if line, ok := formatEvent([]byte("not json"), time.UTC); ok {
+		t.Errorf("formatEvent on a non-event = %q, true; want it skipped", line)
+	}
+}
+
+// TestFormatEventStripsControlChars: the event and the thrall name of a lifecycle event come off the
+// bus, decoded from JSON, so an escape in either renders as one '?' per control character and the
+// pid column starts where it would for the same event without them.
+func TestFormatEventStripsControlChars(t *testing.T) {
+	render := func(noise string) string {
+		data, err := json.Marshal(map[string]any{"event": "cra" + noise + "shed", "name": "wor" + noise + "ker", "pid": 7, "ts": psNow.UnixMilli()})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		line, ok := formatEvent(data, time.UTC)
+		if !ok {
+			t.Fatalf("formatEvent skipped the event %s", data)
+		}
+		return line
+	}
+	noisy, clean := render(controlNoise), render(cleanNoise)
+	if i := strings.IndexFunc(noisy, unicode.IsControl); i >= 0 {
+		t.Errorf("carries control character %U: %q", []rune(noisy[i:])[0], noisy)
+	}
+	if want := strings.ReplaceAll(clean, "#", "?"); noisy != want {
+		t.Errorf("formatEvent = %q, want each control character as one '?': %q", noisy, want)
 	}
 }
 
@@ -359,16 +423,20 @@ func TestSanitizePrintable(t *testing.T) {
 		{"line\r\nbreak", "line??break"},
 		{"nul\x00", "nul?"},
 		{"del\x7f", "del?"},
+		{"bell\a", "bell?"},
+		{"csi\u009b31mred", "csi?31mred"}, // C1 CSI, read as "ESC [" by some terminals
+		{"nel\u0085line", "nel?line"},     // C1 next line
+		{"raw\x9bbyte", "raw?byte"},       // a lone C1 byte, not valid UTF-8
+		{"žluťoučký ✓", "žluťoučký ✓"},    // printable non-ASCII stays as it is
 	}
 	for _, c := range cases {
-		if got := sanitizePrintable(c.in); got != c.want {
+		got := sanitizePrintable(c.in)
+		if got != c.want {
 			t.Errorf("sanitizePrintable(%q) = %q, want %q", c.in, got, c.want)
 		}
-	}
-
-	in := "a\x1b[31m"
-	if a, b := len([]rune(in)), len([]rune(sanitizePrintable(in))); a != b {
-		t.Errorf("rune count changed: %d -> %d", a, b)
+		if a, b := utf8.RuneCountInString(c.in), utf8.RuneCountInString(got); a != b {
+			t.Errorf("sanitizePrintable(%q): rune count changed: %d -> %d", c.in, a, b)
+		}
 	}
 }
 

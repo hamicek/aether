@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/hamicek/aether/internal/registry"
 )
@@ -70,11 +73,6 @@ func TestPrintPSEmpty(t *testing.T) {
 // depth, as in ps, and no overload line, since such a thrall cannot report one). The durable line shows only for a durable
 // thrall, zeros included: an idle durable consumer is a fact worth stating, not an absent one.
 func TestPrintDescribeGolden(t *testing.T) {
-	// describe prints the last error's time in local time; pin the zone so the output is stable.
-	local := time.Local
-	time.Local = time.UTC
-	t.Cleanup(func() { time.Local = local })
-
 	want := map[string]string{
 		"counter": `name         counter
 status       ready
@@ -143,11 +141,98 @@ last error   boom (2026-12-03 11:59:29)
 	}
 	for _, e := range psFixture() {
 		var buf bytes.Buffer
-		printDescribe(&buf, e.Name, e.Entry)
+		// The last error's time renders in UTC, so the output does not depend on the machine's zone.
+		printDescribe(&buf, e.Name, e.Entry, time.UTC)
 		if got := buf.String(); got != want[e.Name] {
 			t.Errorf("describe %s:\n%s\nwant:\n%s", e.Name, got, want[e.Name])
 		}
 	}
+}
+
+// controlNoise is what a registry entry could carry to attack the operator's terminal: an ANSI
+// colour escape, a carriage return, a newline, a bell and a C1 CSI (U+009B, "ESC [" to some terminals).
+const controlNoise = "\x1b[31m\r\n\a\u009b"
+
+// cleanNoise is controlNoise with each control rune swapped for '#': the same number of runes, all
+// printable, and a rune ps and describe print nowhere else.
+const cleanNoise = "#[31m####"
+
+// noisyEntry is a thrall with noise in the middle of every string ps or describe prints: name,
+// status, node, both versions (they differ, so the rollout markers show), op names, a metadata key
+// and value, and the last error.
+func noisyEntry(noise string) registry.NamedEntry {
+	return registry.NamedEntry{Name: "ev" + noise + "il", Entry: registry.Entry{
+		PID: 4800, Node: "n" + noise + "1", Status: "re" + noise + "ady", UpdatedMs: psNow.Add(-time.Second).UnixMilli(),
+		Version: "1.0" + noise + ".0", ExpectedVersion: "1.1" + noise + ".0",
+		CallOps: []string{"g" + noise + "et"}, CastOps: []string{"i" + noise + "nc"},
+		Metadata:  map[string]string{"com" + noise + "mit": "ab" + noise + "c"},
+		LastError: "boom" + noise + "forged row", LastErrorMs: psNow.Add(-2 * time.Second).UnixMilli(),
+		MailboxMax: 10000,
+	}}
+}
+
+// TestPrintPSAndDescribeStripControlChars: a control character a thrall reported never reaches the
+// operator's terminal from ps or describe. Each one becomes a single '?' in place, so a newline in a
+// value cannot forge a line and the columns start where they would for the same value without it.
+func TestPrintPSAndDescribeStripControlChars(t *testing.T) {
+	views := map[string]func(registry.NamedEntry) string{
+		"ps": func(e registry.NamedEntry) string {
+			var buf bytes.Buffer
+			printPS(&buf, []registry.NamedEntry{e}, psNow)
+			return buf.String()
+		},
+		"describe": func(e registry.NamedEntry) string {
+			var buf bytes.Buffer
+			printDescribe(&buf, e.Name, e.Entry, time.UTC)
+			return buf.String()
+		},
+	}
+	for view, render := range views {
+		t.Run(view, func(t *testing.T) {
+			noisy, clean := render(noisyEntry(controlNoise)), render(noisyEntry(cleanNoise))
+
+			noisyLines, cleanLines := outputLines(t, noisy), outputLines(t, clean)
+			for i, line := range noisyLines {
+				if j := strings.IndexFunc(line, unicode.IsControl); j >= 0 {
+					t.Errorf("line %d carries control character %U: %q", i+1, []rune(line[j:])[0], line)
+				}
+			}
+			if len(noisyLines) != len(cleanLines) {
+				t.Fatalf("control characters changed the line count: %d, clean twin %d\n---\n%s---\n%s",
+					len(noisyLines), len(cleanLines), noisy, clean)
+			}
+			for i := range noisyLines {
+				if got, want := columnStarts(noisyLines[i]), columnStarts(cleanLines[i]); !slices.Equal(got, want) {
+					t.Errorf("line %d: columns start at %v, clean twin at %v\n%q\n%q", i+1, got, want, noisyLines[i], cleanLines[i])
+				}
+			}
+			if want := strings.ReplaceAll(clean, "#", "?"); noisy != want {
+				t.Errorf("output:\n%s\nwant each control character as one '?':\n%s", noisy, want)
+			}
+		})
+	}
+}
+
+// outputLines splits rendered output into its lines, failing unless the output ends in a newline.
+func outputLines(t *testing.T, out string) []string {
+	t.Helper()
+	if !strings.HasSuffix(out, "\n") {
+		t.Fatalf("output does not end in a newline: %q", out)
+	}
+	return strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+}
+
+// columnStarts returns the rune offsets at which a space-separated column of a line starts.
+func columnStarts(line string) []int {
+	var starts []int
+	prev := ' '
+	for i, r := range []rune(line) {
+		if r != ' ' && prev == ' ' {
+			starts = append(starts, i)
+		}
+		prev = r
+	}
+	return starts
 }
 
 // TestPlural: a count of one reads in the singular, any other count (zero included) in the plural.

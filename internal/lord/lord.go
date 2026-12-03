@@ -420,7 +420,7 @@ func (l *Lord) provisionEventLog(ch *child) error {
 	// events, which for an event log ARE the rebuild history, so this is not something to apply blind.
 	if si, err := js.StreamInfo(stream); err == nil {
 		if drift := eventLogConfigDrift(ch.spec, cfg, si.Config); drift != "" {
-			return fmt.Errorf("event log stream %q config drift (%s); the lord does not change an existing stream automatically - revert the manifest, or edit the stream deliberately (note: shrinking retention drops the oldest events, which are the rebuild history)", stream, drift)
+			return fmt.Errorf("event log stream %q config drift (%s); the lord does not change an existing stream automatically - revert the manifest, or edit the stream deliberately with the lord identity (note: shrinking retention drops the oldest events, which are the rebuild history)", stream, drift)
 		}
 		return nil
 	}

@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
 
@@ -179,6 +182,8 @@ func psCmd(argv []string) {
 // printPS renders the `aether ps` table: one row per thrall, sorted by name, with its pid, status,
 // mailbox depth against its limit, version and the age of its registry entry. Alert markers follow
 // the row: a rollout mismatch, a mailbox that turned messages away, poison casts and the last error.
+// Every string taken from the registry is sanitized where it is rendered, so a control character a
+// thrall reported cannot repaint the terminal or break a row in two.
 func printPS(w io.Writer, list []registry.NamedEntry, now time.Time) {
 	if len(list) == 0 {
 		fmt.Fprintln(w, "(registry empty - is `aether up` running?)")
@@ -195,13 +200,14 @@ func printPS(w io.Writer, list []registry.NamedEntry, now time.Time) {
 			pid = fmt.Sprintf("%d", e.PID)
 		}
 		row := fmt.Sprintf("%-14s %-8s %-10s %-12s %-10s %s",
-			e.Name, pid, e.Status, mailboxDepth(e.Entry), orDash(e.Version), age.Round(time.Second))
+			sanitizePrintable(e.Name), pid, sanitizePrintable(e.Status), mailboxDepth(e.Entry),
+			orDash(sanitizePrintable(e.Version)), age.Round(time.Second))
 		if versionMismatch(e.Version, e.ExpectedVersion) {
-			row += "  ! version mismatch (want " + e.ExpectedVersion + ")"
+			row += "  ! version mismatch (want " + sanitizePrintable(e.ExpectedVersion) + ")"
 		}
 		row += registryMailboxAlerts(e.Entry).markers()
 		if e.LastError != "" {
-			row += "  ! " + truncate(e.LastError, 40)
+			row += "  ! " + truncate(sanitizePrintable(e.LastError), 40)
 		}
 		fmt.Fprintln(w, row)
 	}
@@ -303,31 +309,37 @@ func describeCmd(argv []string) {
 		if err != nil {
 			log.Fatalf("marshal: %v", err)
 		}
+		// Raw machine output, meant for jq: printed as the registry holds it, not sanitized.
 		fmt.Println(string(out))
 		return
 	}
-	printDescribe(os.Stdout, name, entry)
+	printDescribe(os.Stdout, name, entry, time.Local)
 }
 
 // printDescribe renders one thrall's registry entry as the `aether describe` key/value listing:
 // identity and liveness, version and rollout check, operations, mailbox and what it turned away, the
-// durable consumer and the casts given up as poison, deployment metadata and the last failure. The last error's time is shown in local time.
-func printDescribe(w io.Writer, name string, entry registry.Entry) {
-	fmt.Fprintf(w, "%-12s %s\n", "name", name)
-	fmt.Fprintf(w, "%-12s %s\n", "status", entry.Status)
+// durable consumer and the casts given up as poison, deployment metadata and the last failure. The
+// last error's time is shown in loc (the CLI passes time.Local). As in ps, every string taken from the
+// registry is sanitized where it is rendered: a newline inside the last error becomes '?', never a
+// forged line.
+func printDescribe(w io.Writer, name string, entry registry.Entry, loc *time.Location) {
+	version := orDash(sanitizePrintable(entry.Version))
+	expected := sanitizePrintable(entry.ExpectedVersion)
+	fmt.Fprintf(w, "%-12s %s\n", "name", sanitizePrintable(name))
+	fmt.Fprintf(w, "%-12s %s\n", "status", sanitizePrintable(entry.Status))
 	if entry.PID > 0 {
 		fmt.Fprintf(w, "%-12s %d\n", "pid", entry.PID)
 	}
-	fmt.Fprintf(w, "%-12s %s\n", "node", entry.Node)
-	fmt.Fprintf(w, "%-12s %s\n", "version", orDash(entry.Version))
+	fmt.Fprintf(w, "%-12s %s\n", "node", sanitizePrintable(entry.Node))
+	fmt.Fprintf(w, "%-12s %s\n", "version", version)
 	if entry.ExpectedVersion != "" {
-		fmt.Fprintf(w, "%-12s %s\n", "expected", entry.ExpectedVersion)
+		fmt.Fprintf(w, "%-12s %s\n", "expected", expected)
 		if versionMismatch(entry.Version, entry.ExpectedVersion) {
-			fmt.Fprintf(w, "%-12s rollout mismatch: running %s, expected %s\n", "!", orDash(entry.Version), entry.ExpectedVersion)
+			fmt.Fprintf(w, "%-12s rollout mismatch: running %s, expected %s\n", "!", version, expected)
 		}
 	}
-	fmt.Fprintf(w, "%-12s %s\n", "call ops", orDash(strings.Join(entry.CallOps, ", ")))
-	fmt.Fprintf(w, "%-12s %s\n", "cast ops", orDash(strings.Join(entry.CastOps, ", ")))
+	fmt.Fprintf(w, "%-12s %s\n", "call ops", orDash(sanitizePrintable(strings.Join(entry.CallOps, ", "))))
+	fmt.Fprintf(w, "%-12s %s\n", "cast ops", orDash(sanitizePrintable(strings.Join(entry.CastOps, ", "))))
 	if entry.Concurrency > 1 {
 		fmt.Fprintf(w, "%-12s up to %d calls at once\n", "concurrency", entry.Concurrency)
 	}
@@ -355,12 +367,12 @@ func printDescribe(w io.Writer, name string, entry registry.Entry) {
 			if i == 0 {
 				label = "metadata"
 			}
-			fmt.Fprintf(w, "%-12s %s = %s\n", label, k, entry.Metadata[k])
+			fmt.Fprintf(w, "%-12s %s = %s\n", label, sanitizePrintable(k), sanitizePrintable(entry.Metadata[k]))
 		}
 	}
 	if entry.LastError != "" {
-		when := time.UnixMilli(entry.LastErrorMs).Format("2006-01-02 15:04:05")
-		fmt.Fprintf(w, "%-12s %s (%s)\n", "last error", entry.LastError, when)
+		when := time.UnixMilli(entry.LastErrorMs).In(loc).Format("2006-01-02 15:04:05")
+		fmt.Fprintf(w, "%-12s %s (%s)\n", "last error", sanitizePrintable(entry.LastError), when)
 	}
 }
 
@@ -432,22 +444,32 @@ func eventsCmd(argv []string) {
 
 	fmt.Println("listening for lifecycle events (Ctrl-C to stop)...")
 	_, err := nc.Subscribe(wire.Events, func(m *nats.Msg) {
-		var ev struct {
-			Event string `json:"event"`
-			Name  string `json:"name"`
-			PID   int    `json:"pid"`
-			TS    int64  `json:"ts"`
+		if line, ok := formatEvent(m.Data, time.Local); ok {
+			fmt.Println(line)
 		}
-		if json.Unmarshal(m.Data, &ev) != nil {
-			return
-		}
-		ts := time.UnixMilli(ev.TS).Format("15:04:05")
-		fmt.Printf("%s  %-11s %-12s pid=%d\n", ts, ev.Event, ev.Name, ev.PID)
 	})
 	if err != nil {
 		log.Fatalf("subscribe: %v", err)
 	}
 	<-ctx.Done()
+}
+
+// formatEvent renders one lifecycle event as an `aether events` line: its time in loc, the event,
+// the thrall's name and its pid. A message that is not a lifecycle event reports false and is
+// skipped. The event and the name come off the bus, so they are sanitized where they are rendered,
+// before the padding: a forged event can neither repaint the terminal nor split the line.
+func formatEvent(data []byte, loc *time.Location) (string, bool) {
+	var ev struct {
+		Event string `json:"event"`
+		Name  string `json:"name"`
+		PID   int    `json:"pid"`
+		TS    int64  `json:"ts"`
+	}
+	if json.Unmarshal(data, &ev) != nil {
+		return "", false
+	}
+	ts := time.UnixMilli(ev.TS).In(loc).Format("15:04:05")
+	return fmt.Sprintf("%s  %-11s %-12s pid=%d", ts, sanitizePrintable(ev.Event), sanitizePrintable(ev.Name), ev.PID), true
 }
 
 // fleetCmd shows the fleet: every lord publishing a health summary on aether._fleet.>. Without
@@ -586,25 +608,23 @@ func verbList(label string, ops []string) string {
 	return label + "(" + strings.Join(names, ", ") + suffix + ")"
 }
 
-// sanitizePrintable replaces control characters in a rendered line. Thrall names, versions, op
-// names and error text all come off the bus, so a remote (or merely buggy) thrall could otherwise
-// emit an ANSI escape or a carriage return that repaints or scrambles the operator's table. One
-// rune becomes one '?', so column alignment survives the replacement.
+// sanitizePrintable replaces control characters in a rendered value. Thrall names, statuses,
+// versions, op names, metadata and error text all come off the bus, so a remote (or merely buggy)
+// thrall could otherwise emit an ANSI escape, a carriage return or a newline that repaints the
+// operator's terminal or forges a table row. Every rune unicode.IsControl reports is replaced: C0,
+// DEL and C1 alike, since some terminals read U+009B as "ESC [". A byte that is not valid UTF-8 is
+// replaced too, as an 8-bit terminal may read a lone 0x9b the same way. Each replaced rune (or byte)
+// becomes one '?', which fmt pads as one column, so a padded table stays aligned.
 func sanitizePrintable(s string) string {
-	clean := true
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			clean = false
-			break
-		}
-	}
-	if clean {
+	if utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0 {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if unicode.IsControl(r) || (r == utf8.RuneError && size == 1) {
 			b.WriteByte('?')
 			continue
 		}
@@ -623,6 +643,28 @@ func truncate(s string, n int) string {
 	return string(r[:n-3]) + "..."
 }
 
+// payloadArg returns the JSON payload of a call or cast: the third positional argument, or an empty
+// object when there is none. A payload that is not valid JSON is an error, checked before anything
+// connects: the envelope could not carry it, and the command must fail rather than send a message
+// without it.
+func payloadArg(rest []string) (json.RawMessage, error) {
+	if len(rest) < 3 {
+		return json.RawMessage("{}"), nil
+	}
+	payload := json.RawMessage(rest[2])
+	// Unmarshal validates the whole input before it decodes, and unlike json.Valid it says what is
+	// wrong. Its syntax error also counts the bytes read up to the fault, which locates it in a long
+	// payload: the offending byte for an invalid character, the last byte for input that ends early.
+	if err := json.Unmarshal(payload, new(json.RawMessage)); err != nil {
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) {
+			return nil, fmt.Errorf("payload is not valid JSON: %w (byte %d of %d)", err, syntax.Offset, len(payload))
+		}
+		return nil, fmt.Errorf("payload is not valid JSON: %w", err)
+	}
+	return payload, nil
+}
+
 // castCmd sends a fire-and-forget cast: `aether cast <name> <op> [json-payload]`.
 func castCmd(argv []string) {
 	fs := flag.NewFlagSet("cast", flag.ExitOnError)
@@ -635,9 +677,9 @@ func castCmd(argv []string) {
 		log.Fatal("usage: aether cast <name> <op> [json-payload]")
 	}
 	name, op := rest[0], rest[1]
-	payload := json.RawMessage("{}")
-	if len(rest) >= 3 {
-		payload = json.RawMessage(rest[2])
+	payload, err := payloadArg(rest)
+	if err != nil {
+		log.Fatalf("cast %s %s: %v", name, op, err)
 	}
 
 	ep := resolveEndpoint(*url, *app, *ca, *nkey)
@@ -645,7 +687,10 @@ func castCmd(argv []string) {
 	defer nc.Close()
 
 	env := wire.Envelope{V: 1, ID: nats.NewInbox(), Trace: nats.NewInbox(), Kind: wire.KindCast, To: name, Op: op, Payload: payload, TS: time.Now().UnixMilli()}
-	data, _ := json.Marshal(env)
+	data, err := json.Marshal(env)
+	if err != nil {
+		log.Fatalf("cast %s %s: encode envelope: %v", name, op, err)
+	}
 	if err := nc.Publish(wire.Cast(ep.App, name), data); err != nil {
 		log.Fatalf("publish: %v", err)
 	}
@@ -666,9 +711,9 @@ func callCmd(argv []string) {
 		log.Fatal("usage: aether call <name> <op> [json-payload]")
 	}
 	name, op := rest[0], rest[1]
-	payload := json.RawMessage("{}")
-	if len(rest) >= 3 {
-		payload = json.RawMessage(rest[2])
+	payload, err := payloadArg(rest)
+	if err != nil {
+		log.Fatalf("call %s %s: %v", name, op, err)
 	}
 
 	ep := resolveEndpoint(*url, *app, *ca, *nkey)
@@ -678,7 +723,10 @@ func callCmd(argv []string) {
 	now := time.Now()
 	req := wire.Envelope{V: 1, ID: nats.NewInbox(), Trace: nats.NewInbox(), Kind: wire.KindCall, To: name, Op: op, Payload: payload,
 		TS: now.UnixMilli(), Deadline: wire.DeadlineAfter(now, *timeout)}
-	data, _ := json.Marshal(req)
+	data, err := json.Marshal(req)
+	if err != nil {
+		log.Fatalf("call %s %s: encode envelope: %v", name, op, err)
+	}
 	msg, err := nc.Request(wire.Call(ep.App, name), data, *timeout)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "call %s %s: %v\n", name, op, err)
@@ -692,19 +740,22 @@ func callCmd(argv []string) {
 		fmt.Fprintln(os.Stderr, "error: "+describeErrorReply(reply.Error))
 		os.Exit(1)
 	}
+	// Raw machine output, meant for jq: the payload is printed as the thrall sent it, not sanitized.
 	fmt.Println(string(reply.Payload))
 }
 
 // describeErrorReply renders the error of an error reply for the operator: "<type>: <message>",
 // with the refusal code when the thrall declined the request - "refused (insufficient_funds): ...".
+// Type, code and message are the thrall's own words decoded from JSON, so a "\u001b" in them is a
+// real escape: each is sanitized here, where it becomes text for the operator's terminal.
 func describeErrorReply(e *wire.WireError) string {
 	switch {
 	case e == nil:
 		return "error reply without detail"
 	case e.Code != "":
-		return fmt.Sprintf("%s (%s): %s", e.Type, e.Code, e.Message)
+		return fmt.Sprintf("%s (%s): %s", sanitizePrintable(e.Type), sanitizePrintable(e.Code), sanitizePrintable(e.Message))
 	default:
-		return e.Type + ": " + e.Message
+		return sanitizePrintable(e.Type) + ": " + sanitizePrintable(e.Message)
 	}
 }
 

@@ -103,7 +103,8 @@ Still open:
 embedded server can be exposed on the network with **server-side TLS and mandatory nkey auth**
 (`[nats.security]`); a **least-privilege** tier gives the lord, thralls and operator their own nkey
 identities with deny-based subject permissions that make `aether._lord.>` node-local *by permission*
-on a networked bus (a thrall cannot drive supervision, an operator cannot forge control); and
+on a networked bus (a thrall cannot drive supervision, an operator cannot forge control,
+administer JetStream or drain a durable mailbox); and
 **credentials rotate without downtime** - replace a cert/key (or nkey) file in place and send
 `SIGHUP`, and the server reloads via `ReloadOptions` (a TLS rotation keeps live connections, an nkey
 rotation lets the new key in and the old out). Client-side auth against an *external* bus
