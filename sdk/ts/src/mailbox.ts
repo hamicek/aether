@@ -51,10 +51,11 @@ export function mailboxLimitsFromEnv(env: Record<string, string | undefined> = p
   };
 }
 
-// positiveInt accepts ASCII decimal digits only, untrimmed and unsigned, the rule every SDK applies,
-// so " 5" or "+5" falls back to the default here exactly as it does in Go and Python. A value beyond
-// the safe integer range is ignored too; no mailbox limit comes near it.
-function positiveInt(raw: string | undefined): number | undefined {
+// positiveInt reads a limit from the environment (the mailbox limits, AETHER_MAX_DELIVER): ASCII
+// decimal digits only, untrimmed and unsigned, the rule every SDK applies, so " 5" or "+5" falls back
+// to the default here exactly as it does in Go and Python. A value beyond the safe integer range is
+// ignored too; no limit comes near it.
+export function positiveInt(raw: string | undefined): number | undefined {
   if (raw === undefined || !/^[0-9]+$/.test(raw)) return undefined;
   const n = Number(raw);
   return Number.isSafeInteger(n) && n > 0 ? n : undefined;
@@ -86,6 +87,7 @@ export class Mailbox {
   private lastMs = 0;
   private overloaded = 0;
   private dropped = 0;
+  private poison = 0; // durable casts given up as poison
   private episode: Episode | undefined;
 
   // The serialized queue: tail settles when the last enqueued job has, and never rejects.
@@ -190,6 +192,12 @@ export class Mailbox {
     this.panics++;
   }
 
+  // poisoned counts a durable cast given up as poison after its last allowed handler start; the
+  // durable reader gives its place back with release, no handler having run.
+  poisoned(): void {
+    this.poison++;
+  }
+
   // vacancies is how many more messages the count limit admits right now; none once the mailbox
   // is closed.
   vacancies(): number {
@@ -247,6 +255,7 @@ export class Mailbox {
     m.mailbox_max = this.max;
     if (this.overloaded > 0) m.overloaded_total = this.overloaded;
     if (this.dropped > 0) m.dropped_total = this.dropped;
+    if (this.poison > 0) m.poison_total = this.poison;
     return m;
   }
 }

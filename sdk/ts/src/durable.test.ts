@@ -1,10 +1,22 @@
 import { test, expect, beforeAll, afterAll } from "bun:test";
-import { AckPolicy, connect, DeliverPolicy, nanos, type ConsumerInfo, type NatsConnection } from "nats";
+import {
+  AckPolicy,
+  connect,
+  DeliverPolicy,
+  nanos,
+  RetentionPolicy,
+  StorageType,
+  type ConsumerInfo,
+  type DeliveryInfo,
+  type JsMsg,
+  type NatsConnection,
+} from "nats";
 import { subjects } from "./subjects";
-import { decode, encode, type Envelope } from "./envelope";
+import { decode, encode, DEFAULT_MAX_DELIVER, type Envelope } from "./envelope";
 import { consumeDurableCast, type DurableCastHandler } from "./durable";
+import { maxDeliverFromEnv, openDeliveryLedger } from "./deliveries";
 import { Mailbox, type MailboxLimits } from "./mailbox";
-import type { Logger } from "./log";
+import type { Fields, Logger } from "./log";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,12 +59,15 @@ async function startServer(): Promise<{ proc: Proc; url: string }> {
   throw new Error("nats-server did not start");
 }
 
-// provisionCast creates the durable cast stream for `name` (as the lord would).
+// provisionCast creates the durable cast stream for `name` as the lord does: a WorkQueue, from which
+// an acknowledged or terminated cast is removed.
 async function provisionCast(name: string): Promise<void> {
   const jsm = await nc!.jetstreamManager();
   await jsm.streams.add({
     name: subjects.stream(app, name),
     subjects: [subjects.cast(app, name)],
+    retention: RetentionPolicy.Workqueue,
+    storage: StorageType.File,
   });
 }
 
@@ -99,9 +114,14 @@ function serialCasts(mailbox: Mailbox, handle: (n: number) => Promise<void> | vo
 
 // startReader runs the durable reader of `name` on a connection of its own, as a thrall does, so
 // the test looks at the consumer from the shared one while the reader holds its casts.
-async function startReader(name: string, mailbox: Mailbox, onCast: DurableCastHandler) {
+async function startReader(
+  name: string,
+  mailbox: Mailbox,
+  onCast: DurableCastHandler,
+  opts: { log?: Logger; maxDeliver?: number } = {},
+) {
   const conn = await connect({ servers: url });
-  const done = consumeDurableCast(conn, app, name, mailbox, quiet, onCast);
+  const done = consumeDurableCast(conn, app, name, mailbox, opts.log ?? quiet, onCast, opts.maxDeliver);
   return {
     done,
     // stop drains the reader the way a thrall's drain does, then flushes its acks and disconnects.
@@ -109,6 +129,11 @@ async function startReader(name: string, mailbox: Mailbox, onCast: DurableCastHa
       mailbox.close();
       await done;
       await conn.flush();
+      await conn.close();
+    },
+    // crash ends the process the way a crash or a kill does: its connection is gone at once, and
+    // nothing it still holds is acknowledged, terminated or reported in progress again.
+    async crash(): Promise<void> {
       await conn.close();
     },
   };
@@ -335,3 +360,267 @@ test("a drain finishes the cast in its handler and leaves the rest of the batch 
   await successor.stop();
   expect([...redelivered].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
 }, 15_000);
+
+// --- The delivery ledger: a poison cast is given up, nothing else is (AE-086, deliveries.ts) ---
+
+interface LogLine {
+  level: "debug" | "info" | "warn" | "error";
+  msg: string;
+  fields: Fields;
+}
+
+// recordingLogger keeps every line it is given, for the assertions on what the reader logged.
+function recordingLogger(): { log: Logger; lines: LogLine[] } {
+  const lines: LogLine[] = [];
+  const at =
+    (level: LogLine["level"]) =>
+    (msg: string, fields: Fields = {}): void =>
+      void lines.push({ level, msg, fields });
+  const log: Logger = { debug: at("debug"), info: at("info"), warn: at("warn"), error: at("error"), with: () => log };
+  return { log, lines };
+}
+
+const ledgerStream = `KV_${subjects.deliveryBucket}`;
+const ledgerKey = (name: string, streamSeq: number): string => `${app}.${name}.${streamSeq}`;
+
+// ledgerValue is what the ledger holds under key: undefined for no key (or a deleted one).
+async function ledgerValue(key: string): Promise<string | undefined> {
+  const kv = await nc!.jetstream().views.kv(subjects.deliveryBucket);
+  const entry = await kv.get(key);
+  return entry?.operation === "PUT" ? entry.string() : undefined;
+}
+
+async function streamMessages(name: string): Promise<number> {
+  const jsm = await nc!.jetstreamManager();
+  return (await jsm.streams.info(subjects.stream(app, name))).state.messages;
+}
+
+const count = (values: number[], n: number): number => values.filter((v) => v === n).length;
+
+// runUntilCrash is one lifetime of a thrall of `name` whose handler on cast `crashOn` ends the
+// process: the handler starts, and the process dies while it runs. Every handler start is recorded
+// in `starts`, every handler that ran to its end before the crash in `completed`.
+async function runUntilCrash(name: string, crashOn: number, maxDeliver: number, starts: number[], completed: number[]): Promise<void> {
+  const mailbox = new Mailbox(roomy, quiet);
+  const dead = gate();
+  const startsBefore = count(starts, crashOn);
+  const reader = await startReader(
+    name,
+    mailbox,
+    serialCasts(mailbox, async (n) => {
+      starts.push(n);
+      if (n === crashOn) await dead.opened; // still in its handler when the process dies
+      else completed.push(n);
+    }),
+    { maxDeliver },
+  );
+  await until(() => count(starts, crashOn) === startsBefore + 1, 10_000);
+  await reader.crash();
+  dead.open(); // the dead process's code runs out against a closed connection, reaching nothing
+  await reader.done;
+}
+
+test("max_deliver comes from AETHER_MAX_DELIVER when it is a positive integer, else the default", () => {
+  expect(maxDeliverFromEnv({})).toBe(DEFAULT_MAX_DELIVER);
+  expect(maxDeliverFromEnv({ AETHER_MAX_DELIVER: "3" })).toBe(3);
+  expect(maxDeliverFromEnv({ AETHER_MAX_DELIVER: "1" })).toBe(1);
+  for (const invalid of ["", "0", "-1", "+3", " 3", "3 ", "3.0", "abc", "0x3", "9007199254740993"]) {
+    expect(maxDeliverFromEnv({ AETHER_MAX_DELIVER: invalid })).toBe(DEFAULT_MAX_DELIVER);
+  }
+});
+
+test("a cast that keeps crashing its process is given up after max_deliver starts; the innocent casts of its batches survive", async () => {
+  if (!hasServer) return;
+  const name = "poison";
+  await provisionCast(name);
+  await provisionConsumer(name, 1000); // a short AckWait, so the casts of a dead process come back quickly
+  const js = nc!.jetstream();
+  await js.publish(subjects.cast(app, name), encode({ v: 1, kind: "cast", op: "work", id: "c-0", trace: "t-0", payload: { n: 0 } }));
+  // Casts 1-3 ride in every batch behind the poison cast: each process dies before their turn, so
+  // the server counts as many deliveries for them as for it.
+  await publishCasts(name, 1, 3);
+
+  const maxDeliver = 3;
+  const starts: number[] = [];
+  const completed: number[] = [];
+  for (let run = 0; run < maxDeliver; run++) {
+    await runUntilCrash(name, 0, maxDeliver, starts, completed);
+  }
+  expect(count(starts, 0)).toBe(maxDeliver);
+  expect(await ledgerValue(ledgerKey(name, 1))).toBe(String(maxDeliver - 1)); // the first start is not counted
+
+  // The next process gives cast 0 up without starting its handler, and handles the rest.
+  const { log, lines } = recordingLogger();
+  const mailbox = new Mailbox(roomy, quiet);
+  const reader = await startReader(
+    name,
+    mailbox,
+    serialCasts(mailbox, (n) => {
+      starts.push(n);
+      completed.push(n);
+    }),
+    { log, maxDeliver },
+  );
+  await until(() => completed.length === 3, 10_000);
+  await until(async () => (await streamMessages(name)) === 0); // acknowledged and terminated alike
+  await reader.stop();
+
+  expect(count(starts, 0)).toBe(maxDeliver); // never started again
+  expect([...completed].sort((a, b) => a - b)).toEqual([1, 2, 3]); // every innocent cast, exactly once
+  expect(mailbox.snapshot().poison_total).toBe(1);
+  expect(mailbox.snapshot().mailbox_depth).toBe(0);
+  const errors = lines.filter((l) => l.level === "error");
+  expect(errors).toEqual([
+    {
+      level: "error",
+      msg: `durable cast given up as poison after ${maxDeliver} handler starts (max_deliver ${maxDeliver})`,
+      fields: { op: "work", id: "c-0", trace: "t-0", stream_seq: 1, deliveries: maxDeliver + 1 },
+    },
+  ]);
+  expect(lines.filter((l) => l.level === "warn")).toEqual([]);
+  expect(await ledgerValue(ledgerKey(name, 1))).toBeUndefined(); // the poison cast's key is deleted
+  const info = await consumerInfo(name);
+  expect(info.num_ack_pending).toBe(0);
+  expect(info.num_pending).toBe(0);
+}, 30_000);
+
+test("a redelivered cast that succeeds deletes its key; an escalating one deletes it before its acknowledgement", async () => {
+  if (!hasServer) return;
+  const name = "recover";
+  await provisionCast(name);
+  await provisionConsumer(name, 1000);
+  await publishCasts(name, 0, 2);
+
+  // The first process dies in cast 0's handler, with cast 1 waiting behind it.
+  await runUntilCrash(name, 0, DEFAULT_MAX_DELIVER, [], []);
+
+  // The next one gets both again. Cast 0 succeeds; cast 1 escalates, which acknowledges it at once.
+  const mailbox = new Mailbox(roomy, quiet);
+  const duringHandler = new Map<number, string | undefined>();
+  let afterEscalation: string | undefined = "not escalated";
+  const reader = await startReader(name, mailbox, (e, slot, ackDurable) =>
+    mailbox.enqueue(async () => {
+      mailbox.started();
+      try {
+        const n = castNumber(e);
+        duringHandler.set(n, await ledgerValue(ledgerKey(name, n + 1)));
+        if (n === 1) {
+          await ackDurable();
+          afterEscalation = await ledgerValue(ledgerKey(name, 2));
+        }
+      } finally {
+        mailbox.finish(slot);
+      }
+    }),
+  );
+  await until(() => duringHandler.size === 2, 10_000);
+  await until(async () => (await streamMessages(name)) === 0);
+  await reader.stop();
+
+  // Cast 0 started once before (uncounted) and once now: the count is written before the handler.
+  expect(duringHandler.get(0)).toBe("1");
+  // Cast 1 never started in the dead process, so its first real start is the one counted.
+  expect(duringHandler.get(1)).toBe("1");
+  expect(afterEscalation).toBeUndefined(); // deleted before the acknowledgement returned
+  expect(await ledgerValue(ledgerKey(name, 1))).toBeUndefined();
+  expect(await ledgerValue(ledgerKey(name, 2))).toBeUndefined();
+  expect(mailbox.snapshot().poison_total).toBeUndefined();
+}, 20_000);
+
+test("with no ledger (its bucket can be neither opened nor created) nothing is given up", async () => {
+  if (!hasServer) return;
+  // A stream that already captures the ledger's subjects makes creating the bucket fail.
+  const jsm = await nc!.jetstreamManager();
+  await jsm.streams.delete(ledgerStream).catch(() => false);
+  await jsm.streams.add({ name: "ledger_blocker", subjects: [`$KV.${subjects.deliveryBucket}.>`] });
+  try {
+    const name = "unledgered";
+    await provisionCast(name);
+    await provisionConsumer(name, 1000);
+    await publishCasts(name, 0, 2);
+
+    const maxDeliver = 2;
+    const starts: number[] = [];
+    const completed: number[] = [];
+    for (let run = 0; run < maxDeliver + 1; run++) {
+      await runUntilCrash(name, 0, maxDeliver, starts, completed);
+    }
+
+    const { log, lines } = recordingLogger();
+    const mailbox = new Mailbox(roomy, quiet);
+    const reader = await startReader(
+      name,
+      mailbox,
+      serialCasts(mailbox, (n) => {
+        starts.push(n);
+        completed.push(n);
+      }),
+      { log, maxDeliver },
+    );
+    await until(() => completed.length === 2, 10_000);
+    await reader.stop();
+
+    expect(count(starts, 0)).toBe(maxDeliver + 2); // well past max_deliver, and still run
+    expect([...completed].sort()).toEqual([0, 1]);
+    expect(mailbox.snapshot().poison_total).toBeUndefined();
+    expect(lines.filter((l) => l.level === "error")).toEqual([]);
+    expect(lines.filter((l) => l.level === "warn").map((l) => l.msg)).toEqual([
+      "delivery ledger unavailable: durable casts are never given up as poison",
+    ]);
+    expect(await streamMessages(name)).toBe(0);
+  } finally {
+    await jsm.streams.delete("ledger_blocker");
+  }
+}, 30_000);
+
+test("a ledger that stops answering lets every cast run, with one warning per episode", async () => {
+  if (!hasServer) return;
+  const { log, lines } = recordingLogger();
+  const ledger = await openDeliveryLedger(nc!, app, "flaky", 2, log);
+  const redelivery = (streamSequence: number): Pick<JsMsg, "info"> => ({
+    info: { deliveryCount: 3, streamSequence } as DeliveryInfo,
+  });
+  const warnings = () => lines.filter((l) => l.level === "warn").map((l) => l.msg);
+  const unreachable = "delivery ledger unreachable: redelivered durable casts run without counting their handler starts";
+
+  // While the ledger answers, it counts: the second start of a redelivered cast is its last.
+  expect((await ledger.begin(redelivery(1))).poison).toBe(false);
+  expect(await ledger.begin(redelivery(1))).toMatchObject({ poison: true, starts: 2 });
+  // A first delivery never reaches the KV.
+  expect((await ledger.begin({ info: { deliveryCount: 1, streamSequence: 1 } as DeliveryInfo })).poison).toBe(false);
+
+  // The bucket goes away: every cast runs uncounted, and only the first failure warns.
+  const jsm = await nc!.jetstreamManager();
+  await jsm.streams.delete(ledgerStream);
+  for (const seq of [1, 2, 3]) expect((await ledger.begin(redelivery(seq))).poison).toBe(false);
+  expect(warnings()).toEqual([unreachable]);
+
+  // It comes back: counting resumes and the episode is over, so the next failure warns again.
+  await nc!.jetstream().views.kv(subjects.deliveryBucket, { history: 1 });
+  expect((await ledger.begin(redelivery(4))).poison).toBe(false);
+  expect(await ledgerValue(ledgerKey("flaky", 4))).toBe("1");
+  await jsm.streams.delete(ledgerStream);
+  expect((await ledger.begin(redelivery(4))).poison).toBe(false);
+  expect(warnings()).toEqual([unreachable, unreachable]);
+  expect(lines.filter((l) => l.level === "error")).toEqual([]);
+});
+
+test("a ledger entry that is not a count, or a deleted one, reads as no start", async () => {
+  if (!hasServer) return;
+  const { log, lines } = recordingLogger();
+  const ledger = await openDeliveryLedger(nc!, app, "garbled", 2, log);
+  const kv = await nc!.jetstream().views.kv(subjects.deliveryBucket);
+  await kv.put(ledgerKey("garbled", 1), "three");
+
+  const attempt = await ledger.begin({ info: { deliveryCount: 2, streamSequence: 1 } as DeliveryInfo });
+  expect(attempt.poison).toBe(false); // read as 0, so this start is the first counted
+  expect(await ledgerValue(ledgerKey("garbled", 1))).toBe("1");
+  expect(lines.filter((l) => l.level === "warn").map((l) => l.msg)).toEqual(["ignoring a delivery ledger entry that is not a count"]);
+  await attempt.end();
+  expect(await ledgerValue(ledgerKey("garbled", 1))).toBeUndefined();
+
+  // A deleted entry (a delete marker) reads as no start too, and is no reason for a warning.
+  expect((await ledger.begin({ info: { deliveryCount: 3, streamSequence: 1 } as DeliveryInfo })).poison).toBe(false);
+  expect(await ledgerValue(ledgerKey("garbled", 1))).toBe("1");
+  expect(lines.filter((l) => l.level === "warn")).toHaveLength(1);
+});

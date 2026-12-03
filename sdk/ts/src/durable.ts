@@ -9,6 +9,7 @@
 import { AckPolicy, DeliverPolicy, millis, nanos, type Consumer, type ConsumerMessages, type JsMsg, type NatsConnection } from "nats";
 import { decode, type Envelope } from "./envelope";
 import { subjects } from "./subjects";
+import { maxDeliverFromEnv, openDeliveryLedger } from "./deliveries";
 import type { Logger } from "./log";
 import type { Mailbox, Slot } from "./mailbox";
 
@@ -43,6 +44,10 @@ export type DurableCastHandler = (e: Envelope, slot: Slot, ackDurable: () => Pro
 //     taken, so mailbox_depth counts the whole batch.
 //   - The casts are handed to onCast one at a time in delivery order, each acknowledged after its
 //     handler, exactly as before.
+//   - When a redelivered cast's turn comes, the delivery ledger (deliveries.ts) counts the start of
+//     its handler, and a cast whose handler has already started maxDeliver times without finishing
+//     (it kept ending the process) is given up as poison instead: terminated, logged, counted in
+//     poison_total, its handler not run. maxDeliver comes from AETHER_MAX_DELIVER by default.
 //   - Every cast taken and not yet acknowledged, waiting or in its handler, is reported to the
 //     server as in progress every AckWait/3, so no cast this process holds is redelivered however
 //     long the handlers before it take.
@@ -61,8 +66,10 @@ export async function consumeDurableCast(
   mailbox: Mailbox,
   log: Logger,
   onCast: DurableCastHandler,
+  maxDeliver: number = maxDeliverFromEnv(),
 ): Promise<void> {
   const consumer = await attachConsumer(nc, app, name);
+  const ledger = await openDeliveryLedger(nc, app, name, maxDeliver, log);
   const taken = new TakenCasts(mailbox, log, await ackWaitMs(consumer, log));
   const stopping = () => mailbox.closed || nc.isClosed();
 
@@ -105,7 +112,8 @@ export async function consumeDurableCast(
     }
   };
 
-  // handle runs one cast and only then acknowledges it (at-least-once, in delivery order).
+  // handle runs one cast and only then acknowledges it (at-least-once, in delivery order), unless
+  // the ledger finds it poison.
   const handle = async ({ msg, slot }: TakenCast): Promise<void> => {
     let e: Envelope;
     try {
@@ -117,8 +125,16 @@ export async function consumeDurableCast(
       acknowledge(msg);
       return;
     }
+    const attempt = await ledger.begin(msg);
+    if (attempt.poison) {
+      await giveUp(msg, e, slot, attempt.starts, attempt.end);
+      return;
+    }
     try {
+      // An escalating handler ends the attempt before its synchronous acknowledgement: the process
+      // exits right after it.
       await onCast(e, slot, async () => {
+        await attempt.end();
         await msg.ackAck();
       });
     } catch (err) {
@@ -126,6 +142,32 @@ export async function consumeDurableCast(
       log.error("handling a durable cast failed outside its handler", { op: e.op, trace: e.trace, err: String(err) });
     }
     acknowledge(msg);
+    await attempt.end();
+  };
+
+  // giveUp ends a poison cast unhandled: terminated (on a WorkQueue stream, removed), its ledger key
+  // deleted, counted and logged. Should the termination itself fail (the connection is gone), the
+  // key stays, so the cast is given up at once when it comes back.
+  const giveUp = async (msg: JsMsg, e: Envelope, slot: Slot, starts: number, end: () => Promise<void>): Promise<void> => {
+    try {
+      msg.term();
+    } catch (err) {
+      log.warn("terminating a poison durable cast failed; the server will deliver it again", { seq: msg.seq, err: String(err) });
+      mailbox.release(slot);
+      taken.settle(msg);
+      return;
+    }
+    await end();
+    mailbox.poisoned();
+    mailbox.release(slot);
+    taken.settle(msg);
+    log.error(`durable cast given up as poison after ${starts} handler starts (max_deliver ${ledger.maxDeliver})`, {
+      op: e.op ?? "",
+      id: e.id ?? "",
+      trace: e.trace ?? "",
+      stream_seq: msg.info.streamSequence,
+      deliveries: msg.info.deliveryCount,
+    });
   };
 
   const acknowledge = (msg: JsMsg): void => {
