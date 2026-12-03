@@ -804,8 +804,11 @@ func TestOperatorCannotCreateConsumers(t *testing.T) {
 	bus := startRoleBus(t)
 	const app, name, appBucket = "demo", "worker", "app_data"
 	mailbox, castSubject := wire.Stream(app, name), wire.Cast(app, name)
-	// A durable mailbox whose thrall has not created its consumer yet.
-	idleMailbox := wire.Stream(app, "idle")
+	// Durable mailboxes whose thralls have not created their consumers yet, one for each attempt to
+	// occupy one: the attempts run in parallel, and a WorkQueue stream takes a single unfiltered
+	// consumer, so with the deny removed the first consumer created would make the second attempt fail
+	// for that rather than for the permissions.
+	idleNamed, idleEphemeral := wire.Stream(app, "idle_named"), wire.Stream(app, "idle_ephemeral")
 
 	lord := bus.connect(bus.lordSeed)
 	ljs, err := lord.JetStream(nats.MaxWait(2 * time.Second))
@@ -824,7 +827,8 @@ func TestOperatorCannotCreateConsumers(t *testing.T) {
 	}
 	for _, cfg := range []*nats.StreamConfig{
 		{Name: mailbox, Subjects: []string{castSubject}, Retention: nats.WorkQueuePolicy},
-		{Name: idleMailbox, Subjects: []string{wire.Cast(app, "idle")}, Retention: nats.WorkQueuePolicy},
+		{Name: idleNamed, Subjects: []string{wire.Cast(app, "idle_named")}, Retention: nats.WorkQueuePolicy},
+		{Name: idleEphemeral, Subjects: []string{wire.Cast(app, "idle_ephemeral")}, Retention: nats.WorkQueuePolicy},
 	} {
 		if _, err := ljs.AddStream(cfg); err != nil {
 			t.Fatalf("lord AddStream %q: %v", cfg.Name, err)
@@ -938,10 +942,10 @@ func TestOperatorCannotCreateConsumers(t *testing.T) {
 		updateSubject += "." + lossy.FilterSubject
 	}
 	attempts = append(attempts,
-		attempt{"named pull consumer", "$JS.API.CONSUMER.CREATE." + idleMailbox + ".operator_pull",
-			createConsumer(idleMailbox, &nats.ConsumerConfig{Name: "operator_pull", AckPolicy: nats.AckExplicitPolicy})},
-		attempt{"legacy ephemeral consumer", "$JS.API.CONSUMER.CREATE." + idleMailbox,
-			createConsumer(idleMailbox, &nats.ConsumerConfig{AckPolicy: nats.AckExplicitPolicy})},
+		attempt{"named pull consumer", "$JS.API.CONSUMER.CREATE." + idleNamed + ".operator_pull",
+			createConsumer(idleNamed, &nats.ConsumerConfig{Name: "operator_pull", AckPolicy: nats.AckExplicitPolicy})},
+		attempt{"legacy ephemeral consumer", "$JS.API.CONSUMER.CREATE." + idleEphemeral,
+			createConsumer(idleEphemeral, &nats.ConsumerConfig{AckPolicy: nats.AckExplicitPolicy})},
 		attempt{"durable consumer update", updateSubject, func() error {
 			_, err := ojs.UpdateConsumer(mailbox, &lossy)
 			return err
@@ -965,17 +969,22 @@ func TestOperatorCannotCreateConsumers(t *testing.T) {
 			if err != nil {
 				t.Fatalf("operator open KV %q: %v", registry.Bucket, err)
 			}
-			// Bounded, so that a Keys the permissions let through cannot hang the test: its watcher
-			// waits for the end of the current values, which a concurrent wipe of the registry can
-			// leave it waiting for.
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
+			// Each call is bounded on its own, so that a Keys the permissions let through cannot hang
+			// the test (its watcher waits for the end of the current values, which a concurrent wipe of
+			// the registry can leave it waiting for), and the time one takes is not taken from the other.
+			bounded := func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 2*time.Second)
+			}
 			prefix := "$JS.API.CONSUMER.CREATE.KV_" + registry.Bucket + "."
 			denied.expectUnder(t, "operator registry Keys", prefix, func() error {
+				ctx, cancel := bounded()
+				defer cancel()
 				_, err := okv.Keys(nats.Context(ctx))
 				return err
 			})
 			denied.expectUnder(t, "operator registry WatchAll", prefix, func() error {
+				ctx, cancel := bounded()
+				defer cancel()
 				watcher, err := okv.WatchAll(nats.Context(ctx))
 				if err == nil {
 					_ = watcher.Stop()
@@ -1001,7 +1010,7 @@ func TestOperatorCannotCreateConsumers(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(listed, registryKeys) {
 		t.Errorf("registry after the operator's attempts lists %v (err %v), want %v", listed, err, registryKeys)
 	}
-	for stream, want := range map[string][]string{appStream: nil, idleMailbox: nil, mailbox: {name}} {
+	for stream, want := range map[string][]string{appStream: nil, idleNamed: nil, idleEphemeral: nil, mailbox: {name}} {
 		var consumers []string
 		for consumer := range ljs.ConsumerNames(stream) {
 			consumers = append(consumers, consumer)
@@ -1014,6 +1023,51 @@ func TestOperatorCannotCreateConsumers(t *testing.T) {
 		t.Errorf("thrall's consumer after the operator's attempts: %v", err)
 	} else if !reflect.DeepEqual(ci.Config, consumerBefore.Config) {
 		t.Errorf("thrall's consumer config changed:\n got %+v\nwant %+v", ci.Config, consumerBefore.Config)
+	}
+}
+
+// TestOperatorCannotSnapshotStreams proves an operator cannot snapshot a stream. The server streams
+// a snapshot's chunks through its internal client to the deliver subject named in the body of the
+// request, outside the operator's publish permissions, so a snapshot of the registry delivered onto
+// LordCtl would land where the operator may not publish. The request is refused on its exact subject,
+// and the lord, listening on LordCtl, receives nothing.
+func TestOperatorCannotSnapshotStreams(t *testing.T) {
+	bus := startRoleBus(t)
+
+	lord := bus.connect(bus.lordSeed)
+	lordRegistry, err := registry.Open(lord)
+	if err != nil {
+		t.Fatalf("lord registry: %v", err)
+	}
+	if err := lordRegistry.Set("a", registry.Entry{Status: "ready"}); err != nil {
+		t.Fatalf("lord registry set %q: %v", "a", err)
+	}
+	// The snapshot is delivered only while its deliver subject has interest, which the lord gives it.
+	lordCtl, err := lord.SubscribeSync(wire.LordCtl())
+	if err != nil {
+		t.Fatalf("lord subscribe %q: %v", wire.LordCtl(), err)
+	}
+	if err := lord.Flush(); err != nil {
+		t.Fatalf("lord flush: %v", err)
+	}
+
+	operator, denied := bus.connectRecording(bus.operatorSeed)
+	// The JSON body of a snapshot request, which nats.go has no call for.
+	body, err := json.Marshal(struct {
+		DeliverSubject string `json:"deliver_subject"`
+		ChunkSize      int    `json:"chunk_size"`
+	}{DeliverSubject: wire.LordCtl(), ChunkSize: 1024})
+	if err != nil {
+		t.Fatalf("encode snapshot request: %v", err)
+	}
+	subject := "$JS.API.STREAM.SNAPSHOT.KV_" + registry.Bucket
+	denied.expect(t, "operator snapshot of the registry", subject, func() error {
+		_, err := operator.Request(subject, body, 500*time.Millisecond)
+		return err
+	})
+
+	if msg, err := lordCtl.NextMsg(300 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+		t.Errorf("lord received %q on %q from the operator's snapshot (err %v), want nothing", msgData(msg), wire.LordCtl(), err)
 	}
 }
 
