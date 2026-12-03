@@ -163,6 +163,20 @@ func (d *deniedPublishes) count(subject string) int {
 	return d.subjects[subject]
 }
 
+// countUnder returns how many publishes to a subject starting with prefix the server has refused
+// so far.
+func (d *deniedPublishes) countUnder(prefix string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := 0
+	for subject, count := range d.subjects {
+		if strings.HasPrefix(subject, prefix) {
+			n += count
+		}
+	}
+	return n
+}
+
 // all returns a copy of every refused subject with its count.
 func (d *deniedPublishes) all() map[string]int {
 	d.mu.Lock()
@@ -175,12 +189,27 @@ func (d *deniedPublishes) all() map[string]int {
 // has returned (a denied request has waited out its MaxWait by then), so it is awaited briefly.
 func (d *deniedPublishes) expect(t *testing.T, op, subject string, attempt func() error) {
 	t.Helper()
-	before := d.count(subject)
+	d.await(t, op, strconv.Quote(subject), func() int { return d.count(subject) }, attempt)
+}
+
+// expectUnder is expect for a request whose subject is known only up to a prefix ahead of the
+// attempt, as when the client library names it after a name it generates (the ordered consumer
+// behind a KV Watch). Attempts under the same prefix must not run concurrently, or one could be
+// credited with the other's violation.
+func (d *deniedPublishes) expectUnder(t *testing.T, op, prefix string, attempt func() error) {
+	t.Helper()
+	d.await(t, op, "a subject under "+strconv.Quote(prefix), func() int { return d.countUnder(prefix) }, attempt)
+}
+
+// await runs attempt and waits briefly for count to rise, failing the test if it does not.
+func (d *deniedPublishes) await(t *testing.T, op, what string, count func() int, attempt func() error) {
+	t.Helper()
+	before := count()
 	err := attempt()
 	deadline := time.Now().Add(2 * time.Second)
-	for d.count(subject) == before {
+	for count() == before {
 		if time.Now().After(deadline) {
-			t.Errorf("%s: no permission violation on %q (attempt returned %v), so the permissions did not refuse it", op, subject, err)
+			t.Errorf("%s: no permission violation on %s (attempt returned %v), so the permissions did not refuse it", op, what, err)
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -760,16 +789,240 @@ func TestOperatorCannotWriteEventLog(t *testing.T) {
 	}
 }
 
-// TestOperatorObservesRuntime proves the operator keeps what it is for under the deny list: it
-// lists and reads the registry, watches it and sees the lord's update, reads stream info, and casts
-// to a thrall. KV Keys and Watch run over an ordered consumer, which acknowledges nothing (AckNone;
-// its flow control replies go to $JS.FC.>), so nothing the operator does here touches $JS.ACK.>.
-//
-// One cost of the consumer draining deny shows here: nats.go deletes the ordered consumer when
-// Keys or a Watch stops, that delete is refused, and the stop waits out the JetStream MaxWait
-// before it returns (the server removes the consumer once it is inactive). Keys therefore takes
-// MaxWait longer than it would; registry.List uses the default of 5s. The test keeps MaxWait short
-// and checks that the delete of the registry's own ordered consumers is the only refusal.
+// TestOperatorCannotCreateConsumers proves an operator can neither create nor update a consumer. A
+// push consumer is delivered by the server's internal client to the deliver subject named in the
+// body of the create request, outside the operator's publish permissions, so creating one would let
+// the operator deliver a message it stored in an application's KV bucket (which it may write) onto
+// any subject. Three such attacks are driven as they would have worked: a spawn envelope onto LordCtl
+// (the lord would run its command), a rollup into the registry bucket (it would wipe the bucket) and
+// a forged lifecycle event. A pull consumer of its own, named or legacy ephemeral, which could occupy
+// a mailbox's work queue, and an update of a durable thrall's consumer are refused too. So are KV Keys
+// and Watch, which nats.go runs over an ordered consumer: the known limit of the deny, an operator
+// tool that needs them runs with the lord identity. Each refusal is proved by the violation on its
+// subject, and the lord finds nothing delivered and every consumer as it was.
+func TestOperatorCannotCreateConsumers(t *testing.T) {
+	bus := startRoleBus(t)
+	const app, name, appBucket = "demo", "worker", "app_data"
+	mailbox, castSubject := wire.Stream(app, name), wire.Cast(app, name)
+	// A durable mailbox whose thrall has not created its consumer yet.
+	idleMailbox := wire.Stream(app, "idle")
+
+	lord := bus.connect(bus.lordSeed)
+	ljs, err := lord.JetStream(nats.MaxWait(2 * time.Second))
+	if err != nil {
+		t.Fatalf("lord JetStream: %v", err)
+	}
+	lordRegistry, err := registry.Open(lord)
+	if err != nil {
+		t.Fatalf("lord registry: %v", err)
+	}
+	registryKeys := []string{"a", "b"}
+	for _, key := range registryKeys {
+		if err := lordRegistry.Set(key, registry.Entry{Status: "ready"}); err != nil {
+			t.Fatalf("lord registry set %q: %v", key, err)
+		}
+	}
+	for _, cfg := range []*nats.StreamConfig{
+		{Name: mailbox, Subjects: []string{castSubject}, Retention: nats.WorkQueuePolicy},
+		{Name: idleMailbox, Subjects: []string{wire.Cast(app, "idle")}, Retention: nats.WorkQueuePolicy},
+	} {
+		if _, err := ljs.AddStream(cfg); err != nil {
+			t.Fatalf("lord AddStream %q: %v", cfg.Name, err)
+		}
+	}
+	lordCtl, err := lord.SubscribeSync(wire.LordCtl())
+	if err != nil {
+		t.Fatalf("lord subscribe %q: %v", wire.LordCtl(), err)
+	}
+	events, err := lord.SubscribeSync(wire.Events)
+	if err != nil {
+		t.Fatalf("lord subscribe %q: %v", wire.Events, err)
+	}
+	if err := lord.Flush(); err != nil {
+		t.Fatalf("lord flush: %v", err)
+	}
+
+	// The thrall keeps an application bucket of its own, and its durable pull consumer, created as the
+	// Go SDK does (consumeDurableCast).
+	thrall := bus.connect(bus.thrallSeed)
+	tjs, err := thrall.JetStream(nats.MaxWait(2 * time.Second))
+	if err != nil {
+		t.Fatalf("thrall JetStream: %v", err)
+	}
+	if _, err := tjs.CreateKeyValue(&nats.KeyValueConfig{Bucket: appBucket}); err != nil {
+		t.Fatalf("thrall create KV %q: %v", appBucket, err)
+	}
+	if _, err := tjs.PullSubscribe(castSubject, name, nats.BindStream(mailbox), nats.DeliverAll(),
+		nats.AckWait(30*time.Second), nats.MaxAckPending(512)); err != nil {
+		t.Fatalf("thrall durable consumer: %v", err)
+	}
+	consumerBefore, err := ljs.ConsumerInfo(mailbox, name)
+	if err != nil {
+		t.Fatalf("lord ConsumerInfo: %v", err)
+	}
+
+	operator, denied := bus.connectRecording(bus.operatorSeed)
+	ojs, err := operator.JetStream(nats.MaxWait(500 * time.Millisecond))
+	if err != nil {
+		t.Fatalf("operator JetStream: %v", err)
+	}
+
+	// The operator stores what its push consumers would deliver in the application bucket, each under
+	// a key of its own for one consumer to filter. The rollup goes first: stored in the application
+	// bucket it would wipe that bucket too, and so the messages stored after it.
+	spawnSpec, err := json.Marshal(wire.SpawnSpec{Name: "evil", Cmd: "touch /tmp/aether-operator-spawned"})
+	if err != nil {
+		t.Fatalf("encode spawn spec: %v", err)
+	}
+	spawn, err := json.Marshal(wire.Envelope{V: 1, Kind: wire.KindCtl, Op: wire.OpSpawn, Payload: spawnSpec})
+	if err != nil {
+		t.Fatalf("encode spawn envelope: %v", err)
+	}
+	appKey := func(key string) string { return "$KV." + appBucket + "." + key }
+	rollup := nats.NewMsg(appKey("wipe"))
+	rollup.Header.Set("Nats-Rollup", "all")
+	rollup.Data = []byte("WIPE")
+	for _, msg := range []*nats.Msg{
+		rollup,
+		{Subject: appKey("spawn"), Data: spawn},
+		{Subject: appKey("event"), Data: []byte(`{"v":1,"kind":"event","event":"down","name":"a","pid":1}`)},
+	} {
+		// A JetStream publish returns once the stream has stored the message.
+		if _, err := ojs.PublishMsg(msg); err != nil {
+			t.Fatalf("operator publish %q: %v", msg.Subject, err)
+		}
+	}
+	if si, err := ljs.StreamInfo("KV_" + appBucket); err != nil || si.State.Msgs != 3 {
+		t.Fatalf("application bucket holds %v messages (err %v), want the operator's 3", storedMsgs(si), err)
+	}
+	// A push consumer delivers only while its deliver subject has interest. The lord listens on LordCtl
+	// and the events itself; for the registry, the operator subscribes to its own deliver subject.
+	wipeSubject := "$KV." + registry.Bucket + ".wipe"
+	if _, err := operator.SubscribeSync(wipeSubject); err != nil {
+		t.Fatalf("operator subscribe %q: %v", wipeSubject, err)
+	}
+	if err := operator.Flush(); err != nil {
+		t.Fatalf("operator flush: %v", err)
+	}
+
+	type attempt struct {
+		op, subject string
+		do          func() error
+	}
+	createConsumer := func(stream string, cfg *nats.ConsumerConfig) func() error {
+		return func() error {
+			_, err := ojs.AddConsumer(stream, cfg)
+			return err
+		}
+	}
+	appStream := "KV_" + appBucket
+	attempts := []attempt{}
+	for _, push := range []struct{ key, deliver string }{
+		{"spawn", wire.LordCtl()},
+		{"wipe", wipeSubject},
+		{"event", wire.Events},
+	} {
+		consumer := "evil_" + push.key
+		attempts = append(attempts, attempt{
+			"push consumer onto " + push.deliver,
+			"$JS.API.CONSUMER.CREATE." + appStream + "." + consumer + "." + appKey(push.key),
+			createConsumer(appStream, &nats.ConsumerConfig{Name: consumer, DeliverSubject: push.deliver,
+				FilterSubject: appKey(push.key), AckPolicy: nats.AckNonePolicy}),
+		})
+	}
+	// nats.go names a durable's filter subject in the create (and update) subject.
+	lossy := consumerBefore.Config
+	lossy.MaxDeliver, lossy.AckWait = 1, time.Second
+	updateSubject := "$JS.API.CONSUMER.CREATE." + mailbox + "." + name
+	if lossy.FilterSubject != "" {
+		updateSubject += "." + lossy.FilterSubject
+	}
+	attempts = append(attempts,
+		attempt{"named pull consumer", "$JS.API.CONSUMER.CREATE." + idleMailbox + ".operator_pull",
+			createConsumer(idleMailbox, &nats.ConsumerConfig{Name: "operator_pull", AckPolicy: nats.AckExplicitPolicy})},
+		attempt{"legacy ephemeral consumer", "$JS.API.CONSUMER.CREATE." + idleMailbox,
+			createConsumer(idleMailbox, &nats.ConsumerConfig{AckPolicy: nats.AckExplicitPolicy})},
+		attempt{"durable consumer update", updateSubject, func() error {
+			_, err := ojs.UpdateConsumer(mailbox, &lossy)
+			return err
+		}},
+	)
+
+	// The attempts are independent, so they run in parallel and the denied requests wait out their
+	// MaxWait together.
+	t.Run("operator attempts", func(t *testing.T) {
+		for _, a := range attempts {
+			t.Run(a.op, func(t *testing.T) {
+				t.Parallel()
+				denied.expect(t, "operator "+a.op, a.subject, a.do)
+			})
+		}
+		// Keys and Watch name their consumer after a generated name, so their violations are matched
+		// by the registry stream's prefix, one after the other.
+		t.Run("registry keys and watch", func(t *testing.T) {
+			t.Parallel()
+			okv, err := ojs.KeyValue(registry.Bucket)
+			if err != nil {
+				t.Fatalf("operator open KV %q: %v", registry.Bucket, err)
+			}
+			// Bounded, so that a Keys the permissions let through cannot hang the test: its watcher
+			// waits for the end of the current values, which a concurrent wipe of the registry can
+			// leave it waiting for.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			prefix := "$JS.API.CONSUMER.CREATE.KV_" + registry.Bucket + "."
+			denied.expectUnder(t, "operator registry Keys", prefix, func() error {
+				_, err := okv.Keys(nats.Context(ctx))
+				return err
+			})
+			denied.expectUnder(t, "operator registry WatchAll", prefix, func() error {
+				watcher, err := okv.WatchAll(nats.Context(ctx))
+				if err == nil {
+					_ = watcher.Stop()
+				}
+				return err
+			})
+		})
+	})
+
+	// Nothing reached the lord, the registry keeps its entries, and the only consumer is the thrall's,
+	// with the configuration it was created with.
+	if msg, err := lordCtl.NextMsg(300 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+		t.Errorf("lord received %q on %q from the operator's consumer (err %v), want nothing", msgData(msg), wire.LordCtl(), err)
+	}
+	if msg, err := events.NextMsg(100 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+		t.Errorf("lord received %q on %q from the operator's consumer (err %v), want nothing", msgData(msg), wire.Events, err)
+	}
+	var listed []string
+	list, err := lordRegistry.List()
+	for _, e := range list {
+		listed = append(listed, e.Name)
+	}
+	if err != nil || !reflect.DeepEqual(listed, registryKeys) {
+		t.Errorf("registry after the operator's attempts lists %v (err %v), want %v", listed, err, registryKeys)
+	}
+	for stream, want := range map[string][]string{appStream: nil, idleMailbox: nil, mailbox: {name}} {
+		var consumers []string
+		for consumer := range ljs.ConsumerNames(stream) {
+			consumers = append(consumers, consumer)
+		}
+		if !reflect.DeepEqual(consumers, want) {
+			t.Errorf("consumers of %q after the operator's attempts = %v, want %v", stream, consumers, want)
+		}
+	}
+	if ci, err := ljs.ConsumerInfo(mailbox, name); err != nil {
+		t.Errorf("thrall's consumer after the operator's attempts: %v", err)
+	} else if !reflect.DeepEqual(ci.Config, consumerBefore.Config) {
+		t.Errorf("thrall's consumer config changed:\n got %+v\nwant %+v", ci.Config, consumerBefore.Config)
+	}
+}
+
+// TestOperatorObservesRuntime proves the operator keeps what it is for under the deny list, and that
+// the server refuses it nothing while it does: it reads a registry entry and stream info, lists the
+// registry as aether ps does, and casts to a thrall. The listing reads the keys from the subjects the
+// bucket's stream holds, with no consumer, so it is neither refused nor held up by a refused request
+// waiting out its MaxWait. KV Keys and Watch are not among what the operator does: nats.go runs them
+// over a consumer, which the operator may not create (see TestOperatorCannotCreateConsumers).
 func TestOperatorObservesRuntime(t *testing.T) {
 	bus := startRoleBus(t)
 	const app, name = "demo", "worker"
@@ -779,59 +1032,12 @@ func TestOperatorObservesRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lord registry: %v", err)
 	}
-	for _, thrall := range []string{"a", "b"} {
+	for _, thrall := range []string{"a", "b", "c"} {
 		if err := lordRegistry.Set(thrall, registry.Entry{Status: "ready"}); err != nil {
 			t.Fatalf("lord registry set %q: %v", thrall, err)
 		}
 	}
-
-	operator, denied := bus.connectRecording(bus.operatorSeed)
-	ojs, err := operator.JetStream(nats.MaxWait(300 * time.Millisecond))
-	if err != nil {
-		t.Fatalf("operator JetStream: %v", err)
-	}
-	okv, err := ojs.KeyValue(registry.Bucket)
-	if err != nil {
-		t.Fatalf("operator open KV %q: %v", registry.Bucket, err)
-	}
-	if keys, err := okv.Keys(); err != nil || !reflect.DeepEqual(keys, []string{"a", "b"}) {
-		t.Errorf("operator registry Keys = %v (err %v), want [a b]", keys, err)
-	}
-	if e, err := okv.Get("a"); err != nil || !strings.Contains(string(e.Value()), `"status":"ready"`) {
-		t.Errorf("operator registry Get %q = %s (err %v), want the ready entry", "a", entryValue(e), err)
-	}
-
-	watcher, err := okv.WatchAll()
-	if err != nil {
-		t.Fatalf("operator watch: %v", err)
-	}
-	nextUpdate := func() nats.KeyValueEntry {
-		t.Helper()
-		select {
-		case e := <-watcher.Updates():
-			return e
-		case <-time.After(2 * time.Second):
-			t.Fatal("operator watch: no update within 2s")
-			return nil
-		}
-	}
-	// The current values come first, then nil marks the end of them.
-	for e := nextUpdate(); e != nil; e = nextUpdate() {
-	}
-	if err := lordRegistry.Set("c", registry.Entry{Status: "starting"}); err != nil {
-		t.Fatalf("lord registry set %q: %v", "c", err)
-	}
-	if e := nextUpdate(); e == nil || e.Key() != "c" {
-		t.Errorf("operator watch update = %v, want key c", e)
-	}
-	_ = watcher.Stop() // fails once its consumer delete times out, see above
-
-	if _, err := ojs.StreamInfo("KV_" + registry.Bucket); err != nil {
-		t.Errorf("operator StreamInfo: %v", err)
-	}
-
-	// aether ps lists the registry without a consumer, so the operator's listing is neither refused
-	// nor held up by a refused consumer delete, and a thrall whose key was deleted is not listed.
+	// A thrall whose key was deleted is not listed.
 	ljs, err := lord.JetStream()
 	if err != nil {
 		t.Fatalf("lord JetStream: %v", err)
@@ -843,11 +1049,27 @@ func TestOperatorObservesRuntime(t *testing.T) {
 	if err := lordKV.Delete("c"); err != nil {
 		t.Fatalf("lord registry delete %q: %v", "c", err)
 	}
+
+	operator, denied := bus.connectRecording(bus.operatorSeed)
+	ojs, err := operator.JetStream(nats.MaxWait(300 * time.Millisecond))
+	if err != nil {
+		t.Fatalf("operator JetStream: %v", err)
+	}
+	okv, err := ojs.KeyValue(registry.Bucket)
+	if err != nil {
+		t.Fatalf("operator open KV %q: %v", registry.Bucket, err)
+	}
+	if e, err := okv.Get("a"); err != nil || !strings.Contains(string(e.Value()), `"status":"ready"`) {
+		t.Errorf("operator registry Get %q = %s (err %v), want the ready entry", "a", entryValue(e), err)
+	}
+	if _, err := ojs.StreamInfo("KV_" + registry.Bucket); err != nil {
+		t.Errorf("operator StreamInfo: %v", err)
+	}
+
 	operatorRegistry, err := registry.Open(operator)
 	if err != nil {
 		t.Fatalf("operator registry: %v", err)
 	}
-	refusedBefore := len(denied.all())
 	started := time.Now()
 	list, err := operatorRegistry.List()
 	if took := time.Since(started); took > time.Second {
@@ -859,9 +1081,6 @@ func TestOperatorObservesRuntime(t *testing.T) {
 	}
 	if err != nil || !reflect.DeepEqual(listed, []string{"a", "b"}) {
 		t.Errorf("operator registry List = %v (err %v), want [a b]", listed, err)
-	}
-	if refusedAfter := len(denied.all()); refusedAfter != refusedBefore {
-		t.Errorf("operator registry List caused %d newly refused subjects, want none", refusedAfter-refusedBefore)
 	}
 
 	thrall := bus.connect(bus.thrallSeed)
@@ -879,18 +1098,14 @@ func TestOperatorObservesRuntime(t *testing.T) {
 		t.Errorf("thrall did not receive the operator's cast: %v", err)
 	}
 
-	// Keys and the Watch each tried to delete their ordered consumer; nothing else was refused.
-	orderedConsumerDelete := "$JS.API.CONSUMER.DELETE.KV_" + registry.Bucket + "."
-	refusedDeletes := 0
-	for subject, n := range denied.all() {
-		if !strings.HasPrefix(subject, orderedConsumerDelete) {
-			t.Errorf("the server refused the operator a publish to %q while it only observed and cast", subject)
-			continue
-		}
-		refusedDeletes += n
-	}
-	if refusedDeletes != 2 {
-		t.Errorf("refused deletes of the registry's ordered consumers = %d, want 2 (Keys and Watch)", refusedDeletes)
+	// A violation reaches the error handler asynchronously, in the order the server reported them.
+	// One publish the operator is known to be refused closes the observation: once its violation has
+	// arrived, any the operator caused before it has too, and it must be the only one.
+	denied.expect(t, "operator publish to LordCtl", wire.LordCtl(), func() error {
+		return publishAndFlush(operator, &nats.Msg{Subject: wire.LordCtl(), Data: []byte("x")})
+	})
+	if refused, want := denied.all(), map[string]int{wire.LordCtl(): 1}; !reflect.DeepEqual(refused, want) {
+		t.Errorf("the server refused the operator %v while it only observed and cast, want only the closing %v", refused, want)
 	}
 }
 

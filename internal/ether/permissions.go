@@ -17,9 +17,9 @@ import (
 // mailbox, registry and fencing depend on, and would silently break them the moment one was missed.
 // The deny lists are not small, though. Keeping the operator away from runtime state takes more than
 // the write subjects of that state: JetStream acts on a client's behalf through its own internal
-// client, which publish permissions do not reach (a stream republishes, a consumer hands out and
-// removes messages), so the API calls that set such an action up are denied as well. Each group below
-// says what it closes and why.
+// client, which publish permissions do not reach (a stream republishes, a push consumer delivers, a
+// consumer hands out and removes messages), so the API calls that set such an action up are denied
+// as well. Each group below says what it closes and why.
 //
 // Boundary this enforces: lord vs thrall vs operator. It does NOT isolate one thrall from another -
 // a single shared thrall identity cannot be scoped per thrall name, so name-scoped channels
@@ -63,29 +63,35 @@ func rolePermissions(role Role) *natsserver.Permissions {
 		"$JS.API.STREAM.UPDATE.*",
 		"$JS.API.STREAM.MSG.DELETE.*",
 	}
-	// Consumer draining: taking casts out of a durable thrall's mailbox. A durable thrall reads its
-	// WorkQueue mailbox through a durable pull consumer named after it, and a client that binds to
-	// that consumer and fetches and acknowledges from it removes the casts before the thrall ever
-	// sees them; one that deletes the consumer leaves the thrall fetching from nothing. Denied:
-	// fetching from a pull consumer, acknowledging any delivered message (which also covers a nak or
-	// a term of the casts a thrall holds), deleting a consumer, and the legacy durable create.
+	// Consumer access: creating, updating, fetching from, acknowledging on or deleting a consumer.
 	//
-	// Known limit: $JS.API.CONSUMER.CREATE.> stays open. The KV Keys and Watch the operator reads
-	// the registry with (aether ps) create a named ordered consumer through
-	// $JS.API.CONSUMER.CREATE.<stream>.<name>.<filter> (nats.go v1.37), and a durable consumer is
-	// updated through that same subject. An operator can therefore still reconfigure a thrall's
-	// consumer (its ack wait or max deliver, for one) or, while a mailbox has no consumer yet,
-	// occupy its work queue with one of its own; it cannot take a cast out of the mailbox.
+	// A durable thrall reads its WorkQueue mailbox through a durable pull consumer named after it, and
+	// a client that binds to that consumer and fetches and acknowledges from it removes the casts
+	// before the thrall ever sees them; one that deletes the consumer leaves the thrall fetching from
+	// nothing, and one that updates it (a durable is updated through its create subject) can lower its
+	// max deliver or ack wait. A client that creates a consumer of its own can occupy a mailbox's work
+	// queue before the thrall's consumer exists.
 	//
-	// Cost: nats.go deletes the ordered consumer behind a KV Keys or Watch when it stops. For the
-	// operator that delete is refused, so the stop waits out the JetStream MaxWait before it returns,
-	// and the server removes the consumer once it has been inactive for its threshold. aether ps does
-	// not pay this: registry.List reads the keys from the subjects the bucket's stream holds.
-	consumerDraining := []string{
+	// A push consumer is the wider hole: the server delivers its messages through its own internal
+	// client, and the deliver subject travels in the body of the create request, so no publish
+	// permission applies to it. An operator that may create one can write a message into a bucket it
+	// may write (an application's KV) and have it delivered onto LordCtl (a spawn the lord runs),
+	// into a runtime KV bucket (a rollup header wipes the bucket) or onto the lifecycle events.
+	// Denying the create subject is the only place to stop it. $JS.API.CONSUMER.CREATE.> covers the
+	// legacy ephemeral create (<stream>), the named create (<stream>.<name>) and the filtered one
+	// (<stream>.<name>.<filter>); the legacy durable create has its own subject.
+	//
+	// Known limit: nats.go (v1.37) runs KV Keys and Watch over an ordered consumer it creates through
+	// $JS.API.CONSUMER.CREATE, so the operator has neither. The aether CLI needs no consumer
+	// (registry.List reads the keys from the subjects the bucket's stream holds, describe reads with a
+	// direct get, events and fleet subscribe); an operator tool that needs Keys or Watch runs with the
+	// lord identity.
+	consumerAccess := []string{
+		"$JS.API.CONSUMER.CREATE.>",
+		"$JS.API.CONSUMER.DURABLE.CREATE.*.*",
 		"$JS.API.CONSUMER.MSG.NEXT.*.*",
 		"$JS.ACK.>",
 		"$JS.API.CONSUMER.DELETE.*.*",
-		"$JS.API.CONSUMER.DURABLE.CREATE.*.*",
 	}
 	// Event log writes: an event appended to a thrall's event log is replayed into its state on the
 	// next init, and in a log bounded by count or size every append evicts the oldest event. Only the
@@ -106,9 +112,9 @@ func rolePermissions(role Role) *natsserver.Permissions {
 	case RoleOperator:
 		// An operator calls/casts and observes. It must not drive supervision (LordCtl, per-thrall
 		// ctl), pose as a thrall (heartbeats), forge events, write any runtime KV or event log,
-		// administer streams, or drain a durable mailbox. The KV ban includes the delivery ledger,
-		// which a thrall writes and must keep writing: a forged attempt count there would have a
-		// durable thrall give a healthy cast up as poison.
+		// administer streams, or create, use or delete a consumer. The KV ban includes the delivery
+		// ledger, which a thrall writes and must keep writing: a forged attempt count there would have
+		// a durable thrall give a healthy cast up as poison.
 		deny := append([]string{
 			wire.LordCtl(), perThrallCtl, perThrallHb, wire.Events,
 			"$KV." + registry.Bucket + ".>",
@@ -116,7 +122,7 @@ func rolePermissions(role Role) *natsserver.Permissions {
 			eventLogWrites,
 		}, fencingKVWrites...)
 		deny = append(deny, streamAdmin...)
-		deny = append(deny, consumerDraining...)
+		deny = append(deny, consumerAccess...)
 		return &natsserver.Permissions{
 			Publish:   &natsserver.SubjectPermission{Allow: []string{">"}, Deny: deny},
 			Subscribe: &natsserver.SubjectPermission{Allow: []string{">"}},
