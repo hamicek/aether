@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -72,10 +74,30 @@ func runProbe() {
 			"call_panic": func(_ json.RawMessage, s int, _ *thrall.Ctx) (any, int, error) {
 				panic("call handler bug")
 			},
+			// mem answers the thrall's live heap: HeapAlloc right after a full collection, so the
+			// overload tests read what the process retains rather than garbage awaiting a GC.
+			"mem": func(_ json.RawMessage, s int, _ *thrall.Ctx) (any, int, error) { return liveHeap(), s, nil },
+			// hold keeps the mailbox's worker busy until the test says so, so everything sent meanwhile
+			// waits in the mailbox or is turned away. It announces itself on test.held.<name>, waits
+			// for test.release.<name> and answers the live heap as it was with the mailbox still full.
+			"hold": func(_ json.RawMessage, s int, ctx *thrall.Ctx) (any, int, error) {
+				heap, err := holdUntilReleased(ctx)
+				return heap, s, err
+			},
 		},
 		HandleCast: map[string]thrall.CastFn[int]{
 			"inc":   func(_ json.RawMessage, s int, _ *thrall.Ctx) (int, error) { return s + 1, nil },
 			"crash": func(_ json.RawMessage, s int, _ *thrall.Ctx) (int, error) { os.Exit(1); return s, nil },
+			// slow is a handler that takes its time: it sleeps for the payload's number of milliseconds,
+			// so a stream of them keeps the mailbox full.
+			"slow": func(p json.RawMessage, s int, _ *thrall.Ctx) (int, error) {
+				var ms int
+				if err := json.Unmarshal(p, &ms); err != nil {
+					return s, fmt.Errorf("slow: payload must be milliseconds: %w", err)
+				}
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+				return s, nil
+			},
 			// fail returns a plain (non-escalating) handler error: the thrall keeps running, so its
 			// last error is reported on the next heartbeat rather than as a dying breath.
 			"fail": func(_ json.RawMessage, s int, _ *thrall.Ctx) (int, error) {
@@ -110,6 +132,39 @@ func runProbe() {
 	if err := thrall.Start(def); err != nil {
 		os.Exit(2)
 	}
+}
+
+// liveHeap is the probe's live heap in bytes: HeapAlloc right after a forced collection.
+func liveHeap() uint64 {
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapAlloc
+}
+
+// holdReleaseTimeout bounds how long the hold op waits for the test to release it, so a test that
+// fails before releasing does not leave the probe blocked for good.
+const holdReleaseTimeout = time.Minute
+
+// holdUntilReleased is the hold op: it subscribes to its release subject before it announces that
+// it holds, so a release sent in answer to the announcement cannot be missed, then waits for it and
+// measures the live heap.
+func holdUntilReleased(ctx *thrall.Ctx) (uint64, error) {
+	release, err := ctx.NATS.SubscribeSync("test.release." + ctx.Name)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = release.Unsubscribe() }()
+	if err := ctx.NATS.Publish("test.held."+ctx.Name, nil); err != nil {
+		return 0, err
+	}
+	if err := ctx.NATS.Flush(); err != nil {
+		return 0, err
+	}
+	if _, err := release.NextMsg(holdReleaseTimeout); err != nil {
+		return 0, fmt.Errorf("hold: no release: %w", err)
+	}
+	return liveHeap(), nil
 }
 
 // --- harness ---
