@@ -831,6 +831,11 @@ reimplement it. Auth splits into three layers with a clear boundary:
   side of a leaf topology) the bus policy - accounts, exports/imports, subject permissions - stays
   operator-authored NATS configuration; there the supervision subjects `aether._lord.>` should be
   permission-restricted to the lord/thrall users under network exposure (ordinary clients deny them).
+  The generated operator role also denies `$JS.API.STREAM.{DELETE,PURGE,UPDATE,MSG.DELETE}.*`: every
+  piece of runtime state (registry, fencing leases, delivery ledger, durable mailboxes, event logs)
+  lives in a stream, and since a stream name is one subject token that no wildcard can match by
+  prefix, the deny covers every stream. An operator-authored policy for an external bus should deny
+  the same subjects to its operator users.
 - **Operator (control of aether)** - the dashboard, `/metrics`, and the control channels. This is
   aether's job (kept small - an auth gate and a permission recipe), not an application concern.
 - **Application users and roles** - login, RBAC, "who may acknowledge this". This is the **domain's**
@@ -1237,8 +1242,8 @@ creates it when it is missing (an older lord). When the lord creates a thrall's 
 filtered to `$KV.aether_deliveries.<app>.<name>.>`): a new stream numbers its casts from 1 again,
 and a count left by an earlier stream of the same name would otherwise be charged to an unrelated
 cast. A failed purge is only a warning; the old counts then expire with the bucket's max age. With least-privilege roles (§11b) the operator role
-is denied writes to it, since a forged count would have a thrall give a healthy cast up; the thrall
-role keeps them. The lord also reads each
+is denied writes to it, since a forged count would have a thrall give a healthy cast up, and it may
+not delete or purge the bucket's stream either (§11b); the thrall role keeps them. The lord also reads each
 durable consumer's `NumAckPending` and `NumRedelivered` (§13b), so a redelivery loop is visible
 before the ledger ends it. A dead-letter stream that keeps the poison cast's content is deferred
 (§14); today the log line is its record.
@@ -1860,7 +1865,7 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   roles (`lord_nkey` / `thrall_nkey` / `operator_nkey`, mutually exclusive with the shared seed) with
   a deny-based, role-scoped permission set - which is what makes `aether._lord.>` node-local *by
   permission* on a networked bus, not only by non-export (a thrall cannot drive supervision, an
-  operator cannot forge control). The role boundary is lord / thrall / operator; a shared thrall
+  operator cannot forge control or destroy JetStream state). The role boundary is lord / thrall / operator; a shared thrall
   identity does not isolate one thrall from another (that would need per-thrall identities).
   Credentials rotate without downtime: replacing a cert/key (or nkey) file in place and sending
   `SIGHUP` makes the embedded server reload it via `ReloadOptions` - a TLS rotation keeps live

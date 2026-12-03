@@ -168,8 +168,8 @@ aether ps [--url <nats>]         # a table of thrall status, mailbox depth/limit
 aether describe <name> [--json]  # one thrall's full record: ops, version, mailbox, overload, metadata, last error
 aether events [--url <nats>]     # the live lifecycle stream
 aether fleet [--url <nats>] [--watch]  # network-wide fleet health across lords (opt-in)
-aether cast <name> <op> [json]   # send a cast to a thrall
-aether call <name> <op> [json]   # send a call and print the reply
+aether cast <name> <op> [json]   # send a cast to a thrall (invalid JSON fails before anything is sent)
+aether call <name> <op> [json]   # send a call and print the reply (same payload check)
 ```
 
 In embedded mode `ps`/`events`/`cast`/`call` connect via `.aether-endpoint`
@@ -178,6 +178,10 @@ external bus (server TLS + nkeys) pass `--ca <file>` / `--nkey <seed>` (or the
 `AETHER_NATS_CA` / `AETHER_NATS_NKEY_SEED` env); each layers flag > `.aether-endpoint`
 > env. Against a secured cluster `aether up` writes the credential paths into
 `.aether-endpoint`, so the other tools pick them up automatically.
+
+`ps`, `describe` and `fleet` print what thralls report (names, versions, op names, metadata, the
+last error) with every control character replaced by `?`, so a thrall cannot send escape sequences
+or forged rows to the operator's terminal.
 
 ## A thrall in TS (example)
 
@@ -1178,10 +1182,17 @@ operator_nkey = "/etc/aether/operator.nk"  # CLI / dashboard: call/cast and obse
 
 The server then enforces a role-scoped permission set: a thrall cannot command sibling thralls,
 forge lifecycle events, or write the fencing leases it only reads; an operator cannot drive
-supervision; only the lord may use `aether._lord.>`. This is what makes `aether._lord.>` node-local
-**by permission** on a networked bus, not merely by non-export. The lord connects as the lord,
-injects the thrall identity into thralls, and the operator endpoint carries the operator identity. A
-reference manifest is [`examples/counter/aether-secure-embedded.toml`](./examples/counter/aether-secure-embedded.toml).
+supervision, write the runtime KV buckets, or destroy JetStream state; only the lord may use
+`aether._lord.>`. This is what makes `aether._lord.>` node-local **by permission** on a
+networked bus, not merely by non-export. The lord connects as the lord, injects the thrall identity
+into thralls, and the operator endpoint carries the operator identity. A reference manifest is [`examples/counter/aether-secure-embedded.toml`](./examples/counter/aether-secure-embedded.toml).
+
+The operator may not delete, purge or reconfigure a stream or delete one of its
+messages: the registry, the fencing leases, the delivery ledger, the durable mailboxes and the event
+logs all live in streams, and a stream name is a single subject token that cannot be matched by
+prefix, so the ban covers every stream, the application's own included. JetStream administration
+belongs to the lord identity (or whoever runs NATS); the operator still creates streams and reads
+everything. An operator script that purges or deletes streams needs the lord identity.
 
 Two honest limits: the permissions are **deny-based** (allow all, subtract the dangerous subjects),
 chosen so JetStream and KV keep working - it is not a strict allow-list. And a single shared thrall
