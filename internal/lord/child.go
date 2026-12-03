@@ -62,9 +62,10 @@ type child struct {
 }
 
 // env builds the environment injected into a thrall process: the bus address and identity,
-// the durable flag, the (paths to) TLS/nkey material for a secured bus, and the lord's
-// logging configuration so the thrall logs in the same format and level. Secrets stay in
-// files - only their paths are passed, never the key material itself.
+// the durable flag, the (paths to) TLS/nkey material for a secured bus, the lord's logging
+// configuration so the thrall logs in the same format and level, and the mailbox limits the
+// manifest sets. Secrets stay in files - only their paths are passed, never the key material
+// itself.
 func (c *child) env() []string {
 	env := append(os.Environ(),
 		"AETHER_NATS_URL="+c.natsURL,
@@ -111,11 +112,31 @@ func (c *child) env() []string {
 			env = append(env, key+"="+v)
 		}
 	}
+	env = append(env, c.mailboxEnv()...)
 	// Appended last, so the manifest-configured interval is authoritative: it overrides any
 	// AETHER_HEARTBEAT_INTERVAL_MS inherited from the lord's own environment (last value wins),
 	// keeping the thrall's beat and the lord's reaper threshold derived from the same source.
 	if c.hbIntervalMs > 0 {
 		env = append(env, obs.EnvHeartbeatIntervalMs+"="+strconv.Itoa(c.hbIntervalMs))
+	}
+	return env
+}
+
+// mailboxEnv carries the mailbox limits and the poison threshold the manifest (or a spawn request)
+// sets for this thrall. Only a set value is injected: an unset one leaves whatever the thrall
+// inherits from the lord's own environment in place, so AETHER_MAILBOX_MAX on the lord acts as the
+// node's default and the SDK default applies below that. A set value is appended after the
+// inherited environment, and the last value of a key wins, so the manifest overrides the node.
+func (c *child) mailboxEnv() []string {
+	var env []string
+	if c.spec.MailboxMax > 0 {
+		env = append(env, wire.EnvMailboxMax+"="+strconv.Itoa(c.spec.MailboxMax))
+	}
+	if c.spec.MailboxMaxBytes > 0 {
+		env = append(env, wire.EnvMailboxMaxBytes+"="+strconv.FormatInt(c.spec.MailboxMaxBytes, 10))
+	}
+	if c.spec.MaxDeliver > 0 {
+		env = append(env, wire.EnvMaxDeliver+"="+strconv.Itoa(c.spec.MaxDeliver))
 	}
 	return env
 }

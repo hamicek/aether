@@ -173,28 +173,68 @@ func psCmd(argv []string) {
 	if err != nil {
 		log.Fatalf("list: %v", err)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	printPS(os.Stdout, list, time.Now())
+}
 
-	now := time.Now().UnixMilli()
-	fmt.Printf("%-14s %-8s %-10s %-10s %s\n", "NAME", "PID", "STATUS", "VERSION", "AGE")
-	for _, e := range list {
-		age := time.Duration(now-e.UpdatedMs) * time.Millisecond
+// printPS renders the `aether ps` table: one row per thrall, sorted by name, with its pid, status,
+// mailbox depth against its limit, version and the age of its registry entry. Alert markers follow
+// the row: a rollout mismatch, a mailbox that turned messages away, poison casts and the last error.
+func printPS(w io.Writer, list []registry.NamedEntry, now time.Time) {
+	if len(list) == 0 {
+		fmt.Fprintln(w, "(registry empty - is `aether up` running?)")
+		return
+	}
+	sorted := append([]registry.NamedEntry(nil), list...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+
+	fmt.Fprintf(w, "%-14s %-8s %-10s %-12s %-10s %s\n", "NAME", "PID", "STATUS", "DEPTH", "VERSION", "AGE")
+	for _, e := range sorted {
+		age := now.Sub(time.UnixMilli(e.UpdatedMs))
 		pid := "-"
 		if e.PID > 0 {
 			pid = fmt.Sprintf("%d", e.PID)
 		}
-		row := fmt.Sprintf("%-14s %-8s %-10s %-10s %s", e.Name, pid, e.Status, orDash(e.Version), age.Round(time.Second))
+		row := fmt.Sprintf("%-14s %-8s %-10s %-12s %-10s %s",
+			e.Name, pid, e.Status, mailboxDepth(e.Entry), orDash(e.Version), age.Round(time.Second))
 		if versionMismatch(e.Version, e.ExpectedVersion) {
 			row += "  ! version mismatch (want " + e.ExpectedVersion + ")"
+		}
+		if overloaded(e.Entry) {
+			row += "  ! overloaded (" + overloadCounts(e.Entry) + ")"
+		}
+		if e.PoisonTotal > 0 {
+			row += fmt.Sprintf("  ! poison %d", e.PoisonTotal)
 		}
 		if e.LastError != "" {
 			row += "  ! " + truncate(e.LastError, 40)
 		}
-		fmt.Println(row)
+		fmt.Fprintln(w, row)
 	}
-	if len(list) == 0 {
-		fmt.Println("(registry empty - is `aether up` running?)")
+}
+
+// mailboxDepth renders a thrall's mailbox as "depth/limit". A thrall whose SDK reports no limit (it
+// predates the bounded mailbox) reads as a dash: its depth has no scale to be read against.
+func mailboxDepth(e registry.Entry) string {
+	if e.MailboxMax <= 0 {
+		return "-"
 	}
+	return fmt.Sprintf("%d/%d", e.MailboxDepth, e.MailboxMax)
+}
+
+// overloaded reports whether a thrall's mailbox, or the NATS library in front of it, has turned
+// any message away since the thrall started.
+func overloaded(e registry.Entry) bool {
+	return e.OverloadedTotal > 0 || e.DroppedTotal > 0 || e.NatsDroppedTotal > 0
+}
+
+// overloadCounts renders what a full mailbox turned away as "refused N, dropped M", with ", nats K"
+// only when the NATS library discarded messages too (it seldom does: the mailbox fills first).
+func overloadCounts(e registry.Entry) string {
+	s := fmt.Sprintf("refused %d, dropped %d", e.OverloadedTotal, e.DroppedTotal)
+	if e.NatsDroppedTotal > 0 {
+		s += fmt.Sprintf(", nats %d", e.NatsDroppedTotal)
+	}
+	return s
 }
 
 // describeCmd prints one thrall's full self-description from the registry: the operations it
@@ -242,24 +282,39 @@ func describeCmd(argv []string) {
 		fmt.Println(string(out))
 		return
 	}
+	printDescribe(os.Stdout, name, entry)
+}
 
-	fmt.Printf("%-12s %s\n", "name", name)
-	fmt.Printf("%-12s %s\n", "status", entry.Status)
+// printDescribe renders one thrall's registry entry as the `aether describe` key/value listing:
+// identity and liveness, version and rollout check, operations, mailbox and what it turned away,
+// deployment metadata and the last failure. The last error's time is shown in local time.
+func printDescribe(w io.Writer, name string, entry registry.Entry) {
+	fmt.Fprintf(w, "%-12s %s\n", "name", name)
+	fmt.Fprintf(w, "%-12s %s\n", "status", entry.Status)
 	if entry.PID > 0 {
-		fmt.Printf("%-12s %d\n", "pid", entry.PID)
+		fmt.Fprintf(w, "%-12s %d\n", "pid", entry.PID)
 	}
-	fmt.Printf("%-12s %s\n", "node", entry.Node)
-	fmt.Printf("%-12s %s\n", "version", orDash(entry.Version))
+	fmt.Fprintf(w, "%-12s %s\n", "node", entry.Node)
+	fmt.Fprintf(w, "%-12s %s\n", "version", orDash(entry.Version))
 	if entry.ExpectedVersion != "" {
-		fmt.Printf("%-12s %s\n", "expected", entry.ExpectedVersion)
+		fmt.Fprintf(w, "%-12s %s\n", "expected", entry.ExpectedVersion)
 		if versionMismatch(entry.Version, entry.ExpectedVersion) {
-			fmt.Printf("%-12s rollout mismatch: running %s, expected %s\n", "!", orDash(entry.Version), entry.ExpectedVersion)
+			fmt.Fprintf(w, "%-12s rollout mismatch: running %s, expected %s\n", "!", orDash(entry.Version), entry.ExpectedVersion)
 		}
 	}
-	fmt.Printf("%-12s %s\n", "call ops", orDash(strings.Join(entry.CallOps, ", ")))
-	fmt.Printf("%-12s %s\n", "cast ops", orDash(strings.Join(entry.CastOps, ", ")))
+	fmt.Fprintf(w, "%-12s %s\n", "call ops", orDash(strings.Join(entry.CallOps, ", ")))
+	fmt.Fprintf(w, "%-12s %s\n", "cast ops", orDash(strings.Join(entry.CastOps, ", ")))
 	if entry.Concurrency > 1 {
-		fmt.Printf("%-12s up to %d calls at once\n", "concurrency", entry.Concurrency)
+		fmt.Fprintf(w, "%-12s up to %d calls at once\n", "concurrency", entry.Concurrency)
+	}
+	fmt.Fprintf(w, "%-12s %s\n", "mailbox", describeMailbox(entry))
+	// The overload line needs a bound to mean anything: a thrall that reports no limit has refused
+	// and dropped nothing by construction, so the line would only repeat zeros it cannot vouch for.
+	if entry.MailboxMax > 0 || overloaded(entry) {
+		fmt.Fprintf(w, "%-12s %s\n", "overload", describeOverload(entry))
+	}
+	if entry.PoisonTotal > 0 {
+		fmt.Fprintf(w, "%-12s %s terminated after max_deliver handler starts\n", "poison", plural(entry.PoisonTotal, "durable cast"))
 	}
 	if len(entry.Metadata) > 0 {
 		keys := make([]string, 0, len(entry.Metadata))
@@ -272,13 +327,43 @@ func describeCmd(argv []string) {
 			if i == 0 {
 				label = "metadata"
 			}
-			fmt.Printf("%-12s %s = %s\n", label, k, entry.Metadata[k])
+			fmt.Fprintf(w, "%-12s %s = %s\n", label, k, entry.Metadata[k])
 		}
 	}
 	if entry.LastError != "" {
 		when := time.UnixMilli(entry.LastErrorMs).Format("2006-01-02 15:04:05")
-		fmt.Printf("%-12s %s (%s)\n", "last error", entry.LastError, when)
+		fmt.Fprintf(w, "%-12s %s (%s)\n", "last error", entry.LastError, when)
 	}
+}
+
+// describeMailbox renders the mailbox line of `aether describe`: the depth against the limit, or,
+// for a thrall whose SDK predates the bounded mailbox, the bare depth and that no limit is reported.
+func describeMailbox(e registry.Entry) string {
+	if e.MailboxMax <= 0 {
+		return plural(e.MailboxDepth, "message") + " (no limit reported)"
+	}
+	return fmt.Sprintf("%d/%d messages", e.MailboxDepth, e.MailboxMax)
+}
+
+// describeOverload renders the overload line of `aether describe`: the calls a full mailbox refused
+// and the casts it dropped, plus what the NATS library discarded when it did, or "none".
+func describeOverload(e registry.Entry) string {
+	if !overloaded(e) {
+		return "none"
+	}
+	s := plural(e.OverloadedTotal, "call") + " refused, " + plural(e.DroppedTotal, "cast") + " dropped"
+	if e.NatsDroppedTotal > 0 {
+		s += ", " + plural(e.NatsDroppedTotal, "message") + " dropped by the NATS library"
+	}
+	return s
+}
+
+// plural renders a count with its noun, adding an "s" unless the count is one.
+func plural[N ~int | ~uint64](n N, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
 }
 
 // versionMismatch reports a rollout mismatch: the operator declared an expected version and the

@@ -58,6 +58,9 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 	if spec.Name == "" || spec.Cmd == "" {
 		return "", fmt.Errorf("name and cmd are required")
 	}
+	if err := validateMailboxLimits(spec.MailboxMax, spec.MailboxMaxBytes, spec.MaxDeliver); err != nil {
+		return "", err
+	}
 	restart := spec.Restart
 	if restart == "" {
 		restart = "permanent"
@@ -72,6 +75,10 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 			EventLog: spec.EventLog,
 
 			EventLogDedupWindowMs: spec.EventLogDedupWindowMs,
+
+			MailboxMax:      spec.MailboxMax,
+			MailboxMaxBytes: spec.MailboxMaxBytes,
+			MaxDeliver:      spec.MaxDeliver,
 		},
 		natsURL:      l.ether.URL(),
 		app:          l.manifest.App,

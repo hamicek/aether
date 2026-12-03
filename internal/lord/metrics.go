@@ -27,6 +27,11 @@ const (
 	metricExpired        = "aether_expired_total"
 	metricInFlight       = "aether_in_flight"
 	metricPanics         = "aether_panics_total"
+	metricMailboxMax     = "aether_mailbox_max"
+	metricOverloaded     = "aether_overloaded_total"
+	metricDropped        = "aether_dropped_total"
+	metricNatsDropped    = "aether_nats_dropped_total"
+	metricPoison         = "aether_poison_total"
 	metricDurableBacklog = "aether_durable_backlog"
 	metricThrallRSS      = "aether_thrall_rss_bytes"
 	metricThrallCPU      = "aether_thrall_cpu_percent"
@@ -43,6 +48,7 @@ var knownStatuses = []string{"starting", "ready", "down", "stale"}
 var perThrallMetrics = []string{
 	metricRestarts, metricGaveUp, metricHeartbeatMiss,
 	metricMailboxDepth, metricMailboxLat, metricProcessed, metricExpired, metricInFlight, metricPanics, metricDurableBacklog,
+	metricMailboxMax, metricOverloaded, metricDropped, metricNatsDropped, metricPoison,
 	metricThrallRSS, metricThrallCPU,
 }
 
@@ -50,7 +56,7 @@ var perThrallMetrics = []string{
 // registry so the dashboard can read them back as structured data without parsing the text
 // exposition. Guarded by lordMetrics.mu.
 type thrallRaw struct {
-	mailboxDepth   int
+	mailbox        mailboxState
 	mailboxLatMs   float64
 	processed      uint64
 	expired        uint64
@@ -62,6 +68,19 @@ type thrallRaw struct {
 	heartbeatMiss  uint64
 	rssBytes       int64
 	cpuPercent     float64
+}
+
+// mailboxState is a thrall's bounded mailbox as its last heartbeat reported it: how full it is
+// against its message limit, and the cumulative counts of the messages it refused, dropped or gave
+// up as poison. max is zero for a thrall whose SDK predates the bound, which tells "no limit
+// reported" apart from a limit.
+type mailboxState struct {
+	depth       int
+	max         int
+	overloaded  uint64
+	dropped     uint64
+	natsDropped uint64
+	poison      uint64
 }
 
 // thrallMetricSnapshot is the read-only per-thrall view the observer dashboard consumes.
@@ -125,6 +144,11 @@ func newLordMetrics() *lordMetrics {
 	reg.Gauge(metricMailboxLat, "thrall mailbox handler latency in milliseconds")
 	reg.Counter(metricProcessed, "messages processed by a thrall")
 	reg.Counter(metricExpired, "calls a thrall dropped unexecuted because their deadline had passed")
+	reg.Gauge(metricMailboxMax, "message limit of a thrall's mailbox (absent for an SDK that reports none)")
+	reg.Counter(metricOverloaded, "calls a thrall refused as overloaded because its mailbox was full")
+	reg.Counter(metricDropped, "casts a thrall dropped because its mailbox was full")
+	reg.Counter(metricNatsDropped, "messages the NATS client library discarded before a thrall's mailbox saw them")
+	reg.Counter(metricPoison, "durable casts a thrall gave up as poison after their last allowed handler start")
 	reg.Gauge(metricDurableBacklog, "pending casts in a thrall's durable stream")
 	reg.Gauge(metricThrallRSS, "thrall resident memory in bytes (summed over its process group)")
 	reg.Gauge(metricThrallCPU, "thrall CPU usage in percent (summed over its process group)")
@@ -161,7 +185,7 @@ func (lm *lordMetrics) snapshot() map[string]thrallMetricSnapshot {
 	for n := range names {
 		s := thrallMetricSnapshot{Status: lm.status[n]}
 		if r := lm.raw[n]; r != nil {
-			s.MailboxDepth = r.mailboxDepth
+			s.MailboxDepth = r.mailbox.depth
 			s.MailboxLatMs = r.mailboxLatMs
 			s.Processed = r.processed
 			s.Expired = r.expired
@@ -187,6 +211,17 @@ func (lm *lordMetrics) describeFor(name string) *wire.ThrallDescribe {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 	return lm.describe[name]
+}
+
+// mailboxFor returns a thrall's mailbox as of its last heartbeat (the zero value before the first
+// one), for the registry entry the lord writes on every status change.
+func (lm *lordMetrics) mailboxFor(name string) mailboxState {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	if r := lm.raw[name]; r != nil {
+		return r.mailbox
+	}
+	return mailboxState{}
 }
 
 // setStatus records a thrall's new status and refreshes the per-status gauge.
@@ -250,15 +285,24 @@ func (lm *lordMetrics) incHeartbeatMiss(name string) {
 // reset when the thrall restarts, like any process-local counter). An SDK that predates the expired
 // counter omits it, which reads as zero - the truth for a thrall that never drops a call. The same
 // goes for in_flight: an older SDK reports only the depth, and zero running is then "not stated".
+// The overload counters follow the same rule, but the mailbox limit does not: zero there means the
+// SDK reports no limit, not a limit of zero, so the limit's series exists only while one is reported.
 func (lm *lordMetrics) recordHeartbeat(name string, hm wire.HeartbeatMetrics) {
 	lm.mu.Lock()
 	r := lm.rawFor(name)
-	r.mailboxDepth = hm.MailboxDepth
 	r.mailboxLatMs = hm.MailboxLatencyMs
 	r.processed = hm.ProcessedTotal
 	r.expired = hm.ExpiredTotal
 	r.inFlight = hm.InFlight
 	r.panics = hm.PanicsTotal
+	r.mailbox = mailboxState{
+		depth:       hm.MailboxDepth,
+		max:         hm.MailboxMax,
+		overloaded:  hm.OverloadedTotal,
+		dropped:     hm.DroppedTotal,
+		natsDropped: hm.NatsDroppedTotal,
+		poison:      hm.PoisonTotal,
+	}
 	// Keep the last self-description. A heartbeat that carries none (an older SDK) must not erase
 	// what an earlier beat reported, so only a present describe replaces the stored one.
 	if hm.Describe != nil {
@@ -273,6 +317,15 @@ func (lm *lordMetrics) recordHeartbeat(name string, hm wire.HeartbeatMetrics) {
 	lm.reg.Set(metricExpired, labels, float64(hm.ExpiredTotal))
 	lm.reg.Set(metricInFlight, labels, float64(hm.InFlight))
 	lm.reg.Set(metricPanics, labels, float64(hm.PanicsTotal))
+	if hm.MailboxMax > 0 {
+		lm.reg.Set(metricMailboxMax, labels, float64(hm.MailboxMax))
+	} else {
+		lm.reg.Delete(metricMailboxMax, labels)
+	}
+	lm.reg.Set(metricOverloaded, labels, float64(hm.OverloadedTotal))
+	lm.reg.Set(metricDropped, labels, float64(hm.DroppedTotal))
+	lm.reg.Set(metricNatsDropped, labels, float64(hm.NatsDroppedTotal))
+	lm.reg.Set(metricPoison, labels, float64(hm.PoisonTotal))
 }
 
 // pollDurableBacklog periodically samples the pending-message count of each durable thrall's

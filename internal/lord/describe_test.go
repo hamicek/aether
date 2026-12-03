@@ -215,3 +215,56 @@ func TestEscalateEmitsDyingBreath(t *testing.T) {
 		t.Fatal("no dying-breath heartbeat carrying the escalate reason")
 	}
 }
+
+// TestSetStatusWritesMailboxToRegistry: the lord folds a thrall's mailbox (depth, limit and the
+// overload counters of its last heartbeat) into the registry entry on every status write, which is
+// what `aether ps` and `describe` read. A thrall on an SDK that predates the bound writes none of
+// the fields, so its entry keeps the shape it always had.
+func TestSetStatusWritesMailboxToRegistry(t *testing.T) {
+	eth := startEmbedded(t)
+	reg, err := registry.Open(eth.Conn())
+	if err != nil {
+		t.Fatalf("registry.Open: %v", err)
+	}
+	l := &Lord{log: obs.NewLogger(), id: "lord-test", reg: reg, metrics: newLordMetrics()}
+	l.children = []*child{{spec: ThrallSpec{Name: "flooder"}}, {spec: ThrallSpec{Name: "legacy"}}}
+
+	l.metrics.recordHeartbeat("flooder", wire.HeartbeatMetrics{MailboxDepth: 100, MailboxMax: 100,
+		OverloadedTotal: 7, DroppedTotal: 12, NatsDroppedTotal: 3, PoisonTotal: 1})
+	l.setStatus("flooder", 4321, "ready")
+	e, ok, err := reg.Get("flooder")
+	if err != nil || !ok {
+		t.Fatalf("registry.Get: ok=%v err=%v", ok, err)
+	}
+	if e.MailboxDepth != 100 || e.MailboxMax != 100 || e.OverloadedTotal != 7 || e.DroppedTotal != 12 ||
+		e.NatsDroppedTotal != 3 || e.PoisonTotal != 1 {
+		t.Errorf("registry mailbox = %+v, want depth 100/100, refused 7, dropped 12, nats 3, poison 1", e)
+	}
+
+	// The next heartbeat moves the figures, and the next status write carries them.
+	l.metrics.recordHeartbeat("flooder", wire.HeartbeatMetrics{MailboxDepth: 4, MailboxMax: 100, OverloadedTotal: 9})
+	l.setStatus("flooder", 4321, "ready")
+	if e, _, _ := reg.Get("flooder"); e.MailboxDepth != 4 || e.OverloadedTotal != 9 || e.DroppedTotal != 0 {
+		t.Errorf("registry mailbox after a later beat = %+v, want depth 4, refused 9, dropped 0", e)
+	}
+
+	l.metrics.recordHeartbeat("legacy", wire.HeartbeatMetrics{ProcessedTotal: 3})
+	l.setStatus("legacy", 99, "ready")
+	kve, err := eth.Conn().JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	kv, err := kve.KeyValue(registry.Bucket)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	raw, err := kv.Get("legacy")
+	if err != nil {
+		t.Fatalf("kv.Get: %v", err)
+	}
+	for _, field := range []string{"mailbox_depth", "mailbox_max", "overloaded_total", "dropped_total", "nats_dropped_total", "poison_total"} {
+		if strings.Contains(string(raw.Value()), field) {
+			t.Errorf("an entry without a mailbox report carries %q: %s", field, raw.Value())
+		}
+	}
+}

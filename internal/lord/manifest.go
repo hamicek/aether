@@ -148,6 +148,16 @@ type ThrallSpec struct {
 	// warning). Unset keeps today's warning. Values: "" | "rebuild" | "audit".
 	EventLogUse string `toml:"event_log_use"`
 
+	// MailboxMax and MailboxMaxBytes bound the thrall's mailbox by message count and by bytes: a call
+	// that does not fit is refused with "overloaded", a cast is dropped and counted (see
+	// wire.DefaultMailboxMax). MaxDeliver is how many handler starts a durable cast gets before the
+	// thrall gives it up as poison (see wire.DefaultMaxDeliver); it means nothing without Durable.
+	// 0 leaves a limit to the thrall's environment: a value the lord itself was started with, else
+	// the SDK default. A negative value is a config error.
+	MailboxMax      int   `toml:"mailbox_max"`
+	MailboxMaxBytes int64 `toml:"mailbox_max_bytes"`
+	MaxDeliver      int   `toml:"max_deliver"`
+
 	// Metadata is free-form deployment tags for the thrall - site, PLC address, protocol, criticality
 	// - a fact about where and how this instance is deployed, which the operator owns and the code
 	// does not. The lord attaches it to the thrall's registry entry and fleet summary directly (it is
@@ -321,6 +331,9 @@ func (m *Manifest) validate() error {
 		if _, has := t.Metadata[""]; has {
 			return fmt.Errorf("thrall %q: metadata has an empty key", t.Name)
 		}
+		if err := validateMailboxLimits(t.MailboxMax, t.MailboxMaxBytes, t.MaxDeliver); err != nil {
+			return fmt.Errorf("thrall %q: %w", t.Name, err)
+		}
 	}
 	addrs := make(map[string]string) // addr -> edge server that bound it first
 	for _, e := range m.Edge.HTTP {
@@ -361,6 +374,22 @@ func (m *Manifest) validate() error {
 				return fmt.Errorf("edge.http %q: route %q: kind must be call or cast, got %q", e.Name, key, r.Kind)
 			}
 		}
+	}
+	return nil
+}
+
+// validateMailboxLimits rejects a negative mailbox limit or poison threshold. Zero is valid and means
+// "not set here". The same rule guards a manifest thrall and a child spawned at runtime: the SDKs
+// ignore a value that is not a positive integer, so a negative one would otherwise vanish silently
+// into the default instead of failing where the operator wrote it.
+func validateMailboxLimits(mailboxMax int, mailboxMaxBytes int64, maxDeliver int) error {
+	switch {
+	case mailboxMax < 0:
+		return fmt.Errorf("mailbox_max = %d must not be negative (0 = default)", mailboxMax)
+	case mailboxMaxBytes < 0:
+		return fmt.Errorf("mailbox_max_bytes = %d must not be negative (0 = default)", mailboxMaxBytes)
+	case maxDeliver < 0:
+		return fmt.Errorf("max_deliver = %d must not be negative (0 = default)", maxDeliver)
 	}
 	return nil
 }

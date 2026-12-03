@@ -6,6 +6,7 @@ import (
 
 	"github.com/hamicek/aether/internal/obs"
 	"github.com/hamicek/aether/internal/singleton"
+	"github.com/hamicek/aether/internal/wire"
 )
 
 func envValue(env []string, key string) (string, bool) {
@@ -122,5 +123,73 @@ func TestChildEnvFencingExplicitTrue(t *testing.T) {
 	c := &child{spec: ThrallSpec{Name: "w", Cmd: "run", Fencing: boolPtr(true)}, app: "a", lordKey: "a", lordEpoch: 7}
 	if _, ok := envValue(c.env(), "AETHER_LORD_EPOCH"); !ok {
 		t.Error("fencing = true must carry lord-liveness fencing")
+	}
+}
+
+// lastEnvValue returns the last value of key in env: exec uses the last one when a key repeats, so
+// this is the value the thrall process actually sees.
+func lastEnvValue(env []string, key string) (string, bool) {
+	for i := len(env) - 1; i >= 0; i-- {
+		if k, v, ok := strings.Cut(env[i], "="); ok && k == key {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// TestChildEnvMailboxLimits: the mailbox limits and the poison threshold the manifest sets reach
+// the thrall as AETHER_MAILBOX_MAX, AETHER_MAILBOX_MAX_BYTES and AETHER_MAX_DELIVER.
+func TestChildEnvMailboxLimits(t *testing.T) {
+	for _, tc := range []struct {
+		spec ThrallSpec
+		want map[string]string
+	}{
+		{ThrallSpec{MailboxMax: 100, MailboxMaxBytes: 1 << 20, MaxDeliver: 3},
+			map[string]string{wire.EnvMailboxMax: "100", wire.EnvMailboxMaxBytes: "1048576", wire.EnvMaxDeliver: "3"}},
+		// The smallest values that can be set are set too: 1 is a limit, only 0 means "not set".
+		{ThrallSpec{MailboxMax: 1, MailboxMaxBytes: 1, MaxDeliver: 1},
+			map[string]string{wire.EnvMailboxMax: "1", wire.EnvMailboxMaxBytes: "1", wire.EnvMaxDeliver: "1"}},
+	} {
+		spec := tc.spec
+		spec.Name, spec.Cmd, spec.Durable = "w", "run", true
+		env := (&child{spec: spec, app: "a"}).env()
+		for k, want := range tc.want {
+			if got, ok := lastEnvValue(env, k); !ok || got != want {
+				t.Errorf("env[%q] = %q (present=%v), want %q", k, got, ok, want)
+			}
+		}
+	}
+}
+
+// TestChildEnvMailboxLimitsUnset: an unset limit is not injected, so the thrall keeps what it
+// inherits from the lord's environment (the node's default), and only that one value.
+func TestChildEnvMailboxLimitsUnset(t *testing.T) {
+	t.Setenv(wire.EnvMailboxMax, "500")
+	c := &child{spec: ThrallSpec{Name: "w", Cmd: "run"}, app: "a"}
+	env := c.env()
+
+	var seen []string
+	for _, e := range env {
+		if k, v, _ := strings.Cut(e, "="); k == wire.EnvMailboxMax {
+			seen = append(seen, v)
+		}
+	}
+	if len(seen) != 1 || seen[0] != "500" {
+		t.Errorf("%s values = %v, want only the inherited 500", wire.EnvMailboxMax, seen)
+	}
+	for _, k := range []string{wire.EnvMailboxMaxBytes, wire.EnvMaxDeliver} {
+		if _, ok := envValue(env, k); ok {
+			t.Errorf("an unset limit must not inject %s", k)
+		}
+	}
+}
+
+// TestChildEnvMailboxLimitsOverrideNode: a manifest value wins over the one the lord inherited, so
+// a node-wide default can be tightened for a single thrall.
+func TestChildEnvMailboxLimitsOverrideNode(t *testing.T) {
+	t.Setenv(wire.EnvMailboxMax, "500")
+	c := &child{spec: ThrallSpec{Name: "w", Cmd: "run", MailboxMax: 50}, app: "a"}
+	if got, ok := lastEnvValue(c.env(), wire.EnvMailboxMax); !ok || got != "50" {
+		t.Errorf("effective %s = %q (present=%v), want the manifest's 50", wire.EnvMailboxMax, got, ok)
 	}
 }

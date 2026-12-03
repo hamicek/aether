@@ -34,6 +34,18 @@ type Entry struct {
 	// serialized thrall (see wire.ThrallDescribe).
 	Concurrency int               `json:"concurrency,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
+
+	// The bounded mailbox as of the thrall's last heartbeat (see wire.HeartbeatMetrics): its depth
+	// read against its message limit, and the cumulative counts of calls refused as overloaded,
+	// casts dropped, messages the NATS library discarded and durable casts given up as poison.
+	// MailboxMax is absent for a thrall whose SDK predates the bound, which a reader must tell apart
+	// from a bound: such a thrall's depth has no limit to be read against.
+	MailboxDepth     int    `json:"mailbox_depth,omitempty"`
+	MailboxMax       int    `json:"mailbox_max,omitempty"`
+	OverloadedTotal  uint64 `json:"overloaded_total,omitempty"`
+	DroppedTotal     uint64 `json:"dropped_total,omitempty"`
+	NatsDroppedTotal uint64 `json:"nats_dropped_total,omitempty"`
+	PoisonTotal      uint64 `json:"poison_total,omitempty"`
 }
 
 // NamedEntry = an Entry together with its key (the thrall's name) - for listing.

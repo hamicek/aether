@@ -472,6 +472,13 @@ func boundAge(d time.Duration) string {
 // both at startup and when a durable child is spawned at runtime.
 func (l *Lord) provisionStream(ch *child) error {
 	if !ch.spec.Durable {
+		// max_deliver counts the handler starts of a redelivered cast, and only a durable cast is
+		// ever redelivered. Without a durable mailbox the setting does nothing, which is a likely
+		// slip (durable forgotten) rather than a broken manifest, so warn instead of failing.
+		if ch.spec.MaxDeliver > 0 {
+			l.log.Warn("max_deliver has no effect without durable = true (only a durable cast is redelivered)",
+				slog.String("name", ch.spec.Name), slog.Int("max_deliver", ch.spec.MaxDeliver))
+		}
 		return nil
 	}
 	js, err := l.ether.Conn().JetStream()
@@ -1046,6 +1053,16 @@ func (l *Lord) setStatus(name string, pid int, status string) {
 		entry.LastErrorMs = d.LastErrorMs
 		entry.Concurrency = d.Concurrency
 	}
+	// The mailbox as of the last heartbeat. Every heartbeat ends in a status write, so the entry
+	// tracks the heartbeat cadence; after an exit it keeps the dead process's last figures (like
+	// its last error), which is what explains a thrall that went down overloaded.
+	mb := l.metrics.mailboxFor(name)
+	entry.MailboxDepth = mb.depth
+	entry.MailboxMax = mb.max
+	entry.OverloadedTotal = mb.overloaded
+	entry.DroppedTotal = mb.dropped
+	entry.NatsDroppedTotal = mb.natsDropped
+	entry.PoisonTotal = mb.poison
 	if ch := l.childByName(name); ch != nil {
 		entry.Metadata = ch.spec.Metadata
 		entry.ExpectedVersion = ch.spec.ExpectedVersion
