@@ -597,9 +597,14 @@ const verbPollInterval = 500 * time.Millisecond
 
 // Durable consumer tuning. Fetching in batches amortizes the per-message server round-trip
 // (a Fetch(1) loop pays one round-trip per cast, which caps drain throughput). The batch is
-// processed and acked in arrival order, so FIFO holds in the happy path; AckWait bounds how
-// long the last message in a batch may sit unacked while earlier ones process, and
-// MaxAckPending (>= batch) bounds the in-flight unacked messages the server will hand out.
+// processed and acked in arrival order, so FIFO holds in the happy path. A batch is never larger
+// than the room left in the mailbox, and while any cast of it is unacknowledged the server is told
+// every AckWait/3 that it is still being worked on, so neither a slow handler nor the casts waiting
+// behind it outlast AckWait and get redelivered while they are still in hand. MaxAckPending
+// (>= batch) bounds the in-flight unacked messages the server will hand out.
+//
+// AckWait and MaxAckPending are what a consumer this SDK creates is given; a consumer that already
+// exists keeps its own configuration (see consumeDurableCast), and its actual AckWait is read back.
 const (
 	durableBatchSize     = 128
 	durableFetchMaxWait  = 500 * time.Millisecond // one fetch; a stop cancels it sooner
@@ -611,8 +616,13 @@ const (
 // While the thrall is down, casts accumulate in the stream (the lord created it) and are
 // drained on its return. At-least-once -> handlers must be idempotent.
 //
-// Each cast is held in the mailbox while processCast handles it, so it counts toward the depth
-// like a core message; it is not refused, since the consumer has already taken it.
+// The consumer fetches only into the room the mailbox has: each cast of a batch is held in the
+// mailbox from the moment it is fetched until processCast has handled it, so it counts toward the
+// depth like a core message, and with the mailbox full nothing is fetched until a place frees up.
+// A held cast is never refused, since the consumer has already taken it; the depth can pass the
+// limit only by the core messages admitted while a batch was being fetched. The room is counted in
+// messages, not bytes: a batch may take the mailbox past its byte limit, by at most
+// durableBatchSize messages of the largest size the bus carries.
 func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop <-chan struct{}, mb *mailbox, processCast func(*letter, func())) {
 	js, err := nc.JetStream()
 	if err != nil {
@@ -635,6 +645,11 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 			return
 		}
 	}
+
+	var batch durableBatch
+	stopReporting := batch.reportProgress(consumerAckWait(sub, log)/3, log)
+	defer stopReporting()
+
 	// A fetch in progress is abandoned the moment stop arrives, so an idle durable thrall drains
 	// at once instead of waiting out the fetch.
 	untilStop, cancel := context.WithCancel(context.Background())
@@ -650,29 +665,167 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 		if stopping(stop) {
 			return
 		}
+		room := min(durableBatchSize, mb.free())
+		if room == 0 {
+			// The mailbox is full: wait for a place to free up rather than fetch casts it cannot
+			// take. A drain closes the mailbox, which wakes this wait too; a closed mailbox takes
+			// nothing more, so the consumer is done even if stop has not reached it yet.
+			select {
+			case <-stop:
+				return
+			case <-mb.awaitRoom():
+			}
+			if mb.isClosed() {
+				return
+			}
+			continue
+		}
 		fetch, done := context.WithTimeout(untilStop, durableFetchMaxWait)
-		msgs, err := sub.Fetch(durableBatchSize, nats.Context(fetch))
+		msgs, err := sub.Fetch(room, nats.Context(fetch))
 		done()
 		if err != nil {
 			continue // timeout / no messages / stopping
 		}
-		for _, m := range msgs {
-			// A drain does not wait for the rest of the batch: with a backlog that is up to
-			// durableBatchSize handlers, far past the lord's grace period. The casts not yet
-			// handled stay unacknowledged and are redelivered to the next process.
-			if stopping(stop) {
-				return
-			}
-			l, ok := mb.hold(m.Data)
-			if !ok {
-				return // the drain closed the mailbox: this cast and the rest stay unacknowledged
-			}
-			// On escalation processCast acks (synchronously) before it crashes, so the poison
-			// cast is not redelivered; the happy path returns here and we ack in arrival order.
-			processCast(l, func() { _ = m.AckSync() }) // process ...
-			l.done()
-			_ = m.Ack() // ... and only then ack (in arrival order -> FIFO)
+		if !batch.handle(msgs, mb, stop, processCast) {
+			return
 		}
+	}
+}
+
+// consumerAckWait reads how long the server waits for a fetched cast to be acknowledged before it
+// redelivers it. That is the consumer's own setting, which differs from durableAckWait when the
+// consumer was created by an earlier SDK version or by hand; when it cannot be read, the default
+// is assumed.
+func consumerAckWait(sub *nats.Subscription, log *slog.Logger) time.Duration {
+	ci, err := sub.ConsumerInfo()
+	if err != nil {
+		log.Warn("durable consumer info unavailable, assuming the default ack wait",
+			slog.Duration("ack_wait", durableAckWait), slog.Any("err", err))
+		return durableAckWait
+	}
+	if ci.Config.AckWait/3 <= 0 {
+		return durableAckWait // unset (the server default) or too short to report within
+	}
+	return ci.Config.AckWait
+}
+
+// durableBatch is the batch of casts the durable consumer has fetched and is working through. Only
+// the consumer's goroutine handles it; the progress reporter reads which of its casts are still
+// unacknowledged, under mu.
+type durableBatch struct {
+	letters []*letter // the casts' places in the mailbox, in delivery order; reused across batches
+
+	mu      sync.Mutex
+	unacked []*nats.Msg // fetched and not yet acknowledged, in delivery order
+}
+
+// handle holds every cast of a fetched batch in the mailbox, then hands them to processCast one at
+// a time in delivery order, releasing each one's place and acknowledging it once its handler has
+// finished. On escalation processCast acks (synchronously) before it crashes, so the poison cast
+// is not redelivered.
+//
+// A drain does not wait for the rest of the batch: with a backlog that is up to durableBatchSize
+// handlers, far past the lord's grace period. The cast in hand is finished and acknowledged; the
+// casts not yet handled only give up their places in the mailbox and stay unacknowledged, to be
+// redelivered to the next process. It reports false when the consumer is to stop.
+func (b *durableBatch) handle(msgs []*nats.Msg, mb *mailbox, stop <-chan struct{}, processCast func(*letter, func())) bool {
+	b.letters = b.letters[:0]
+	for _, m := range msgs {
+		l, ok := mb.hold(m.Data)
+		if !ok {
+			// The drain closed the mailbox: the batch stays unacknowledged.
+			b.release(0)
+			return false
+		}
+		b.letters = append(b.letters, l)
+	}
+	b.track(msgs)
+
+	for i, m := range msgs {
+		if stopping(stop) {
+			b.release(i)
+			return false
+		}
+		l := b.letters[i]
+		processCast(l, func() { b.acked(m); _ = m.AckSync() })
+		l.done()
+		b.letters[i] = nil
+		b.acked(m)
+		_ = m.Ack() // only after the handler, in arrival order -> FIFO
+	}
+	b.track(nil)
+	return true
+}
+
+// track sets the casts the progress reporter speaks for: a fetched batch, or none once it is over.
+func (b *durableBatch) track(msgs []*nats.Msg) {
+	b.mu.Lock()
+	b.unacked = msgs
+	b.mu.Unlock()
+}
+
+// acked takes m, the oldest cast still unacknowledged, off the batch before it is acknowledged, so
+// no progress report for it can follow the ack. Casts are acknowledged in delivery order; an
+// escalated cast, already taken off when it was acked before the crash, is not taken off twice.
+func (b *durableBatch) acked(m *nats.Msg) {
+	b.mu.Lock()
+	if len(b.unacked) > 0 && b.unacked[0] == m {
+		b.unacked = b.unacked[1:]
+	}
+	b.mu.Unlock()
+}
+
+// release gives up the places of the casts from index from on without handling or acknowledging
+// them, and ends the batch for the progress reporter.
+func (b *durableBatch) release(from int) {
+	b.track(nil)
+	for i := from; i < len(b.letters); i++ {
+		b.letters[i].done()
+		b.letters[i] = nil
+	}
+	b.letters = b.letters[:0]
+}
+
+// reportProgress starts telling the server, every interval, that the batch's unacknowledged casts -
+// the one in its handler and those waiting their turn - are still being worked on, which restarts
+// their AckWait. It runs until the returned stop is called, which returns once it has finished.
+func (b *durableBatch) reportProgress(interval time.Duration, log *slog.Logger) (stop func()) {
+	quit, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-ticker.C:
+				b.inProgress(log)
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-finished
+	}
+}
+
+// inProgress reports every unacknowledged cast of the batch as still being worked on. It holds mu
+// while it does, so a cast's report always reaches the server before its ack. A failure is only
+// noted: the cast is then redelivered when its AckWait runs out, which at-least-once allows.
+func (b *durableBatch) inProgress(log *slog.Logger) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	failed := 0
+	var lastErr error
+	for _, m := range b.unacked {
+		if err := m.InProgress(); err != nil {
+			failed++
+			lastErr = err
+		}
+	}
+	if failed > 0 {
+		log.Debug("durable cast progress report failed", slog.Int("casts", failed), slog.Any("err", lastErr))
 	}
 }
 

@@ -257,7 +257,13 @@ func TestMailboxCloseKeepsWhatWasAdmitted(t *testing.T) {
 	for range 3 {
 		mb.offer(castMsg(1), false)
 	}
+	if mb.isClosed() {
+		t.Fatal("an open mailbox reports itself closed")
+	}
 	mb.close()
+	if !mb.isClosed() {
+		t.Fatal("a closed mailbox does not report itself closed")
+	}
 	if got := mb.offer(castMsg(1), false); got != closing {
 		t.Fatalf("a closed mailbox admitted a message (%v)", got)
 	}

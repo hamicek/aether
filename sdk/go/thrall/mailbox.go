@@ -330,6 +330,13 @@ func (mb *mailbox) free() int {
 	return max(mb.limits.max-mb.depth, 0)
 }
 
+// isClosed reports whether the mailbox has closed for a drain and takes nothing more.
+func (mb *mailbox) isClosed() bool {
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	return mb.closed
+}
+
 // awaitRoom returns a channel that is closed once the mailbox has room for another message: at
 // once if it has room now. It is closed too when the mailbox closes for a drain, so a waiter wakes
 // up for the stop as well.
