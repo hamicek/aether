@@ -1,7 +1,7 @@
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { join } from "path";
 import { connect, ErrorCode, type NatsConnection, type NatsError } from "nats";
-import { Client, CallError, asRefusal, refusalCode } from "./client";
+import { Client, CallError, asRefusal, isOverloaded, refusalCode } from "./client";
 import { decode, encode, type Envelope } from "./envelope";
 import { subjects } from "./subjects";
 
@@ -36,11 +36,10 @@ async function startServer(): Promise<void> {
   throw new Error("nats-server did not start");
 }
 
-// startPeer runs the peer thrall the way the lord would - identity through the environment - and
-// resolves once it answers on its call subject. skewMs sets its clock-skew tolerance.
-async function startPeer(app: string, name: string, skewMs?: number): Promise<void> {
-  const env: Record<string, string> = { ...(process.env as Record<string, string>), AETHER_NATS_URL: url, AETHER_APP: app, AETHER_NAME: name, AETHER_LOG_LEVEL: "error" };
-  if (skewMs !== undefined) env.AETHER_DEADLINE_SKEW_MS = String(skewMs);
+// startPeer runs the peer thrall the way the lord would - identity and settings through the
+// environment (extra adds to it) - and resolves once it answers on its call subject.
+async function startPeer(app: string, name: string, extra: Record<string, string> = {}): Promise<void> {
+  const env: Record<string, string> = { ...(process.env as Record<string, string>), AETHER_NATS_URL: url, AETHER_APP: app, AETHER_NAME: name, AETHER_LOG_LEVEL: "error", ...extra };
   peers.push(Bun.spawn(["bun", peerScript], { env, stdout: "ignore", stderr: "inherit" }));
   const probe = new Client(nc!, app);
   for (let i = 0; i < 100; i++) {
@@ -67,7 +66,9 @@ beforeAll(async () => {
   if (!hasServer) return;
   await startServer();
   await startPeer("ae", "account"); // default skew tolerance
-  await startPeer("ae", "ledger", 0); // exact deadline: caller and thrall share this host's clock
+  await startPeer("ae", "ledger", { AETHER_DEADLINE_SKEW_MS: "0" }); // exact deadline: caller and thrall share this host's clock
+  // A mailbox of five that reports itself often, for the overload tests.
+  await startPeer("ae", "narrow", { AETHER_MAILBOX_MAX: "5", AETHER_HEARTBEAT_INTERVAL_MS: "100" });
 }, 30000);
 
 afterAll(async () => {
@@ -209,3 +210,36 @@ test("a reply too large for the bus is answered as reply_too_large instead of dr
 
   expect(await account.call<number>("account", "balance")).toBeGreaterThanOrEqual(0); // the thrall carries on
 });
+
+test("a full mailbox refuses a call as overloaded at once and drops the casts it counts", async () => {
+  if (!hasServer) return;
+  const narrow = new Client(nc!, "ae");
+  const sent = 20;
+
+  // One call holds the handler; four casts queue behind it and fill the mailbox of five.
+  const held = narrow.call("narrow", "hold", { ms: 3000 }, { timeoutMs: 10000 });
+  await heartbeat("narrow", (m) => m.in_flight === 1);
+  for (let i = 0; i < 4; i++) narrow.cast("narrow", "tick");
+  await nc!.flush();
+  const full = await heartbeat("narrow", (m) => m.mailbox_depth === 5);
+  expect(full).toMatchObject({ mailbox_depth: 5, in_flight: 1, mailbox_max: 5 }); // the held call + 4 waiting
+
+  // A call into the full mailbox is refused before it could wait behind the held one.
+  const refused = await failure(narrow.call("narrow", "balance", {}, { timeoutMs: 5000 }));
+  expect(isOverloaded(refused)).toBe(true);
+  expect((refused as CallError).retryable).toBe(true);
+  expect((refused as CallError).reason).toBe(
+    "mailbox full (at most 5 messages or 67108864 bytes), call refused before it could be handled",
+  );
+
+  // The remaining casts find it full too and are dropped.
+  for (let i = 4; i < sent; i++) narrow.cast("narrow", "tick");
+  await nc!.flush();
+  expect(await held).toBe("released");
+
+  const { ticks } = await narrow.call<{ ticks: number }>("narrow", "ticks");
+  const after = await heartbeat("narrow", (m) => m.mailbox_depth === 0 && m.dropped_total !== undefined);
+  expect(ticks).toBe(4);
+  expect(after).toMatchObject({ overloaded_total: 1, dropped_total: sent - 4 });
+  expect(ticks + (after.dropped_total as number)).toBe(sent);
+}, 20000);
