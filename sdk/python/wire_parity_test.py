@@ -145,10 +145,11 @@ class WireParity(unittest.TestCase):
 
     def test_overloaded_mailbox_reports_the_contract_fields_in_order(self):
         # The hb_overload fixture is what the Go SDK reports for a thrall at its limit; the Python
-        # mailbox reports the same fields in the same order (poison_total arrives with the durable
-        # poison handling).
+        # mailbox reports the same fields in the same order.
         mailbox = aether._Mailbox(aether._MailboxLimits(max=100), aether.Logger(write=lambda _line: None))
         letters = [mailbox.admit(1) for _ in range(100)]
+        mailbox.give_up(letters.pop())  # a durable cast given up as poison frees its place
+        letters.append(mailbox.admit(1))
         self.assertIsNone(mailbox.admit(1))
         for _ in range(7):
             mailbox.refuse_call()
@@ -157,7 +158,6 @@ class WireParity(unittest.TestCase):
         mailbox.nats_dropped = 3  # counted from the library's errors, which a unit test does not raise
         mailbox.processed, mailbox.last_ms = 900, 2.5
         want = json.loads(golden("hb_overload"))["payload"]
-        del want["poison_total"]
         got = mailbox.snapshot()
         self.assertEqual(list(got), list(want))
         self.assertEqual(got, want)

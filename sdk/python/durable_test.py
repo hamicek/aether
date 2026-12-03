@@ -304,7 +304,9 @@ class DurableConsumerTest(_JetStreamTest):
         self.assertIn("dropping a message that is not an envelope", [json.loads(line)["msg"] for line in lines])
 
 
-class DurableThrallTest(_JetStreamTest):
+class _ThrallTest(_JetStreamTest):
+    """Runs durable thralls in this test's event loop, drained when the test ends."""
+
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.thralls = []
@@ -369,6 +371,8 @@ class DurableThrallTest(_JetStreamTest):
 
         return aether.def_thrall(name="", init=lambda _ctx: None, handle_cast={"tick": tick})
 
+
+class DurableThrallTest(_ThrallTest):
     async def test_a_full_mailbox_pauses_the_genserver_consumer(self):
         total, room = 30, 4
         await self._provision("gs", total)

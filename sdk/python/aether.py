@@ -29,7 +29,7 @@ from typing import Any, Awaitable, Callable, Optional
 import nats
 from nats.aio.subscription import DEFAULT_SUB_PENDING_MSGS_LIMIT
 from nats.errors import MaxPayloadError, SlowConsumerError
-from nats.js.errors import KeyNotFoundError, NotFoundError
+from nats.js.errors import BucketNotFoundError, KeyNotFoundError, NotFoundError
 
 
 # --- structured logging (mirrors internal/obs and the TS SDK log.ts) ---
@@ -263,7 +263,7 @@ def _connect_kwargs(
     if error_cb is not None:
         kwargs["error_cb"] = error_cb
     return kwargs
-from nats.js.api import AckPolicy, ConsumerConfig, ConsumerInfo, DeliverPolicy
+from nats.js.api import AckPolicy, ConsumerConfig, ConsumerInfo, DeliverPolicy, KeyValueConfig, StorageType
 
 
 # --- subjects (must match the Go and TS sides) ---
@@ -604,8 +604,9 @@ class _Mailbox:
     timeout, and a durable cast, which its consumer fetched only because there was room for it.
 
     An admitted message ends exactly once: finish when its handler ran (after started), release
-    when it left without running (dropped past its deadline, refused, cancelled while it waited).
-    So depth - running is what is still waiting.
+    when it left without running (dropped past its deadline, refused, cancelled while it waited),
+    give_up when it was a durable cast given up as poison. So depth - running is what is still
+    waiting.
 
     A stretch of refusals is an overload episode, logged once when it begins and once when the
     mailbox has drained to half its limit, with what the episode turned away. The subscriptions the
@@ -625,6 +626,7 @@ class _Mailbox:
         self.overloaded = 0  # calls refused because the mailbox was full
         self.dropped = 0  # casts dropped because the mailbox was full
         self.nats_dropped = 0  # messages the NATS library discarded at its pending limit
+        self.poisoned = 0  # durable casts given up as poison
         self._episode: Optional[_OverloadEpisode] = None
         self._feeds: list = []  # the library subscriptions the mailbox is fed from
         self._closed = False
@@ -686,6 +688,12 @@ class _Mailbox:
             episode, self._episode = self._episode, None
             self._log.info(f"mailbox recovered: refused {episode.refused} calls and dropped "
                            f"{episode.dropped} casts while full")
+
+    def give_up(self, letter: _Letter) -> None:
+        """A durable cast is given up as poison: it leaves the mailbox without its handler running,
+        and is counted."""
+        self.poisoned += 1
+        self.release(letter)
 
     def expired(self) -> None:
         """Count a call dropped unexecuted past its deadline (the message itself still ends with
@@ -767,6 +775,8 @@ class _Mailbox:
             m["dropped_total"] = self.dropped
         if self.nats_dropped > 0:
             m["nats_dropped_total"] = self.nats_dropped
+        if self.poisoned > 0:
+            m["poison_total"] = self.poisoned
         return m
 
 
@@ -1151,6 +1161,123 @@ def _or_new_trace(trace: str) -> str:
     return trace if trace else _new_trace()
 
 
+# How long a delivery ledger entry outlives its last write (the bucket's max age): it clears the
+# orphans of casts acked by a process that died before it could delete their entry.
+_DELIVERY_TTL = 24 * 60 * 60  # seconds
+
+
+def _delivery_key(app: str, name: str, stream_seq: int) -> str:
+    """The ledger key of the cast stored at stream_seq in the durable mailbox of thrall name."""
+    return f"{app}.{name}.{stream_seq}"
+
+
+class _DeliveryLedger:
+    """How many times a durable thrall has started its handler on each redelivered cast that has not
+    finished yet, kept in the KV bucket _DELIVERY_BUCKET, so a cast that keeps crashing the thrall
+    is given up as poison after max_deliver starts (mirrors the Go and TS SDKs).
+
+    Only a start on a redelivery is recorded: the first delivery reads and writes nothing, so the hot
+    path stays as it was, and a poison cast gets at most max_deliver starts. A cast fetched in a
+    batch a crash cut short before its turn comes back with a higher delivery count but no entry,
+    so its count begins with its first real start and the innocent rest of the batch survives a
+    crash loop. A finished cast's entry is deleted; an orphan expires with the bucket's max age.
+
+    The ledger never gives up a cast it cannot account for. A bucket that can be neither opened nor
+    created turns the ledger off, with one warning when the thrall starts; a read or a write that
+    fails lets the handler run with its start not counted, with one warning per stretch of
+    failures."""
+
+    def __init__(self, kv: Any, app: str, name: str, max_deliver: int, log: Any) -> None:
+        self.max_deliver = max_deliver
+        self._kv = kv  # None while the ledger is off
+        self._app = app
+        self._name = name
+        self._log = log
+        self._failing = False  # inside a stretch of failed reads or writes, already warned about
+
+    @classmethod
+    async def open(cls, js: Any, app: str, name: str, max_deliver: int, log: Any) -> "_DeliveryLedger":
+        """Attach to the bucket the lord provisions, creating it the way the lord does when it is
+        missing (a lord that predates the ledger). The ledger is off when neither works."""
+        try:
+            kv = await cls._bucket(js)
+        except Exception as ex:  # noqa: BLE001
+            log.warn("delivery ledger unavailable: a durable cast that keeps crashing the thrall is never "
+                     "given up as poison", bucket=_DELIVERY_BUCKET, err=repr(ex))
+            kv = None
+        return cls(kv, app, name, max_deliver, log)
+
+    @staticmethod
+    async def _bucket(js: Any) -> Any:
+        try:
+            return await js.key_value(_DELIVERY_BUCKET)
+        except BucketNotFoundError:
+            pass
+        config = KeyValueConfig(bucket=_DELIVERY_BUCKET, history=1, ttl=_DELIVERY_TTL, storage=StorageType.FILE)
+        try:
+            return await js.create_key_value(config)
+        except Exception as create_err:  # noqa: BLE001
+            try:  # another thrall, or the lord, may have created it in the meantime
+                return await js.key_value(_DELIVERY_BUCKET)
+            except Exception:  # noqa: BLE001
+                raise create_err from None
+
+    def is_poison(self, starts: int) -> bool:
+        """Whether a cast whose handler has started starts times on redeliveries (plus once, not
+        recorded, on its first delivery) has used up its starts."""
+        return starts >= self.max_deliver - 1
+
+    async def starts(self, stream_seq: int) -> Optional[int]:
+        """The handler starts recorded for the cast at stream_seq, 0 when there are none. None when
+        the ledger cannot tell (it is off, or the read failed): the cast is then not accounted for."""
+        if self._kv is None:
+            return None
+        key = self._key(stream_seq)
+        try:
+            entry = await self._kv.get(key)
+        except KeyNotFoundError:  # also a deleted entry
+            self._failing = False
+            return 0
+        except Exception as ex:  # noqa: BLE001
+            self._failed(ex)
+            return None
+        self._failing = False
+        value = entry.value or b""
+        if re.fullmatch(rb"[0-9]+", value):
+            return int(value)
+        self._log.warn("unreadable delivery ledger entry, taken as no handler starts",
+                       key=key, value=value.decode(errors="replace"))
+        return 0
+
+    async def record(self, stream_seq: int, starts: int) -> bool:
+        """Record that the handler has started starts times on the cast at stream_seq. False when
+        the write failed: the start is not counted."""
+        try:
+            await self._kv.put(self._key(stream_seq), str(starts).encode())
+        except Exception as ex:  # noqa: BLE001
+            self._failed(ex)
+            return False
+        self._failing = False
+        return True
+
+    async def forget(self, stream_seq: int) -> None:
+        """Delete the entry of the cast at stream_seq, which is finished. A failure leaves an
+        orphan that the bucket's max age clears."""
+        try:
+            await self._kv.delete(self._key(stream_seq))
+        except Exception as ex:  # noqa: BLE001
+            self._log.debug("deleting a delivery ledger entry failed", key=self._key(stream_seq), err=repr(ex))
+
+    def _key(self, stream_seq: int) -> str:
+        return _delivery_key(self._app, self._name, stream_seq)
+
+    def _failed(self, ex: Exception) -> None:
+        if not self._failing:
+            self._failing = True
+            self._log.warn("delivery ledger failed: durable casts run with their handler starts not counted "
+                           "until it works again", bucket=_DELIVERY_BUCKET, err=repr(ex))
+
+
 # Durable consumer tuning (mirrors the Go/TS SDKs). Fetching a batch amortizes the per-message
 # server round-trip a fetch(1) loop pays per cast; the batch is processed and acked in arrival
 # order, so FIFO holds in the happy path. A batch is never larger than the room left in the
@@ -1176,6 +1303,12 @@ class _DurableConsumer:
     the cast synchronously, for a handler that escalates and must not have it redelivered into a
     crash loop. Each cast is acked after on_cast returns, in arrival order.
 
+    A cast whose handler keeps crashing the thrall (a crash, an OOM kill: the process dies with the
+    cast unacknowledged) is given up as poison once its handler has started max_deliver times
+    (AETHER_MAX_DELIVER): when its turn comes again it is terminated without a handler, logged and
+    counted in the mailbox. The starts are counted in a _DeliveryLedger, from the second delivery
+    on.
+
     Every fetched cast not yet acked - waiting for its turn or running - is reported in progress
     every ack wait / 3, so neither a slow handler nor a long batch is redelivered while the process
     lives and stays connected. A handler that blocks the event loop holds the reports up too.
@@ -1193,13 +1326,17 @@ class _DurableConsumer:
         self._mailbox = mailbox
         self._log = log
         self._on_cast = on_cast
-        self._unacked: deque = deque()  # the fetched casts not yet acked, in arrival order
+        self._unacked: deque = deque()  # the fetched casts not yet settled, in arrival order
+        max_deliver = _positive_int_env(_ENV_MAX_DELIVER, DEFAULT_MAX_DELIVER)
+        self._ledger = _DeliveryLedger(None, app, name, max_deliver, log)  # off until run opens its bucket
 
     async def run(self) -> None:
         """Fetch and handle casts until the mailbox closes."""
         psub = await self._subscribe()
         if psub is None:
             return
+        self._ledger = await _DeliveryLedger.open(self._nc.jetstream(), self._app, self._name,
+                                                  self._ledger.max_deliver, self._log)
         ack_wait = await self._ack_wait(psub)
         reporter = asyncio.create_task(self._report_in_progress(ack_wait / 3))
         # A cast is not reported until its fetch returns: a fetch as long as the ack wait would let
@@ -1253,26 +1390,81 @@ class _DurableConsumer:
         return ack_wait if ack_wait and ack_wait > 0 else _DURABLE_ACK_WAIT
 
     async def _handle(self, msgs: list) -> None:
-        """Handle one fetched batch in arrival order, each cast acked after its handler. A drain
+        """Handle one fetched batch in arrival order, each cast settled after its handler. A drain
         ends the batch before the next cast's turn."""
         waiting = deque((m, self._mailbox.enter(len(m.data))) for m in msgs)
         self._unacked.extend(msgs)
         try:
             while waiting and not self._mailbox.closed:
-                m, letter = waiting.popleft()  # from here on, the letter is on_cast's to end
-                e = _as_envelope(m.data, self._log, m.subject)
-                if e is None:
-                    self._mailbox.release(letter)  # acked below, or it would come back forever
-                else:
-                    await self._on_cast(e, letter, m.ack_sync)
-                self._unacked.popleft()
-                await m.ack()
+                m, letter = waiting.popleft()  # from here on, the letter is this turn's to end
+                await self._take_turn(m, letter)
         finally:
             # What a drain (or a cancel) leaves of the batch stays unacknowledged, to be redelivered;
             # only its places in the mailbox are given back.
             for _, letter in waiting:
                 self._mailbox.release(letter)
             self._unacked.clear()
+
+    async def _take_turn(self, m: Any, letter: _Letter) -> None:
+        """Handle the cast m, whose turn has come, and settle it: acked once its handler is done,
+        or terminated without one when it is poison. Ends its letter either way."""
+        e = _as_envelope(m.data, self._log, m.subject)
+        if e is None:
+            self._mailbox.release(letter)  # acked all the same, or it would come back forever
+            await self._ack(m)
+            return
+
+        # A redelivered cast's handler may have crashed the thrall: count this start, or give up.
+        meta = m.metadata
+        seq, deliveries = meta.sequence.stream, meta.num_delivered
+        recorded = False  # whether this start is in the ledger, its entry deleted once the handler is done
+        if deliveries > 1:
+            starts = await self._ledger.starts(seq)
+            if starts is not None:
+                if self._ledger.is_poison(starts):
+                    await self._give_up(m, e, letter, seq, deliveries, starts)
+                    return
+                recorded = await self._ledger.record(seq, starts + 1)
+
+        acked = False  # by the handler itself, on its way to escalate
+
+        async def ack_sync() -> None:
+            # The handler escalates and the process dies right after this ack: the entry goes first.
+            nonlocal recorded, acked
+            if recorded:
+                recorded = False
+                await self._ledger.forget(seq)
+            self._unacked.popleft()  # m: casts are settled in arrival order
+            acked = True
+            await m.ack_sync()
+
+        await self._on_cast(e, letter, ack_sync)
+        if not acked:
+            await self._ack(m)
+        if recorded:
+            await self._ledger.forget(seq)
+
+    async def _give_up(self, m: Any, e: dict, letter: _Letter, seq: int, deliveries: int, starts: int) -> None:
+        """Terminate the poison cast m without a handler, so the server never delivers it again."""
+        self._unacked.popleft()  # m: casts are settled in arrival order
+        try:
+            await m.term()
+        except Exception as ex:  # noqa: BLE001
+            # It comes back after the ack wait with its entry kept, and is given up then.
+            self._mailbox.release(letter)
+            self._log.warn("terminating a poison durable cast failed, it is given up when it comes back",
+                           stream_seq=seq, err=repr(ex))
+            return
+        self._mailbox.give_up(letter)
+        self._log.error(f"durable cast given up as poison after {starts + 1} handler starts "
+                        f"(max_deliver {self._ledger.max_deliver})",
+                        op=e.get("op") or "", id=e.get("id") or "", trace=e.get("trace") or "",
+                        stream_seq=seq, deliveries=deliveries)
+        await self._ledger.forget(seq)
+
+    async def _ack(self, m: Any) -> None:
+        self._unacked.popleft()  # m: casts are settled in arrival order
+        await m.ack()
 
     async def _report_in_progress(self, every: float) -> None:
         """Tell the server, every interval, that each fetched cast not yet acked is still being
@@ -1296,7 +1488,16 @@ class _DurableConsumer:
             closing.cancel()
             if not work.done():
                 work.cancel()
+                # nats-py turns the cancel of a fetch into ConnectionClosedError when the connection
+                # closes under it (a drain, a crash); nobody waits for that outcome any more.
+                work.add_done_callback(_discard_outcome)
         return work.result() if work in done else None
+
+
+def _discard_outcome(task: asyncio.Future) -> None:
+    """Retrieve the outcome of an abandoned task, so its exception is not reported as unhandled."""
+    if not task.cancelled():
+        task.exception()
 
 
 # Handler shapes hold the GenServer semantics:
