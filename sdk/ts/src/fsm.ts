@@ -14,9 +14,9 @@ import { newLogger, type Logger } from "./log";
 import { appendEvent } from "./rebuild";
 import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
+import { consumeDurableCast } from "./durable";
 import {
   subscribeVerb,
-  consumeDurableCast,
   startHeartbeat,
   okReply,
   errReply,
@@ -285,14 +285,16 @@ export async function startFSM<D>(def: FSMDef<D>): Promise<void> {
     cast: (e, slot) => void onCast(e, slot).catch((err) => log.error("fsm event failed outside its reaction", { op: e.op, err: String(err) })),
   };
 
-  // The subscriptions the machine reads its events from; a drain closes them first.
+  // The subscriptions the machine reads its events from, and the durable reader; a drain stops
+  // them first.
   const inbound: Subscription[] = [];
+  let durableCasts: Promise<void> | undefined;
   if (durable) {
     inbound.push(subscribeMailbox(nc, subjects.call(env.app, name), mailbox, routes, log));
     inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // info is out-of-band; not an FSM event yet
-    // awaits onCast -> processes before ack; a durable cast is already taken from the stream, so
-    // it takes its place without the admission rule
-    void consumeDurableCast(nc, env.app, name, (e, _ack, bytes) => onCast(e, mailbox.occupy(bytes)));
+    // awaits onCast -> processes before ack; a durable cast already holds its place in the mailbox
+    // from the moment the reader took it, so no admission rule applies to it
+    durableCasts = consumeDurableCast(nc, env.app, name, mailbox, log, (e, slot) => onCast(e, slot));
   } else {
     inbound.push(subscribeMailbox(nc, subjects.data(env.app, name), mailbox, routes, log));
   }
@@ -302,8 +304,11 @@ export async function startFSM<D>(def: FSMDef<D>): Promise<void> {
     for await (const msg of ctlSub) {
       const e = decode(msg.data);
       if (e.op === "drain" || e.op === "shutdown") {
-        // Stop reading, then finish every event already admitted before terminating.
+        // Stop reading (the durable reader finishes the cast whose turn has come and leaves the
+        // rest of its batch for redelivery), then finish every event already admitted.
         for (const sub of inbound) sub.unsubscribe();
+        mailbox.close();
+        await durableCasts;
         await machine.drain();
         machine.stop();
         await def.terminate?.(e.op, machine.state(), machine.data());

@@ -312,6 +312,25 @@ test("whenVacant resolves once the count limit has room again", async () => {
   mailbox.release(c);
 });
 
+test("a closed mailbox has no vacancies and wakes whoever waits for one", async () => {
+  const mailbox = new Mailbox(limits(1), quiet);
+  const held = mailbox.occupy(0);
+  let closed = false;
+  const closing = mailbox.whenClosed().then(() => (closed = true));
+  const waiting = mailbox.whenVacant();
+
+  mailbox.close();
+  await waiting; // the durable reader waiting for room is not left behind by a drain
+  await closing;
+  expect(closed).toBe(true);
+  expect(mailbox.closed).toBe(true);
+  mailbox.release(held);
+  expect(mailbox.vacancies()).toBe(0); // room again, but nothing more is to be taken
+  await mailbox.whenVacant(); // resolves at once: the reader sees closed and stops
+  mailbox.close(); // idempotent
+  expect(mailbox.snapshot().mailbox_depth).toBe(0);
+});
+
 // A minimal ctx: the FSM and event handlers below do not touch NATS.
 function testCtx(): Ctx {
   return {

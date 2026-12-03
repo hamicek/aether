@@ -1,0 +1,262 @@
+// The durable mailbox reader (DESIGN §13, AE-086): how a durable thrall takes the casts captured in
+// its JetStream stream into its bounded mailbox, mirroring the Go SDK's consumeDurableCast and the
+// Python SDK's _cast_pull_loop.
+//
+// It is a fetch loop rather than consume(): consume() keeps casts in a buffer of its own, where
+// they hold no place in the mailbox and cannot be reported as in progress, so a slow handler let
+// the casts behind it outlive their AckWait and be delivered a second time.
+
+import { AckPolicy, DeliverPolicy, millis, nanos, type Consumer, type ConsumerMessages, type JsMsg, type NatsConnection } from "nats";
+import { decode, type Envelope } from "./envelope";
+import { subjects } from "./subjects";
+import type { Logger } from "./log";
+import type { Mailbox, Slot } from "./mailbox";
+
+// Durable consumer config (mirrors the Go/Python SDKs). ack_wait bounds how long a delivered but
+// unacknowledged cast may sit before the server redelivers it; max_ack_pending caps the casts
+// handed out and not yet acknowledged. Both apply only when the consumer is first created: an
+// existing one (it survived a crash, or an operator made it) keeps its config, and the reader
+// reports progress against that consumer's own ack_wait.
+const durableAckWaitMs = 30_000;
+const durableMaxAckPending = 512;
+
+// One fetch asks for at most this many casts, and never for more than the mailbox has vacancies.
+const durableBatchSize = 128;
+// How long one fetch stays open. Each cast is handed over the moment it arrives, so this adds no
+// latency: it only spaces the pull requests of an idle thrall, and closing the mailbox cuts it short.
+const durableFetchExpiresMs = 5_000;
+// The pause after a failed fetch before the next one, so a missing consumer does not spin.
+const durableRetryMs = 1_000;
+
+// DurableCastHandler runs one durable cast that holds slot in the mailbox. It owns the slot, as a
+// mailbox route does, and settles once the cast's handler has run. ackDurable acknowledges the
+// cast and waits for the server; a handler that escalates calls it before the process exits, so
+// the poison cast is not redelivered into a crash loop.
+export type DurableCastHandler = (e: Envelope, slot: Slot, ackDurable: () => Promise<void>) => Promise<void>;
+
+// consumeDurableCast reads the thrall's casts from its durable JetStream consumer, with explicit
+// ack, into mailbox. While the thrall is down, casts accumulate in the stream (the lord created
+// it) and are drained on its return. At-least-once -> handlers must be idempotent.
+//
+//   - Casts are taken only into vacant places: a fetch asks for min(128, mailbox.vacancies()), and
+//     with no vacancy the loop waits for one. Every cast holds its place from the moment it is
+//     taken, so mailbox_depth counts the whole batch.
+//   - The casts are handed to onCast one at a time in delivery order, each acknowledged after its
+//     handler, exactly as before.
+//   - Every cast taken and not yet acknowledged, waiting or in its handler, is reported to the
+//     server as in progress every AckWait/3, so no cast this process holds is redelivered however
+//     long the handlers before it take.
+//   - Closing the mailbox (a drain) stops it: no further fetch, the cast whose turn has come
+//     finishes and is acknowledged, and the casts behind it give their places back unprocessed and
+//     unacknowledged - the server delivers them again after AckWait, to the next process. Working
+//     through up to a whole batch would outlast the lord's grace period, and a durable cast left
+//     unfinished is not lost.
+//
+// The returned promise resolves once the loop has stopped: after a drain, or when the connection
+// closes. It rejects only when the consumer cannot be reached at all.
+export async function consumeDurableCast(
+  nc: NatsConnection,
+  app: string,
+  name: string,
+  mailbox: Mailbox,
+  log: Logger,
+  onCast: DurableCastHandler,
+): Promise<void> {
+  const consumer = await attachConsumer(nc, app, name);
+  const taken = new TakenCasts(mailbox, log, await ackWaitMs(consumer, log));
+  const stopping = () => mailbox.closed || nc.isClosed();
+
+  // A fetch in progress is cut short the moment the loop is to stop, so an idle durable thrall
+  // drains at once instead of waiting out the fetch.
+  let fetching: ConsumerMessages | undefined;
+  const stopFetching = () => fetching?.stop();
+  void mailbox.whenClosed().then(stopFetching);
+  void nc.closed().then(stopFetching);
+
+  // take runs ahead of the handlers: it fetches into vacancies while they work through what it
+  // has taken, so the next batch is on its way before the last one is done.
+  const take = async (): Promise<void> => {
+    while (!stopping()) {
+      await mailbox.whenVacant();
+      const batchSize = Math.min(durableBatchSize, mailbox.vacancies());
+      if (batchSize === 0) continue; // full again (a call was admitted meanwhile), or closed
+      try {
+        fetching = await consumer.fetch({ max_messages: batchSize, expires: durableFetchExpiresMs });
+        if (stopping()) break; // stopped while the fetch was being set up, before it could be cut short
+        for await (const msg of fetching) {
+          if (stopping()) break; // arrived after the stop: left unacknowledged for redelivery
+          taken.take(msg);
+        }
+      } catch (err) {
+        if (stopping()) break;
+        log.warn("fetching durable casts failed; retrying", { err: String(err) });
+        await Promise.race([pause(durableRetryMs), mailbox.whenClosed(), nc.closed()]);
+      } finally {
+        fetching?.stop();
+        fetching = undefined;
+      }
+    }
+    taken.close();
+  };
+
+  const handOver = async (): Promise<void> => {
+    for (let cast = await taken.next(); cast; cast = await taken.next()) {
+      await handle(cast);
+    }
+  };
+
+  // handle runs one cast and only then acknowledges it (at-least-once, in delivery order).
+  const handle = async ({ msg, slot }: TakenCast): Promise<void> => {
+    let e: Envelope;
+    try {
+      e = decode(msg.data);
+    } catch (err) {
+      // Not an envelope: no handler can ever take it, so it is acknowledged rather than redelivered.
+      log.warn("ignoring a durable cast that is not an envelope", { seq: msg.seq, bytes: msg.data.length, err: String(err) });
+      mailbox.release(slot);
+      acknowledge(msg);
+      return;
+    }
+    try {
+      await onCast(e, slot, async () => {
+        await msg.ackAck();
+      });
+    } catch (err) {
+      // onCast answers its handler's failures itself; this one happened outside the handler.
+      log.error("handling a durable cast failed outside its handler", { op: e.op, trace: e.trace, err: String(err) });
+    }
+    acknowledge(msg);
+  };
+
+  const acknowledge = (msg: JsMsg): void => {
+    try {
+      msg.ack();
+    } catch (err) {
+      log.warn("acknowledging a durable cast failed; the server will deliver it again", { seq: msg.seq, err: String(err) });
+    } finally {
+      taken.settle(msg);
+    }
+  };
+
+  await Promise.all([take(), handOver()]);
+}
+
+// attachConsumer creates the thrall's durable consumer, or attaches to the one that already exists
+// (it survived the thrall's crash) with its config as it is.
+async function attachConsumer(nc: NatsConnection, app: string, name: string): Promise<Consumer> {
+  const stream = subjects.stream(app, name);
+  const jsm = await nc.jetstreamManager();
+  try {
+    await jsm.consumers.add(stream, {
+      durable_name: name,
+      ack_policy: AckPolicy.Explicit,
+      filter_subject: subjects.cast(app, name),
+      deliver_policy: DeliverPolicy.All,
+      ack_wait: nanos(durableAckWaitMs),
+      max_ack_pending: durableMaxAckPending,
+    });
+  } catch {
+    // the durable consumer already exists - attach to it as it is
+  }
+  return nc.jetstream().consumers.get(stream, name);
+}
+
+// ackWaitMs is the consumer's own AckWait: the one it was created with, which need not be ours.
+// When it cannot be read, the default it was most likely created with.
+async function ackWaitMs(consumer: Consumer, log: Logger): Promise<number> {
+  try {
+    const ackWait = (await consumer.info(true)).config.ack_wait;
+    if (ackWait && ackWait > 0) return millis(ackWait);
+  } catch (err) {
+    log.warn("reading the durable consumer's ack wait failed; assuming the default", { ack_wait_ms: durableAckWaitMs, err: String(err) });
+  }
+  return durableAckWaitMs;
+}
+
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// TakenCast is a cast taken from the stream, with the place it holds in the mailbox.
+interface TakenCast {
+  readonly msg: JsMsg;
+  readonly slot: Slot;
+}
+
+// TakenCasts are the casts a durable thrall has taken from its stream and not yet acknowledged.
+// Those still waiting for their turn form a queue in delivery order; each holds its place in the
+// mailbox from the moment it is taken. While any is unacknowledged, a ticker reports them all to
+// the server as in progress every ackWait/3, the cast in its handler included, so the server keeps
+// them with this process. An idle thrall has no ticker.
+class TakenCasts {
+  private readonly waiting: TakenCast[] = [];
+  private readonly unacked = new Set<JsMsg>();
+  private ticker: ReturnType<typeof setInterval> | undefined;
+  private wakeNext: (() => void) | undefined;
+  private closed = false;
+
+  constructor(
+    private readonly mailbox: Mailbox,
+    private readonly log: Logger,
+    private readonly ackWaitMs: number,
+  ) {}
+
+  // take queues a cast just taken from the stream: it holds its place in the mailbox from now on.
+  take(msg: JsMsg): void {
+    this.waiting.push({ msg, slot: this.mailbox.occupy(msg.data.length) });
+    this.unacked.add(msg);
+    this.ticker ??= setInterval(() => this.reportInProgress(), this.ackWaitMs / 3);
+    this.wake();
+  }
+
+  // next resolves with the cast whose turn has come, once there is one, and with undefined once the
+  // mailbox or the queue is closed: from a drain on, no cast is handed over, even one already taken.
+  async next(): Promise<TakenCast | undefined> {
+    while (this.waiting.length === 0 && !this.ended()) {
+      await new Promise<void>((resolve) => (this.wakeNext = resolve));
+    }
+    return this.ended() ? undefined : this.waiting.shift();
+  }
+
+  // settle ends a cast that has been acknowledged (or whose acknowledgement failed): it is no
+  // longer reported as in progress.
+  settle(msg: JsMsg): void {
+    this.unacked.delete(msg);
+    if (this.unacked.size === 0 && this.ticker !== undefined) {
+      clearInterval(this.ticker);
+      this.ticker = undefined;
+    }
+  }
+
+  // close ends the queue: the casts still waiting give their places back without being handled or
+  // acknowledged, and next resolves with undefined from now on. The cast already handed over is
+  // still reported as in progress until it is settled.
+  close(): void {
+    this.closed = true;
+    for (const { msg, slot } of this.waiting.splice(0)) {
+      this.mailbox.release(slot);
+      this.settle(msg);
+    }
+    this.wake();
+  }
+
+  private ended(): boolean {
+    return this.closed || this.mailbox.closed;
+  }
+
+  private wake(): void {
+    const wake = this.wakeNext;
+    this.wakeNext = undefined;
+    wake?.();
+  }
+
+  private reportInProgress(): void {
+    for (const msg of this.unacked) {
+      try {
+        msg.working();
+      } catch (err) {
+        this.log.debug("reporting a durable cast in progress failed", { seq: msg.seq, err: String(err) });
+      }
+    }
+  }
+}

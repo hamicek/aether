@@ -91,6 +91,9 @@ export class Mailbox {
   // The serialized queue: tail settles when the last enqueued job has, and never rejects.
   private tail: Promise<void> = Promise.resolve();
   private vacancyWaiters: Array<() => void> = [];
+  private isClosed = false;
+  private readonly closing: Promise<void>;
+  private signalClosed!: () => void;
 
   constructor(
     limits: MailboxLimits,
@@ -98,6 +101,7 @@ export class Mailbox {
   ) {
     this.max = limits.max;
     this.maxBytes = limits.maxBytes;
+    this.closing = new Promise((resolve) => (this.signalClosed = resolve));
   }
 
   // admit takes a place for a message of the given size if the admission rule lets it in, and
@@ -110,7 +114,8 @@ export class Mailbox {
 
   // occupy takes a place without asking the admission rule, for what the mailbox must never turn
   // away: an FSM state timeout, and a durable cast already taken from its stream (the durable
-  // loop takes only as many as there are vacancies; see vacancies and whenVacant).
+  // reader takes only as many as there are vacancies, and nothing once the mailbox is closed; see
+  // vacancies, whenVacant and close).
   occupy(bytes: number): Slot {
     this.depth++;
     this.bytes += bytes;
@@ -170,11 +175,14 @@ export class Mailbox {
       this.log.info(`mailbox recovered: refused ${this.episode.refused} calls and dropped ${this.episode.dropped} casts while full`);
       this.episode = undefined;
     }
-    if (this.depth < this.max && this.vacancyWaiters.length > 0) {
-      const waiters = this.vacancyWaiters;
-      this.vacancyWaiters = [];
-      for (const wake of waiters) wake();
-    }
+    if (this.depth < this.max) this.wakeVacancyWaiters();
+  }
+
+  private wakeVacancyWaiters(): void {
+    if (this.vacancyWaiters.length === 0) return;
+    const waiters = this.vacancyWaiters;
+    this.vacancyWaiters = [];
+    for (const wake of waiters) wake();
   }
 
   // panicked counts a handler crash the thrall contained (the message itself still ends with finish).
@@ -182,16 +190,37 @@ export class Mailbox {
     this.panics++;
   }
 
-  // vacancies is how many more messages the count limit admits right now.
+  // vacancies is how many more messages the count limit admits right now; none once the mailbox
+  // is closed.
   vacancies(): number {
-    return Math.max(0, this.max - this.depth);
+    return this.isClosed ? 0 : Math.max(0, this.max - this.depth);
   }
 
   // whenVacant resolves once the mailbox holds fewer than max messages - at once if it already
-  // does. For a durable thrall, which takes casts from its stream only into vacant places.
+  // does - or once it is closed, so a waiter is never left behind by a drain. For a durable
+  // thrall, which takes casts from its stream only into vacant places.
   whenVacant(): Promise<void> {
-    if (this.depth < this.max) return Promise.resolve();
+    if (this.isClosed || this.depth < this.max) return Promise.resolve();
     return new Promise((resolve) => this.vacancyWaiters.push(resolve));
+  }
+
+  // close marks the end of reading: a drain closes the mailbox once it has stopped its
+  // subscriptions, and from then on the durable reader takes nothing more from its stream. What the
+  // mailbox already holds is finished as before (idle still resolves once it is). Idempotent.
+  close(): void {
+    if (this.isClosed) return;
+    this.isClosed = true;
+    this.signalClosed();
+    this.wakeVacancyWaiters();
+  }
+
+  get closed(): boolean {
+    return this.isClosed;
+  }
+
+  // whenClosed resolves once close has been called.
+  whenClosed(): Promise<void> {
+    return this.closing;
   }
 
   // enqueue runs job on the serialized queue once every job enqueued before it has settled; the

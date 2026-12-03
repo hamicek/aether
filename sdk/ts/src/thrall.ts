@@ -1,4 +1,4 @@
-import { AckPolicy, DeliverPolicy, ErrorCode, nanos, type NatsConnection, type NatsError, type Subscription } from "nats";
+import { ErrorCode, type NatsConnection, type NatsError, type Subscription } from "nats";
 import { decode, encode, ErrorType, type Envelope, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv, type Env } from "./connection";
@@ -10,6 +10,7 @@ import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv }
 import { DedupCache, dedupKey } from "./dedup";
 import { deadlineSkewMs, expiredReply, expiresInMs, overdueMs } from "./deadline";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
+import { consumeDurableCast } from "./durable";
 
 // Handler shapes hold the GenServer semantics:
 //   handleCall: (payload, state) => [reply, newState]
@@ -450,7 +451,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
         const dkey = dedup ? dedupKey(e) : ""; // empty (no idem and no id) -> not deduped
         if (dkey) {
           const [, seen] = dedup!.get(dkey);
-          if (seen) return; // already processed; a durable cast is acked by the consume loop
+          if (seen) return; // already processed; a durable cast is acked by the durable reader
         }
         try {
           state = await handler(e.payload, state, ctx);
@@ -491,15 +492,17 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     cast: (e, slot) => void onCast(e, slot).catch((err) => log.error("handling a cast failed outside its handler", { op: e.op, trace: e.trace, err: String(err) })),
   };
 
-  // The core subscriptions this thrall reads its messages from; a drain closes them first.
+  // The core subscriptions this thrall reads its messages from, and the durable reader; a drain
+  // stops them first.
   const inbound: Subscription[] = [];
+  let durableCasts: Promise<void> | undefined;
   if (durable) {
-    // Durable thrall: call/info over core (synchronous), cast via JetStream (survives a crash). A
-    // durable cast is already taken from the stream when it reaches the mailbox, so it takes its
-    // place without the admission rule.
+    // Durable thrall: call/info over core (synchronous), cast via JetStream (survives a crash). The
+    // reader takes casts from the stream into the mailbox's vacant places, each already holding its
+    // place, so no admission rule applies to them.
     inbound.push(subscribeMailbox(nc, subjects.call(env.app, name), mailbox, routes, log));
     inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // TODO handleInfo
-    void consumeDurableCast(nc, env.app, name, (e, ack, bytes) => onCast(e, mailbox.occupy(bytes), ack));
+    durableCasts = consumeDurableCast(nc, env.app, name, mailbox, log, onCast);
   } else {
     // Non-durable thrall: a single wildcard subscription over call/cast/info (FIFO).
     inbound.push(subscribeMailbox(nc, subjects.data(env.app, name), mailbox, routes, log));
@@ -513,9 +516,13 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       if (e.op === "drain" || e.op === "shutdown") {
         // Stop reading first, as the Go SDK does: with the subscriptions closed nothing new is
         // admitted (a caller is told at once that nobody is listening, instead of waiting for a
-        // reply that will not come). Then finish everything already admitted: the pooled calls
-        // that are running or waiting for a slot, then the mailbox queue.
+        // reply that will not come), and with the mailbox closed the durable reader takes nothing
+        // more and hands over nothing more: it finishes the cast whose turn has come and leaves
+        // the rest of its batch for redelivery. Then finish everything already admitted: the
+        // pooled calls that are running or waiting for a slot, then the mailbox queue.
         for (const sub of inbound) sub.unsubscribe();
+        mailbox.close();
+        await durableCasts;
         await pool?.drain();
         await mailbox.idle();
         await def.terminate?.(e.op, state);
@@ -543,50 +550,6 @@ export function subscribeVerb(
     }
   })();
   return sub;
-}
-
-// Durable consumer tuning (mirrors the Go/Python SDKs). Unlike those two, the TS SDK never
-// fetched one message at a time - consume() already pulls in batches internally - so there is
-// no batch size to set here; what was missing is the ack bounds. ack_wait bounds how long a
-// delivered-but-unacked message may sit before redelivery; max_ack_pending caps the in-flight
-// unacked messages the server hands the consumer. Both are consumer config, so they apply when
-// the durable consumer is first created (an existing one, survived a crash, keeps its config).
-const durableAckWaitMs = 30_000;
-const durableMaxAckPending = 512;
-
-// consumeDurableCast: reads casts from a durable JetStream consumer with explicit ack.
-// While the thrall is down, casts accumulate in the stream (the lord created it) and are
-// drained on its return. At-least-once -> handlers must be idempotent.
-export async function consumeDurableCast(
-  nc: NatsConnection,
-  app: string,
-  name: string,
-  onCast: (e: Envelope, ackDurable: () => Promise<void>, bytes: number) => Promise<void>,
-): Promise<void> {
-  const stream = subjects.stream(app, name);
-  const jsm = await nc.jetstreamManager();
-  try {
-    await jsm.consumers.add(stream, {
-      durable_name: name,
-      ack_policy: AckPolicy.Explicit,
-      filter_subject: subjects.cast(app, name),
-      deliver_policy: DeliverPolicy.All,
-      ack_wait: nanos(durableAckWaitMs),
-      max_ack_pending: durableMaxAckPending,
-    });
-  } catch {
-    // the durable consumer already exists (survived the thrall crash) - just attach to it
-  }
-
-  const js = nc.jetstream();
-  const consumer = await js.consumers.get(stream, name);
-  const messages = await consumer.consume();
-  for await (const m of messages) {
-    // On escalation onCast acks (awaiting server confirmation) before it crashes, so the poison
-    // cast is not redelivered; the happy path returns here and we ack in arrival order.
-    await onCast(decode(m.data), async () => { await m.ackAck(); }, m.data.length); // process (serialized, FIFO) ...
-    m.ack(); //                                                         ... and only then ack (at-least-once)
-  }
 }
 
 // DeadlineGate stands in front of a thrall's call handlers and turns away calls whose caller has
