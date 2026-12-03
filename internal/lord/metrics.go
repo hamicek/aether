@@ -162,7 +162,7 @@ func newLordMetrics() *lordMetrics {
 	reg.Counter(metricRestarts, "thrall restarts")
 	reg.Counter(metricGaveUp, "thralls the lord gave up restarting")
 	reg.Counter(metricHeartbeatMiss, "detected heartbeat misses")
-	reg.Gauge(metricMailboxDepth, "messages a thrall has received and not finished (waiting and running)")
+	reg.Gauge(metricMailboxDepth, "messages a thrall has received and not finished: those its mailbox holds (waiting and running) and those the NATS client library holds before the mailbox has judged them")
 	reg.Gauge(metricInFlight, "handlers a thrall is running right now")
 	reg.Counter(metricPanics, "handler crashes a web thrall contained (each cost one request, not the process)")
 	reg.Gauge(metricMailboxLat, "thrall mailbox handler latency in milliseconds")

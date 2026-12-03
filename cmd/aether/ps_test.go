@@ -66,8 +66,8 @@ func TestPrintPSEmpty(t *testing.T) {
 
 // TestPrintDescribeGolden pins the mailbox and overload lines of describe for each mailbox state:
 // a quiet bounded mailbox ("none"), an overloaded one with the NATS library's count, one with a
-// poison cast (its own line, singular), and an SDK that reports no limit (the bare depth and no
-// overload line, since such a thrall cannot report one). The durable line shows only for a durable
+// poison cast (its own line, singular), and an SDK that reports no limit (a dash instead of a
+// depth, as in ps, and no overload line, since such a thrall cannot report one). The durable line shows only for a durable
 // thrall, zeros included: an idle durable consumer is a fact worth stating, not an absent one.
 func TestPrintDescribeGolden(t *testing.T) {
 	// describe prints the last error's time in local time; pin the zone so the output is stable.
@@ -126,7 +126,7 @@ node         n1
 version      -
 call ops     -
 cast ops     -
-mailbox      2 messages (no limit reported)
+mailbox      - (no limit reported)
 `,
 		"worker": `name         worker
 status       down

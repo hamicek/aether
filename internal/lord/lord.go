@@ -508,7 +508,25 @@ func (l *Lord) provisionStream(ch *child) error {
 		return err
 	}
 	l.log.Info("durable mailbox provisioned", slog.String("stream", stream), slog.String("subject", subject))
+	l.forgetDeliveries(js, ch.spec.Name)
 	return nil
+}
+
+// forgetDeliveries clears the delivery ledger's counts for a thrall whose durable mailbox the lord
+// has just created. A count is keyed by its cast's stream sequence (<app>.<name>.<seq>, see
+// wire.DeliveryBucket), and a new stream numbers its casts from 1 again: a count left behind by an
+// earlier stream of the same name - deleted, or lost with the node's storage, before the bucket's
+// max age cleared it - would be charged to an unrelated cast, which could then be given up as
+// poison before its handler ever ran. A stream the lord finds in place keeps its counts.
+//
+// Like the ledger itself this is a safety net, so a failure is a warning: a missing bucket has
+// nothing to clear, and a purge that fails leaves the old counts to expire with their max age.
+func (l *Lord) forgetDeliveries(js nats.JetStreamContext, name string) {
+	keys := "$KV." + wire.DeliveryBucket + "." + l.manifest.App + "." + name + ".>"
+	if err := js.PurgeStream("KV_"+wire.DeliveryBucket, &nats.StreamPurgeRequest{Subject: keys}); err != nil {
+		l.log.Warn("delivery ledger counts of an earlier durable mailbox could not be cleared; they expire with the ledger's max age",
+			slog.String("name", name), slog.String("bucket", wire.DeliveryBucket), slog.String("err", err.Error()))
+	}
 }
 
 // provisionDeliveryLedger idempotently creates the KV bucket in which durable thralls count the

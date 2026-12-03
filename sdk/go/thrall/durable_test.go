@@ -565,3 +565,189 @@ func TestDurableCastFetchesOnlyIntoFreePlaces(t *testing.T) {
 		}
 	}
 }
+
+// publishSizedCasts stores count casts of exactly size bytes each in the durable stream.
+func publishSizedCasts(t *testing.T, js nats.JetStreamContext, app, name string, count, size int) {
+	t.Helper()
+	for i := range count {
+		if _, err := js.Publish(wire.Cast(app, name), make([]byte, size)); err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+	}
+}
+
+// heldBytes reads the bytes the mailbox holds.
+func heldBytes(mb *mailbox) int64 {
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	return mb.bytes
+}
+
+// TestDurableCastBatchSizedByBytes: a backlog of large casts must not hold the mailbox past its
+// byte limit, or every core call is refused for as long as the backlog lasts. From the second batch
+// on, once the consumer knows how large its casts run, a batch takes only what fits into the bytes
+// left, and a call arriving while it is worked off is admitted.
+func TestDurableCastBatchSizedByBytes(t *testing.T) {
+	const (
+		app      = "dur"
+		name     = "large"
+		castSize = 10 << 10
+		maxBytes = 1 << 20
+		backlog  = 600 // several batches
+	)
+	nc, js := durableCastEnv(t, app, name)
+	publishSizedCasts(t, js, app, name, backlog, castSize)
+
+	mb := newMailbox(mailboxLimits{max: 10000, maxBytes: maxBytes}, &mailboxStats{}, discardLogger())
+	var (
+		handled    int   // touched only by the consumer goroutine until done is closed
+		firstBatch int   // the casts held while the first one was handled: the first batch
+		mostHeld   int64 // the most bytes held after the first batch
+		refused    int   // calls refused after the first batch
+		done       = make(chan struct{})
+	)
+	processCast := func(*letter, func()) {
+		handled++
+		if handled == 1 {
+			firstBatch = mb.snapshot().MailboxDepth
+		} else if handled > firstBatch {
+			mostHeld = max(mostHeld, heldBytes(mb))
+			if mb.offer(callMsg(64), true) == admitted {
+				if l, ok := mb.next(); ok {
+					l.done()
+				}
+			} else {
+				refused++
+			}
+		}
+		if handled == backlog {
+			close(done)
+		}
+	}
+	stop := make(chan struct{})
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		consumeDurableCast(nc, app, name, discardLogger(), stop, mb, processCast)
+	}()
+	defer func() {
+		close(stop)
+		<-returned
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the backlog was not drained")
+	}
+	if firstBatch >= backlog {
+		t.Fatalf("the first batch took the whole backlog of %d; the test needs several batches", backlog)
+	}
+	if mostHeld > maxBytes+castSize {
+		t.Errorf("after the first batch the mailbox held %d bytes, want at most the limit %d and one cast", mostHeld, maxBytes)
+	}
+	if refused > 0 {
+		t.Errorf("%d calls were refused while the backlog was worked off, want every one admitted", refused)
+	}
+}
+
+// TestDurableCastLargerThanTheByteLimit: a cast larger than the whole byte limit is still taken
+// and handled, also once the consumer knows its casts run that large: an empty mailbox has room
+// for one, as it admits any core message.
+func TestDurableCastLargerThanTheByteLimit(t *testing.T) {
+	const (
+		app      = "dur"
+		name     = "huge"
+		castSize = 5000
+	)
+	nc, js := durableCastEnv(t, app, name)
+	mb := newMailbox(mailboxLimits{max: 10, maxBytes: 1000}, &mailboxStats{}, discardLogger())
+	handled := make(chan int, 2)
+	stop := make(chan struct{})
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		consumeDurableCast(nc, app, name, discardLogger(), stop, mb, func(l *letter, _ func()) {
+			handled <- len(l.data)
+		})
+	}()
+	defer func() {
+		close(stop)
+		<-returned
+	}()
+
+	for i := range 2 { // the second after the consumer has seen the first: its size is known
+		publishSizedCasts(t, js, app, name, 1, castSize)
+		select {
+		case size := <-handled:
+			if size != castSize {
+				t.Fatalf("cast %d handled with %d bytes, want %d", i, size, castSize)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("cast %d, larger than the byte limit, was not handled", i)
+		}
+	}
+	awaitConsumer(t, js, app, name, "both casts acknowledged", func(ci *nats.ConsumerInfo) bool {
+		return ci.NumAckPending == 0 && ci.NumPending == 0 && ci.Delivered.Consumer == 2
+	})
+}
+
+// TestDurableCastWaitsForBytes: with places left by count but no bytes left for a cast of the size
+// the consumer has seen, it fetches nothing and waits for a message to leave the mailbox - it does
+// not fetch past the byte limit, nor spin - and once one leaves, it takes the backlog.
+func TestDurableCastWaitsForBytes(t *testing.T) {
+	const (
+		app      = "dur"
+		name     = "bytes"
+		castSize = 300
+	)
+	nc, js := durableCastEnv(t, app, name)
+	mb := newMailbox(mailboxLimits{max: 100, maxBytes: 1000}, &mailboxStats{}, discardLogger())
+	// A core call in hand holds most of the bytes for the whole test, until released below.
+	if mb.offer(callMsg(800), true) != admitted {
+		t.Fatal("an empty mailbox refused a call")
+	}
+	busy := take(t, mb)
+
+	handled := make(chan struct{}, 8)
+	stop := make(chan struct{})
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		consumeDurableCast(nc, app, name, discardLogger(), stop, mb, func(*letter, func()) {
+			handled <- struct{}{}
+		})
+	}()
+	defer func() {
+		close(stop)
+		<-returned
+	}()
+
+	// The first cast is fetched while its size is unknown, which tells the consumer the size.
+	publishSizedCasts(t, js, app, name, 1, castSize)
+	select {
+	case <-handled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first cast was not handled")
+	}
+	awaitConsumer(t, js, app, name, "the first cast acknowledged", func(ci *nats.ConsumerInfo) bool {
+		return ci.NumAckPending == 0 && ci.Delivered.Consumer == 1
+	})
+
+	// 800 of 1000 bytes held: no room for a cast of 300, though 99 places are left by count.
+	const more = 3
+	publishSizedCasts(t, js, app, name, more, castSize)
+	time.Sleep(durableFetchMaxWait)
+	if ci := consumerInfo(t, js, app, name); ci.Delivered.Consumer != 1 || ci.NumPending != more {
+		t.Fatalf("with no bytes left the consumer fetched: %d delivered, %d pending; want 1 and %d", ci.Delivered.Consumer, ci.NumPending, more)
+	}
+
+	busy.done()
+	for i := range more {
+		select {
+		case <-handled:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("cast %d of the backlog was not handled once the bytes were free", i)
+		}
+	}
+}

@@ -623,8 +623,10 @@ const (
 // depth like a core message, and with the mailbox full nothing is fetched until a place frees up.
 // A held cast is never refused, since the consumer has already taken it; the depth can pass the
 // limit only by the core messages admitted while a batch was being fetched. The room is counted in
-// messages, not bytes: a batch may take the mailbox past its byte limit, by at most
-// durableBatchSize messages of the largest size the bus carries.
+// bytes too, at the size of the largest cast of the previous batch (see mailbox.vacancy), so a
+// backlog of large casts leaves the calls their room under the byte limit. Only the first batch,
+// whose sizes are not known yet, and a batch of casts larger than the one before it can take the
+// mailbox past its byte limit.
 func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop <-chan struct{}, mb *mailbox, processCast func(*letter, func())) {
 	js, err := nc.JetStream()
 	if err != nil {
@@ -663,19 +665,20 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 		case <-untilStop.Done():
 		}
 	}()
+	var largest int64 // the largest cast of the previous batch; 0 until a batch has been fetched
 	for {
 		if stopping(stop) {
 			return
 		}
-		room := min(durableBatchSize, mb.free())
+		room, wake := mb.vacancy(durableBatchSize, largest)
 		if room == 0 {
-			// The mailbox is full: wait for a place to free up rather than fetch casts it cannot
+			// The mailbox is full: wait for a message to leave it rather than fetch casts it cannot
 			// take. A drain closes the mailbox, which wakes this wait too; a closed mailbox takes
 			// nothing more, so the consumer is done even if stop has not reached it yet.
 			select {
 			case <-stop:
 				return
-			case <-mb.awaitRoom():
+			case <-wake:
 			}
 			if mb.isClosed() {
 				return
@@ -688,10 +691,20 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 		if err != nil {
 			continue // timeout / no messages / stopping
 		}
+		largest = largestCast(msgs)
 		if !batch.handle(msgs, mb, stop, processCast) {
 			return
 		}
 	}
+}
+
+// largestCast is the size of the largest cast in a fetched batch, as the mailbox accounts it.
+func largestCast(msgs []*nats.Msg) int64 {
+	var largest int64
+	for _, m := range msgs {
+		largest = max(largest, int64(len(m.Data)))
+	}
+	return largest
 }
 
 // consumerAckWait reads how long the server waits for a fetched cast to be acknowledged before it

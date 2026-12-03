@@ -163,13 +163,14 @@ type mailbox struct {
 	subs   []*nats.Subscription
 
 	// The overload episode under way, if any: it starts with the first message turned away and
-	// ends once the mailbox is down to half its limit. Logged at both ends, never in between.
+	// ends once the mailbox is down to half of both its limits. Logged at both ends, never in
+	// between.
 	full    bool
 	refused uint64 // calls refused in this episode
 	dropped uint64 // casts dropped in this episode
 
-	// room is closed when the mailbox next has room for another message; nil while nobody waits.
-	room chan struct{}
+	// released is closed at the next release, or when the mailbox closes; nil while nobody waits.
+	released chan struct{}
 
 	// held counts the letters not yet done, so a drain can wait for every admitted message.
 	held sync.WaitGroup
@@ -306,31 +307,58 @@ func (mb *mailbox) refuseLocked(call bool) {
 }
 
 // release takes a finished message out of the mailbox. It closes the overload episode once the
-// mailbox is down to half its limit - not at the first free slot, so a mailbox hovering at its limit
-// logs one episode rather than one per message - and wakes whoever waits for room.
+// mailbox is down to half of both its limits - not at the first free slot, so a mailbox hovering at
+// a limit logs one episode rather than one per message, whichever limit it hovers at - and wakes
+// whoever waits for a release.
 func (mb *mailbox) release(l *letter) {
 	mb.mu.Lock()
 	mb.depth--
 	mb.bytes -= l.size
-	if mb.full && mb.depth <= mb.limits.max/2 {
+	if mb.full && mb.depth <= mb.limits.max/2 && mb.bytes <= mb.limits.maxBytes/2 {
 		mb.full = false
 		mb.log.Info(fmt.Sprintf("mailbox recovered: refused %d calls and dropped %d casts while full", mb.refused, mb.dropped))
 	}
-	if mb.room != nil && mb.depth < mb.limits.max {
-		close(mb.room)
-		mb.room = nil
+	if mb.released != nil {
+		close(mb.released)
+		mb.released = nil
 	}
 	mb.mu.Unlock()
 	mb.held.Done()
 }
 
-// free is how many more messages the mailbox would admit right now by count (the byte limit aside).
-// With awaitRoom it lets a reader that takes messages in batches - the durable consumer - take no
-// more than the mailbox has room for.
-func (mb *mailbox) free() int {
+// vacancy is how many messages a reader that takes them in batches - the durable consumer - may
+// take into the mailbox now, at most want. Every SDK sizes a durable batch by this same rule:
+//   - no more than the places left under the message limit;
+//   - once the reader knows how large its messages run (largest, the largest of its previous batch;
+//     0 while unknown), no more than fit into the bytes left under the byte limit at that size, so
+//     a batch of large casts does not push the mailbox past its byte limit and shut out every
+//     call for as long as the backlog lasts;
+//   - an empty mailbox has room for one message however large, as it admits any core message.
+//
+// When there is no room, wake is closed at the next release or when the mailbox closes for a
+// drain; the room is then to be asked again. The room and wake are read under one lock, so a
+// release in between cannot be missed, and a reader with no room waits instead of spinning.
+func (mb *mailbox) vacancy(want int, largest int64) (room int, wake <-chan struct{}) {
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
-	return max(mb.limits.max-mb.depth, 0)
+	if mb.closed {
+		return 0, closedChan
+	}
+	room = min(want, max(mb.limits.max-mb.depth, 0))
+	if largest > 0 {
+		freeBytes := max(mb.limits.maxBytes-mb.bytes, 0)
+		room = int(min(int64(room), freeBytes/largest))
+	}
+	if mb.depth == 0 {
+		room = max(room, 1)
+	}
+	if room > 0 {
+		return room, nil
+	}
+	if mb.released == nil {
+		mb.released = make(chan struct{})
+	}
+	return 0, mb.released
 }
 
 // isClosed reports whether the mailbox has closed for a drain and takes nothing more.
@@ -338,21 +366,6 @@ func (mb *mailbox) isClosed() bool {
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
 	return mb.closed
-}
-
-// awaitRoom returns a channel that is closed once the mailbox has room for another message: at
-// once if it has room now. It is closed too when the mailbox closes for a drain, so a waiter wakes
-// up for the stop as well.
-func (mb *mailbox) awaitRoom() <-chan struct{} {
-	mb.mu.Lock()
-	defer mb.mu.Unlock()
-	if mb.closed || mb.depth < mb.limits.max {
-		return closedChan
-	}
-	if mb.room == nil {
-		mb.room = make(chan struct{})
-	}
-	return mb.room
 }
 
 // closedChan is a channel that is always closed, for a wait that is already over.
@@ -413,9 +426,9 @@ func (mb *mailbox) close() {
 	}
 	mb.closed = true
 	mb.ready.Broadcast()
-	if mb.room != nil {
-		close(mb.room)
-		mb.room = nil
+	if mb.released != nil {
+		close(mb.released)
+		mb.released = nil
 	}
 }
 

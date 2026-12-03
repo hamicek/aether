@@ -365,10 +365,12 @@ func printDescribe(w io.Writer, name string, entry registry.Entry) {
 }
 
 // describeMailbox renders the mailbox line of `aether describe`: the depth against the limit, or,
-// for a thrall whose SDK predates the bounded mailbox, the bare depth and that no limit is reported.
+// when no limit is reported (a thrall or a lord that predates the bounded mailbox), a dash, as in
+// `aether ps`: such an entry carries no depth in the bounded mailbox's sense, and printing its zero
+// as "0 messages" would state a measurement nobody made.
 func describeMailbox(e registry.Entry) string {
 	if e.MailboxMax <= 0 {
-		return plural(e.MailboxDepth, "message") + " (no limit reported)"
+		return "- (no limit reported)"
 	}
 	return fmt.Sprintf("%d/%d messages", e.MailboxDepth, e.MailboxMax)
 }

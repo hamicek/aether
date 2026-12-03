@@ -193,17 +193,62 @@ func TestMailboxOverloadEpisodeLogs(t *testing.T) {
 	}
 }
 
-// TestMailboxRoom is the signal the durable consumer will wait on: how many more messages fit,
-// and a channel that is closed once one more does.
-func TestMailboxRoom(t *testing.T) {
-	mb := newMailbox(mailboxLimits{max: 2, maxBytes: 1000}, &mailboxStats{}, discardLogger())
-	if got := mb.free(); got != 2 {
-		t.Fatalf("free = %d, want 2", got)
+// TestMailboxOverloadEpisodeByBytes: an episode opened because the bytes ran out lasts until the
+// bytes are down to half their limit too, not only the count. A mailbox hovering at its byte limit
+// with a few large messages - refusing one, handling one, admitting one, over and over - logs one
+// episode, not a warning and an info line per message.
+func TestMailboxOverloadEpisodeByBytes(t *testing.T) {
+	var buf bytes.Buffer
+	mb := newMailbox(mailboxLimits{max: 100, maxBytes: 1000}, &mailboxStats{}, obs.NewWithWriter(&buf))
+	for range 3 {
+		if mb.offer(castMsg(300), false) != admitted {
+			t.Fatal("a message within both limits was refused")
+		}
 	}
+	for round := range 5 {
+		if mb.offer(callMsg(300), true) != refused {
+			t.Fatalf("round %d: 900 of 1000 bytes held, a message of 300 must be refused", round)
+		}
+		take(t, mb).done() // 2 messages and 600 bytes held: far below half the count, above half the bytes
+		if mb.offer(castMsg(300), false) != admitted {
+			t.Fatalf("round %d: 600 of 1000 bytes held, a message of 300 must be admitted", round)
+		}
+	}
+	if got := strings.Count(buf.String(), "mailbox full"); got != 1 {
+		t.Fatalf("a mailbox hovering at its byte limit must log one episode, got %d starts, log:\n%s", got, buf.String())
+	}
+	if strings.Contains(buf.String(), "recovered") {
+		t.Fatalf("an episode must not end while the bytes are above half their limit, log:\n%s", buf.String())
+	}
+
+	take(t, mb).done() // 600 bytes: above half, the episode goes on
+	take(t, mb).done() // 300 bytes: half the byte limit and well under half the count, it ends
+	take(t, mb).done()
+	const recovered = "mailbox recovered: refused 5 calls and dropped 0 casts while full"
+	if got := strings.Count(buf.String(), "mailbox recovered"); got != 1 || !strings.Contains(buf.String(), recovered) {
+		t.Fatalf("want exactly one %q once the mailbox drained, log:\n%s", recovered, buf.String())
+	}
+}
+
+// isClosedChan reports whether c has been closed, without waiting.
+func isClosedChan(c <-chan struct{}) bool {
 	select {
-	case <-mb.awaitRoom():
+	case <-c:
+		return true
 	default:
-		t.Fatal("a mailbox with room must not make anyone wait")
+		return false
+	}
+}
+
+// TestMailboxVacancyByCount is the room the durable consumer fetches into, by the message limit:
+// how many more messages fit, at most the batch it wants, and a channel to wait on when none does.
+func TestMailboxVacancyByCount(t *testing.T) {
+	mb := newMailbox(mailboxLimits{max: 2, maxBytes: 1000}, &mailboxStats{}, discardLogger())
+	if room, _ := mb.vacancy(128, 0); room != 2 {
+		t.Fatalf("room = %d, want 2", room)
+	}
+	if room, _ := mb.vacancy(1, 0); room != 1 {
+		t.Fatalf("room = %d, want no more than the batch asked for", room)
 	}
 
 	held, ok := mb.hold([]byte("durable"))
@@ -211,20 +256,13 @@ func TestMailboxRoom(t *testing.T) {
 		t.Fatal("hold refused on an open mailbox")
 	}
 	mb.offer(castMsg(1), false)
-	if got := mb.free(); got != 0 {
-		t.Fatalf("free = %d, want 0", got)
-	}
-	room := mb.awaitRoom()
-	select {
-	case <-room:
-		t.Fatal("a full mailbox reported room")
-	default:
+	room, wake := mb.vacancy(128, 0)
+	if room != 0 || wake == nil || isClosedChan(wake) {
+		t.Fatalf("a full mailbox reported room %d (wake closed: %v)", room, wake != nil && isClosedChan(wake))
 	}
 	held.done()
-	select {
-	case <-room:
-	default:
-		t.Fatal("releasing a message must signal room")
+	if !isClosedChan(wake) {
+		t.Fatal("releasing a message must wake whoever waits for room")
 	}
 
 	// Held messages count toward the limit even past it: the consumer has already taken them.
@@ -233,19 +271,65 @@ func TestMailboxRoom(t *testing.T) {
 			t.Fatal("hold refused on an open mailbox")
 		}
 	}
-	if got, depth := mb.free(), mb.snapshot().MailboxDepth; got != 0 || depth != 4 {
-		t.Fatalf("free = %d, depth = %d; want 0 and 4", got, depth)
+	if room, _ := mb.vacancy(128, 0); room != 0 || mb.snapshot().MailboxDepth != 4 {
+		t.Fatalf("room = %d, depth = %d; want 0 and 4", room, mb.snapshot().MailboxDepth)
 	}
 	if mb.offer(castMsg(1), false) != refused {
 		t.Fatal("held messages must count toward the limit")
 	}
-	waiting := mb.awaitRoom()
+	_, waiting := mb.vacancy(128, 0)
 	mb.close()
-	select {
-	case <-waiting:
-	default:
+	if !isClosedChan(waiting) {
 		t.Fatal("a drain must wake whoever waits for room")
 	}
+	if room, wake := mb.vacancy(128, 0); room != 0 || !isClosedChan(wake) {
+		t.Fatalf("a closed mailbox must have no room and nothing to wait for, got room %d", room)
+	}
+}
+
+// TestMailboxVacancyByBytes: once the consumer knows how large its casts run, the room is also
+// what fits into the bytes left at that size. With the bytes used up and places left by count,
+// there is no room and the wait lasts until a message leaves - it is not over at once, which would
+// spin the consumer. An empty mailbox has room for one cast however large.
+func TestMailboxVacancyByBytes(t *testing.T) {
+	mb := newMailbox(mailboxLimits{max: 100, maxBytes: 1000}, &mailboxStats{}, discardLogger())
+	if room, _ := mb.vacancy(128, 0); room != 100 {
+		t.Fatalf("room with sizes unknown = %d, want the 100 places left by count", room)
+	}
+	if room, _ := mb.vacancy(128, 300); room != 3 {
+		t.Fatalf("room for casts of 300 bytes in 1000 = %d, want 3", room)
+	}
+	if room, _ := mb.vacancy(128, 5000); room != 1 {
+		t.Fatalf("an empty mailbox has room for one cast larger than its byte limit, got %d", room)
+	}
+
+	first, _ := mb.hold(make([]byte, 600))
+	second, _ := mb.hold(make([]byte, 300))
+	if room, _ := mb.vacancy(128, 50); room != 2 {
+		t.Fatalf("room for casts of 50 bytes in the 100 left = %d, want 2", room)
+	}
+	room, wake := mb.vacancy(128, 300)
+	if room != 0 || wake == nil {
+		t.Fatalf("900 of 1000 bytes held: room for a cast of 300 = %d, want 0", room)
+	}
+	if isClosedChan(wake) {
+		t.Fatal("no room by bytes while places are left by count: the wait must not be over at once")
+	}
+	first.done()
+	if !isClosedChan(wake) {
+		t.Fatal("a release must wake whoever waits for room")
+	}
+	if room, _ := mb.vacancy(128, 300); room != 2 {
+		t.Fatalf("300 of 1000 bytes held: room for casts of 300 = %d, want 2", room)
+	}
+
+	// Past the byte limit (a held message cannot be refused) the room is none, not negative.
+	over, _ := mb.hold(make([]byte, 2000))
+	if room, _ := mb.vacancy(128, 1); room != 0 {
+		t.Fatalf("room past the byte limit = %d, want 0", room)
+	}
+	over.done()
+	second.done()
 }
 
 // TestMailboxCloseKeepsWhatWasAdmitted: once closed, the mailbox takes nothing more - not a core

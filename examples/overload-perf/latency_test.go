@@ -156,14 +156,22 @@ func TestQuietLatencyUnderNeighbourFlood(t *testing.T) {
 		flooderMailboxMax, outcome.casts.Load(), outcome.answered.Load(), outcome.overloaded.Load(), outcome.other.Load(),
 		fl.OverloadedTotal, fl.DroppedTotal, fl.NatsDroppedTotal)
 
+	// A flood that never filled the flooder's mailbox proves nothing about the neighbour: the
+	// verdict requires that it bit, both for the flooder's callers and in what the lord counted.
+	floodBit := outcome.overloaded.Load() > 0 && fl.DroppedTotal > 0
 	p99Calm, p99Flood := calm.pct(0.99), flooded.pct(0.99)
 	limit := min(targetP99, p99Calm+targetOverCalm)
+	met := flooded.failed == 0 && calm.failed == 0 && p99Flood < targetP99 && p99Flood <= p99Calm+targetOverCalm
 	verdict := "PASS"
-	if flooded.failed > 0 || calm.failed > 0 || p99Flood >= targetP99 || p99Flood > p99Calm+targetOverCalm {
+	if !met || !floodBit {
 		verdict = "FAIL"
 	}
-	t.Logf("target: p99 under flood < %v and <= calm p99 + %v (here %v): %s", targetP99, targetOverCalm, limit, verdict)
-	if verdict != "PASS" {
+	t.Logf("target: p99 under flood < %v and <= calm p99 + %v (here %v), with the flood biting: %s", targetP99, targetOverCalm, limit, verdict)
+	if !floodBit {
+		t.Errorf("the flood never bit: the flooder's callers got %d overloaded and the lord counted %d dropped casts, want both above zero",
+			outcome.overloaded.Load(), fl.DroppedTotal)
+	}
+	if !met {
 		t.Errorf("the quiet thrall missed the target: p99 %v under flood against %v calm, %d failed calls", p99Flood, p99Calm, calm.failed+flooded.failed)
 	}
 }

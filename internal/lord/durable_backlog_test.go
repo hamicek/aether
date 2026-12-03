@@ -246,3 +246,74 @@ func TestDeliveryLedgerFailureDoesNotStopTheLord(t *testing.T) {
 		t.Fatalf("the next durable child did not retry the ledger: %v", err)
 	}
 }
+
+// TestNewDurableMailboxForgetsOldDeliveries: a ledger count is keyed by its cast's stream
+// sequence, and a new stream numbers its casts from 1 again. When the lord creates a durable
+// mailbox anew, the counts an earlier stream of the same name left behind are cleared, so they are
+// never charged to an unrelated cast; a mailbox the lord finds in place keeps its counts, and so
+// does every other thrall.
+func TestNewDurableMailboxForgetsOldDeliveries(t *testing.T) {
+	eth := startEmbedded(t)
+	js, err := eth.Conn().JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	m := &Manifest{
+		App:      "forget",
+		Strategy: "one_for_one",
+		Thralls: []ThrallSpec{
+			{Name: "jobs", Cmd: "true", Restart: "permanent", Scope: "local", Durable: true},
+			{Name: "jobsx", Cmd: "true", Restart: "permanent", Scope: "local", Durable: true},
+		},
+	}
+	l, err := New(m, eth)
+	if err != nil {
+		t.Fatalf("lord.New: %v", err)
+	}
+	if err := l.provisionStreams(); err != nil {
+		t.Fatalf("provisionStreams: %v", err)
+	}
+	kv, err := js.KeyValue(wire.DeliveryBucket)
+	if err != nil {
+		t.Fatalf("open %s: %v", wire.DeliveryBucket, err)
+	}
+	const (
+		jobsKey  = "forget.jobs.1"
+		otherKey = "forget.jobsx.1" // a thrall whose name shares the prefix
+	)
+	for _, key := range []string{jobsKey, otherKey} {
+		if _, err := kv.Put(key, []byte("3")); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+	}
+	hasKey := func(key string) bool {
+		t.Helper()
+		_, err := kv.Get(key)
+		if err != nil && !errors.Is(err, nats.ErrKeyNotFound) {
+			t.Fatalf("get %s: %v", key, err)
+		}
+		return err == nil
+	}
+
+	// The mailboxes are in place: provisioning again finds them and keeps their counts.
+	if err := l.provisionStreams(); err != nil {
+		t.Fatalf("provisionStreams again: %v", err)
+	}
+	if !hasKey(jobsKey) || !hasKey(otherKey) {
+		t.Fatal("provisioning over existing mailboxes cleared their ledger counts")
+	}
+
+	// The jobs mailbox is lost and created anew: its old counts go, the other thrall's stay.
+	if err := js.DeleteStream(wire.Stream(m.App, "jobs")); err != nil {
+		t.Fatalf("delete jobs stream: %v", err)
+	}
+	if err := l.provisionStream(l.children[0]); err != nil {
+		t.Fatalf("provisionStream jobs: %v", err)
+	}
+	if hasKey(jobsKey) {
+		t.Errorf("the count %s of the earlier jobs stream survived its recreation", jobsKey)
+	}
+	if !hasKey(otherKey) {
+		t.Errorf("recreating the jobs mailbox cleared %s, another thrall's count", otherKey)
+	}
+}
