@@ -1190,24 +1190,30 @@ networked bus, not merely by non-export. The lord connects as the lord, injects 
 into thralls, and the operator endpoint carries the operator identity. A reference manifest is [`examples/counter/aether-secure-embedded.toml`](./examples/counter/aether-secure-embedded.toml).
 
 The operator may not create, restore, delete, purge or reconfigure a stream, delete one of its
-messages, fetch from or acknowledge on a consumer, or delete a consumer. Creation is on the list
+messages, or create, update, fetch from, acknowledge on or delete a consumer. Creation is on the list
 because JetStream acts through its own internal client, which publish permissions do not reach: a
 stream of the operator's own could RePublish into a runtime KV bucket or onto the lord's control
-subject. The registry, the fencing leases, the delivery ledger, the durable mailboxes and the event
-logs all live in streams, and a stream name is a single subject token that cannot be matched by
-prefix, so the ban covers every stream, the application's own included. JetStream administration
-belongs to the lord identity (or whoever runs NATS); the operator still reads every stream and KV
-bucket (`ps`, `describe`, KV watches). An operator script that creates, purges, updates or deletes
-streams needs the lord identity. A refused JetStream request gets no error reply: the server only
-reports the violation asynchronously, so the client waits out its JetStream timeout.
+subject, and a push consumer delivers to the deliver subject named in its create request, so it
+could carry a message the operator stored in an application's KV bucket onto the lord's control
+subject (a spawn the lord runs), into a runtime KV bucket or onto the lifecycle events. The registry,
+the fencing leases, the delivery ledger, the durable mailboxes and the event logs all live in
+streams, and a stream name is a single subject token that cannot be matched by prefix, so the ban
+covers every stream, the application's own included. JetStream administration belongs to the lord
+identity (or whoever runs NATS); the operator still reads every stream and KV bucket (`ps`,
+`describe`, KV `Get`, stream info). An operator script that creates, purges, updates or deletes
+streams, or creates a consumer, needs the lord identity. A refused JetStream request gets no error
+reply: the server only reports the violation asynchronously, so the client waits out its JetStream
+timeout.
+
+On an **external** bus the policy is yours: deny your operator users the same subjects, including
+`$JS.API.CONSUMER.CREATE.>` (without it, a push consumer delivers around every publish deny).
 
 Three honest limits: the permissions are **deny-based** (allow all, subtract the dangerous subjects),
 chosen so JetStream and KV keep working - it is not a strict allow-list. A single shared thrall
 identity does **not** isolate one thrall from another (name-scoped channels stay open across
 thralls); the roles isolate the lord / thrall / operator boundaries, not thrall-vs-thrall. And the
-operator can still reconfigure a durable thrall's consumer (its ack wait or max deliver): a consumer
-update shares its subject with the consumer create that KV watches need. It cannot take a cast out
-of a mailbox.
+operator has no KV `Keys()` or `Watch()`: nats.go runs both over a consumer, which the operator may
+not create. The `aether` CLI needs neither; an operator tool that does runs with the lord identity.
 
 **Rotating credentials without downtime.** To renew a certificate or a key on a running node, replace
 the file in place (the same path the manifest points at) and send the process **`SIGHUP`**; the

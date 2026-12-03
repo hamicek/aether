@@ -831,19 +831,26 @@ reimplement it. Auth splits into three layers with a clear boundary:
   side of a leaf topology) the bus policy - accounts, exports/imports, subject permissions - stays
   operator-authored NATS configuration; there the supervision subjects `aether._lord.>` should be
   permission-restricted to the lord/thrall users under network exposure (ordinary clients deny them).
-  The generated operator role also denies JetStream administration and consumer draining:
+  The generated operator role also denies JetStream administration and every consumer access:
   `$JS.API.STREAM.{CREATE,RESTORE,DELETE,PURGE,UPDATE,MSG.DELETE}.*`,
-  `$JS.API.STREAM.TEMPLATE.CREATE.*`, `$JS.API.CONSUMER.{MSG.NEXT,DELETE,DURABLE.CREATE}.*.*`,
-  `$JS.ACK.>`, and appends to event logs (`aether.*.*.evt`). Every piece of runtime state (registry,
-  fencing leases, delivery ledger, durable mailboxes, event logs) lives in a stream, and since a
-  stream name is one subject token that no wildcard can match by prefix, the deny covers every
-  stream. Creation is denied because JetStream acts through its own internal client, outside
-  publish permissions: a stream's RePublish would otherwise forward into a runtime KV bucket (a
-  rollup wipes it) or onto `aether._lord.ctl`. The consumer create subject stays open, since KV
-  watches need it and a durable consumer update shares it. An operator-authored policy for an
-  external bus should deny the same subjects to its operator users, and where JetStream domains
-  are in play (a hub with leaf spokes) the domain-prefixed form `$JS.*.API.>` as well, since a
-  request for a spoke's domain crosses the leaf connection.
+  `$JS.API.STREAM.TEMPLATE.CREATE.*`, `$JS.API.CONSUMER.CREATE.>`,
+  `$JS.API.CONSUMER.{DURABLE.CREATE,MSG.NEXT,DELETE}.*.*`, `$JS.ACK.>`, and appends to event logs
+  (`aether.*.*.evt`). Every piece of runtime state (registry, fencing leases, delivery ledger,
+  durable mailboxes, event logs) lives in a stream, and since a stream name is one subject token
+  that no wildcard can match by prefix, the deny covers every stream. Creation is denied because
+  JetStream acts through its own internal client, outside publish permissions: a stream's
+  RePublish would otherwise forward into a runtime KV bucket (a rollup wipes it) or onto
+  `aether._lord.ctl`, and a push consumer delivers to the deliver subject named in the body of its
+  create request, so an operator could store a spawn envelope in an application's KV bucket and
+  have it delivered onto `aether._lord.ctl` as a command the lord runs, or a rollup into a runtime
+  bucket, or a forged lifecycle event. The create subject also updates a durable consumer, so a
+  thrall's consumer cannot be reconfigured either. Known limit: nats.go runs KV `Keys()` and
+  `Watch()` over a consumer, so the operator has neither; the CLI needs no consumer (`ps` reads the
+  registry's keys from its stream's subjects), and an operator tool that needs them runs with the
+  lord identity. An operator-authored policy for an external bus should deny the same subjects to
+  its operator users, `$JS.API.CONSUMER.CREATE.>` included, and where JetStream domains are in play
+  (a hub with leaf spokes) the domain-prefixed form `$JS.*.API.>` as well, since a request for a
+  spoke's domain crosses the leaf connection.
 - **Operator (control of aether)** - the dashboard, `/metrics`, and the control channels. This is
   aether's job (kept small - an auth gate and a permission recipe), not an application concern.
 - **Application users and roles** - login, RBAC, "who may acknowledge this". This is the **domain's**
