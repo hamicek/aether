@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -186,7 +187,19 @@ func TestCLIWorksAsOperator(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("start aether events: %v", err)
 		}
-		t.Cleanup(func() { _ = cmd.Process.Kill() })
+		// The process is waited on once, from here, so that the cleanup can reap one a failed run left
+		// running without a second Wait racing this one: after Kill it waits for the exit, and with it
+		// for the goroutine copying the output, so neither outlives the test.
+		exited := make(chan struct{})
+		var waitErr error
+		go func() {
+			waitErr = cmd.Wait()
+			close(exited)
+		}()
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill() // refused harmlessly when the process has already exited
+			<-exited
+		})
 
 		event, err := json.Marshal(map[string]any{"v": 1, "kind": "event", "event": "started", "name": name, "pid": 4242,
 			"ts": time.Now().UnixMilli()})
@@ -209,7 +222,16 @@ func TestCLIWorksAsOperator(t *testing.T) {
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			t.Fatalf("SIGTERM: %v", err)
 		}
-		if code := waitExit(t, cmd, out); code != 0 {
+		select {
+		case <-exited:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("events did not exit after SIGTERM:\n%s", out)
+		}
+		var exit *exec.ExitError
+		if waitErr != nil && !errors.As(waitErr, &exit) {
+			t.Fatalf("wait for events: %v", waitErr)
+		}
+		if code := cmd.ProcessState.ExitCode(); code != 0 {
 			t.Errorf("events exit status after SIGTERM = %d, want 0:\n%s", code, out)
 		}
 		if strings.Contains(out.String(), "Permissions Violation") {
