@@ -482,7 +482,6 @@ func TestDeadlineGateLogsTheDrop(t *testing.T) {
 	var reply wire.Envelope
 	respond := func(r wire.Envelope) { reply = r }
 
-	stats.begin()
 	live := wire.Envelope{V: 1, ID: "c-1", Kind: wire.KindCall, Op: "write", Deadline: time.Now().Add(time.Second).UnixMilli()}
 	if gate.drop(live, respond) {
 		t.Fatal("a live call was dropped")

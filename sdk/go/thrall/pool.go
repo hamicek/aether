@@ -1,52 +1,51 @@
 package thrall
 
 import (
-	"sync"
 	"time"
 
 	"github.com/hamicek/aether/internal/wire"
 )
 
-// callPool is what a concurrent web thrall has in place of the serialized mailbox for its calls:
-// it runs up to limit handlers at once and makes the rest wait their turn.
+// callPool is what a concurrent web thrall has in place of serialized handling for its calls: it
+// runs up to limit handlers at once and makes the rest wait their turn.
 //
-// Waiting is bounded by the caller, not by a queue length. Every call the pool is given waits on
-// its own goroutine for a free slot; if its deadline passes first, it is dropped right then -
-// unexecuted, accounted and answered exactly as the deadline gate drops a call - so calls nobody
-// waits for any more do not pile up behind slow handlers. A call that carries no deadline waits
-// as long as it takes, as it always has. Slots are handed out in arrival order in practice, but a
-// concurrent thrall makes no ordering promise between requests.
+// How many calls may wait is bounded by the mailbox: a call stays in it - counted in its depth -
+// from its admission until it is answered, whether it runs, waits for a slot or is dropped. How
+// long a call waits is bounded by its caller. Every call the pool is given waits on its own
+// goroutine for a free slot; if its deadline passes first, it is dropped right then - unexecuted,
+// accounted and answered exactly as the deadline gate drops a call - so calls nobody waits for any
+// more do not pile up behind slow handlers. A call that carries no deadline waits as long as it
+// takes, as it always has. Slots are handed out in arrival order in practice, but a concurrent
+// thrall makes no ordering promise between requests.
 type callPool struct {
-	slots   chan struct{}  // one token per running handler
-	pending sync.WaitGroup // every call submitted and not yet finished or dropped
-	gate    deadlineGate
-	stats   *mailboxStats
+	slots chan struct{} // one token per running handler
+	gate  deadlineGate
+	stats *mailboxStats
 }
 
 func newCallPool(limit int, gate deadlineGate, stats *mailboxStats) *callPool {
 	return &callPool{slots: make(chan struct{}, limit), gate: gate, stats: stats}
 }
 
-// submit takes one received call and returns at once. handle runs on the call's own goroutine
+// submit takes one admitted call and returns at once. handle runs on the call's own goroutine
 // when a slot is free and the call's caller is still waiting; otherwise the call is dropped and
-// respond carries the deadline_exceeded reply.
-func (p *callPool) submit(e wire.Envelope, respond func(wire.Envelope), handle func()) {
-	received := p.stats.begin()
-	p.pending.Add(1)
+// respond carries the deadline_exceeded reply. Either way the letter is done once the call is
+// answered, which is what a drain waits for.
+func (p *callPool) submit(l *letter, e wire.Envelope, respond func(wire.Envelope), handle func()) {
 	go func() {
-		defer p.pending.Done()
+		defer l.done()
 		if overdue, expired := p.acquire(e); expired {
 			p.gate.expire(e, overdue, respond)
 			return
 		}
 		defer p.release()
 		// The slot may have come free at the very moment the deadline passed; the gate decides,
-		// as it does for the mailbox, at the last moment before the handler would run.
+		// as it does for serialized handling, at the last moment before the handler would run.
 		if p.gate.drop(e, respond) {
 			return
 		}
 		p.stats.started()
-		defer p.stats.end(received)
+		defer p.stats.end(l.received)
 		handle()
 	}()
 }
@@ -73,7 +72,3 @@ func (p *callPool) acquire(e wire.Envelope) (overdue time.Duration, expired bool
 }
 
 func (p *callPool) release() { <-p.slots }
-
-// wait blocks until every submitted call has finished or been dropped. Used by drain, after the
-// thrall has stopped reading new messages.
-func (p *callPool) wait() { p.pending.Wait() }

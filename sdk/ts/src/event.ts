@@ -8,15 +8,17 @@
 // v1 scope: handlers are declared statically; events are async (cast). A call to an event manager
 // is answered with an error rather than a silent timeout.
 
-import type { NatsConnection } from "nats";
-import { decode, encode, type Envelope } from "./envelope";
+import type { NatsConnection, Subscription } from "nats";
+import { decode, encode, type Envelope, type HeartbeatMetrics } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv } from "./connection";
 import { useConnection, call, cast, castConfirmed, startChild, stopChild, orNewTrace } from "./client";
 import { newLogger, type Logger } from "./log";
 import { appendEvent } from "./rebuild";
 import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
-import { subscribeData, subscribeVerb, consumeDurableCast, startHeartbeat, errReply, type Ctx } from "./thrall";
+import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
+import { subscribeVerb, startHeartbeat, errReply, type Ctx } from "./thrall";
+import { readDurableCasts } from "./durable";
 
 // EventMsg is one input to the manager: an op and its payload. (Events are async casts; there is
 // no per-event reply in v1.)
@@ -43,41 +45,29 @@ export interface EventManagerDef {
   version?: string;
 }
 
-// EventBus is the serialized fan-out core, independent of NATS (so it is unit-testable).
+// EventBus is the serialized fan-out core, independent of NATS (so it is unit-testable). send
+// enqueues an event on the manager's mailbox: an event from the bus comes with the slot the
+// mailbox admitted it into, one sent without a slot (in process) takes its place unconditionally.
 export interface EventBus {
-  send(ev: EventMsg, trace?: string): Promise<void>;
+  send(ev: EventMsg, trace?: string, slot?: Slot): Promise<void>;
   stateOf(name: string): unknown;
-  snapshot(): { mailbox_depth: number; mailbox_latency_ms: number; processed_total: number };
+  snapshot(): HeartbeatMetrics;
   drain(): Promise<void>; // resolves when the enqueued mailbox jobs have completed
 }
 
-// createEventBus builds the serialized fan-out. All handler state mutation happens on one promise
-// chain, so events never interleave and each handler keeps its state to itself.
+// createEventBus builds the serialized fan-out. All handler state mutation happens on the
+// mailbox's serialized queue, so events never interleave and each handler keeps its state to
+// itself. The mailbox is the manager's (startEvent admits the bus traffic into it); a bus built on
+// its own gets one with the limits from the environment.
 export function createEventBus(
   def: EventManagerDef,
   ctx: Ctx,
   initialStates: Record<string, unknown>,
   log: Logger,
+  mailbox: Mailbox = new Mailbox(mailboxLimitsFromEnv(), log),
 ): EventBus {
   const names = Object.keys(def.handlers);
   const states: Record<string, unknown> = { ...initialStates };
-
-  const stats = { depth: 0, processed: 0, lastMs: 0 };
-  const beginJob = (): number => {
-    stats.depth++;
-    return performance.now();
-  };
-  const endJob = (start: number): void => {
-    stats.lastMs = performance.now() - start;
-    stats.processed++;
-    stats.depth--;
-  };
-
-  let tail: Promise<void> = Promise.resolve();
-  const serialize = (job: () => Promise<void>): Promise<void> => {
-    tail = tail.then(job, job);
-    return tail;
-  };
 
   const dispatch = async (ev: EventMsg, trace?: string): Promise<void> => {
     ctx.trace = orNewTrace(trace);
@@ -93,13 +83,13 @@ export function createEventBus(
     }
   };
 
-  function send(ev: EventMsg, trace?: string): Promise<void> {
-    const start = beginJob();
-    return serialize(async () => {
+  function send(ev: EventMsg, trace?: string, slot: Slot = mailbox.occupy(0)): Promise<void> {
+    return mailbox.enqueue(async () => {
+      mailbox.started();
       try {
         await dispatch(ev, trace);
       } finally {
-        endJob(start);
+        mailbox.finish(slot);
       }
     });
   }
@@ -107,8 +97,8 @@ export function createEventBus(
   return {
     send,
     stateOf: (name) => states[name],
-    snapshot: () => ({ mailbox_depth: stats.depth, mailbox_latency_ms: stats.lastMs, processed_total: stats.processed }),
-    drain: () => tail,
+    snapshot: () => mailbox.snapshot(),
+    drain: () => mailbox.idle(),
   };
 }
 
@@ -152,21 +142,39 @@ export async function startEvent(def: EventManagerDef): Promise<void> {
     const h = def.handlers[hn];
     initialStates[hn] = h.init ? await h.init(ctx) : undefined;
   }
-  const bus = createEventBus(def, ctx, initialStates, log);
+  const mailbox = new Mailbox(mailboxLimitsFromEnv(), log);
+  const bus = createEventBus(def, ctx, initialStates, log, mailbox);
 
-  const onCast = (e: Envelope): Promise<void> => bus.send({ op: e.op ?? "", payload: e.payload }, e.trace);
-  // A call to an event manager is answered with an error - v1 events are async (a clear reply
-  // beats a silent timeout on the caller).
-  const onCall = (e: Envelope, respond: (d: Uint8Array) => void): void => {
-    respond(encode(errReply(e, "events_async", "event manager is async: use cast, not call")));
+  const onCast = (e: Envelope, slot: Slot): Promise<void> => bus.send({ op: e.op ?? "", payload: e.payload }, e.trace, slot);
+  const routes: MailboxRoutes = {
+    // A call to an event manager is answered with an error when its turn comes - v1 events are
+    // async (a clear reply beats a silent timeout on the caller). No handler runs, so it is not a
+    // processed message; a full mailbox answers it with "overloaded" instead, like any call.
+    call: (e, respond, slot) =>
+      void mailbox
+        .enqueue(async () => {
+          try {
+            respond(encode(errReply(e, "events_async", "event manager is async: use cast, not call")));
+          } finally {
+            mailbox.release(slot);
+          }
+        })
+        .catch((err) => log.error("answering a call failed", { op: e.op, err: String(err) })),
+    cast: (e, slot) => void onCast(e, slot).catch((err) => log.error("event failed outside its handlers", { op: e.op, err: String(err) })),
   };
 
+  // The subscriptions the manager reads its events from, and the durable reader; a drain stops
+  // them first.
+  const inbound: Subscription[] = [];
+  let durableCasts: Promise<void> | undefined;
   if (durable) {
-    subscribeVerb(nc, subjects.call(env.app, name), (e, msg) => onCall(e, (d) => msg.respond(d)));
-    subscribeVerb(nc, subjects.info(env.app, name), () => {}); // info is out-of-band; not an event yet
-    void consumeDurableCast(nc, env.app, name, onCast); // awaits onCast -> processes before ack
+    inbound.push(subscribeMailbox(nc, subjects.call(env.app, name), mailbox, routes, log));
+    inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // info is out-of-band; not an event yet
+    // awaits onCast -> processes before ack; a durable cast already holds its place in the mailbox
+    // from the moment the reader took it, so no admission rule applies to it
+    durableCasts = readDurableCasts(nc, env.app, name, mailbox, log, (e, slot) => onCast(e, slot));
   } else {
-    subscribeData(nc, env.app, name, onCall, onCast);
+    inbound.push(subscribeMailbox(nc, subjects.data(env.app, name), mailbox, routes, log));
   }
 
   const ctlSub = nc.subscribe(subjects.ctl(name));
@@ -174,7 +182,12 @@ export async function startEvent(def: EventManagerDef): Promise<void> {
     for await (const msg of ctlSub) {
       const e = decode(msg.data);
       if (e.op === "drain" || e.op === "shutdown") {
-        await bus.drain(); // finish the in-flight mailbox before terminating
+        // Stop reading (the durable reader finishes the cast whose turn has come and leaves the
+        // rest of its batch for redelivery), then finish every event already admitted.
+        for (const sub of inbound) sub.unsubscribe();
+        mailbox.close();
+        await durableCasts;
+        await bus.drain();
         await def.terminate?.(e.op);
         await nc.drain();
         process.exit(0);

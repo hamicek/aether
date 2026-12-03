@@ -54,6 +54,26 @@ Still open:
   desired config against the existing stream and failing fast on an un-appliable diff would close
   that (and related) silent config drift.
 
+## Overload
+
+**Delivered** (see [Overload](./README.md#overload-bounded-mailbox) and [DESIGN.md §13d](./DESIGN.md)):
+a bounded mailbox in all three SDKs (a call to a full mailbox is refused with the retryable
+`overloaded` error, a cast is dropped and counted), a durable consumer that fetches only into the
+mailbox's room (by count and by bytes) and reports long handlers as in progress, a delivery ledger that gives up a cast which keeps
+crashing its thrall after `max_deliver` handler starts, and the counts in the heartbeat, metrics,
+`ps` / `describe`, fleet health and the dashboard.
+
+Still open:
+
+- **Stuck-handler watchdog.** A handler that never returns holds its mailbox until it fills; the
+  age of the running handler, with an optional restart by the lord, is a separate piece of work.
+- **Tenant isolation from the manifest.** NATS account limits for a bus shared by tenants are
+  written by the operator today; generating them from the manifest is future work.
+- **Dead-letter stream** for poison casts, keeping their content for inspection or replay.
+- **Confirmed termination** of a poison cast; every SDK sends it unconfirmed today, so one lost on
+  the way gives the cast another round of handler starts.
+- **The thin C# client** has neither the bound nor progress reports nor the ledger.
+
 ## Observability and operations
 
 **Delivered** (see [Observability](./README.md#observability) and [DESIGN.md §13b](./DESIGN.md)):

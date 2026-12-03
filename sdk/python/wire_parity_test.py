@@ -79,6 +79,16 @@ CASES = {
                                            "last_error": "panic: index out of range",
                                            "last_error_ms": 1700000000009}},
                   "ts": 1700000000010},
+    "reply_overloaded": {"v": 1, "id": "c-11", "kind": "reply", "status": "error",
+                         "error": {"type": "overloaded",
+                                   "message": "mailbox full (at most 10000 messages or 67108864 bytes), "
+                                              "call refused before it could be handled",
+                                   "retryable": True}},
+    "hb_overload": {"v": 1, "kind": "hb", "to": "flooder",
+                    "payload": {"mailbox_depth": 100, "mailbox_latency_ms": 2.5, "processed_total": 900,
+                                "mailbox_max": 100, "overloaded_total": 7, "dropped_total": 12,
+                                "nats_dropped_total": 3, "poison_total": 1},
+                    "ts": 1700000000011},
 }
 
 
@@ -104,16 +114,54 @@ class WireParity(unittest.TestCase):
         self.assertEqual(aether._expired_reply(req, 1200), json.loads(golden("reply_deadline_exceeded")))
         self.assertEqual(aether._too_large_reply(req, 1500000, 1048576), json.loads(golden("reply_too_large")))
 
+    def test_sdk_builds_the_canonical_overloaded_reply(self):
+        req = {"v": 1, "id": "c-11", "kind": "call", "op": "withdraw"}
+        self.assertEqual(aether._overloaded_reply(req, aether.DEFAULT_MAILBOX_MAX, aether.DEFAULT_MAILBOX_MAX_BYTES),
+                         json.loads(golden("reply_overloaded")))
+
+    def test_overload_contract_matches_internal_wire(self):
+        # The values mirrored from internal/wire: the error type, the defaults and their env names.
+        self.assertEqual(aether.ERR_OVERLOADED, "overloaded")
+        self.assertEqual((aether.DEFAULT_MAILBOX_MAX, aether.DEFAULT_MAILBOX_MAX_BYTES, aether.DEFAULT_MAX_DELIVER),
+                         (10000, 67108864, 5))
+        self.assertEqual((aether._ENV_MAILBOX_MAX, aether._ENV_MAILBOX_MAX_BYTES, aether._ENV_MAX_DELIVER),
+                         ("AETHER_MAILBOX_MAX", "AETHER_MAILBOX_MAX_BYTES", "AETHER_MAX_DELIVER"))
+
     def test_heartbeat_metrics_payload_matches_the_contract(self):
         # A thrall that never dropped a call reports the payload it always did (no expired_total
         # key); one that did reports the count.
-        stats = aether._MailboxStats()
-        self.assertEqual(list(stats.snapshot()), ["mailbox_depth", "mailbox_latency_ms", "processed_total"])
+        mailbox = aether._Mailbox(aether._MailboxLimits(max=100), aether.Logger(write=lambda _line: None))
+        self.assertEqual(list(mailbox.snapshot()), ["mailbox_depth", "mailbox_latency_ms", "processed_total",
+                                                    "mailbox_max"])
         for _ in range(2):
-            stats.begin()
-            stats.drop()
-        self.assertEqual(stats.snapshot(), {"mailbox_depth": 0, "mailbox_latency_ms": 0.0,
-                                            "processed_total": 0, "expired_total": 2})
+            letter = mailbox.admit(10)
+            mailbox.expired()
+            mailbox.release(letter)
+        self.assertEqual(mailbox.snapshot(), {"mailbox_depth": 0, "mailbox_latency_ms": 0.0,
+                                              "processed_total": 0, "expired_total": 2, "mailbox_max": 100})
+        # An edge has no mailbox: zero samples and no limit.
+        self.assertEqual(aether._NoMailbox().snapshot(), {"mailbox_depth": 0, "mailbox_latency_ms": 0.0,
+                                                          "processed_total": 0})
+
+    def test_overloaded_mailbox_reports_the_contract_fields_in_order(self):
+        # The hb_overload fixture is what the Go SDK reports for a thrall at its limit; the Python
+        # mailbox reports the same fields in the same order.
+        mailbox = aether._Mailbox(aether._MailboxLimits(max=100), aether.Logger(write=lambda _line: None))
+        letters = [mailbox.admit(1) for _ in range(100)]
+        mailbox.give_up(letters.pop())  # a durable cast given up as poison frees its place
+        letters.append(mailbox.admit(1))
+        self.assertIsNone(mailbox.admit(1))
+        for _ in range(7):
+            mailbox.refuse_call()
+        for _ in range(12):
+            mailbox.drop_cast()
+        mailbox.nats_dropped = 3  # counted from the library's errors, which a unit test does not raise
+        mailbox.processed, mailbox.last_ms = 900, 2.5
+        want = json.loads(golden("hb_overload"))["payload"]
+        got = mailbox.snapshot()
+        self.assertEqual(list(got), list(want))
+        self.assertEqual(got, want)
+        self.assertEqual(len(letters), 100)
 
     def test_describe_dict_omits_empty_fields(self):
         # Empty fields are dropped to match the Go omitempty wire form.
@@ -152,6 +200,7 @@ class WireParity(unittest.TestCase):
         self.assertEqual(aether._sub_ctl(name), "aether._lord.counter.ctl")
         self.assertEqual(aether._sub_hb(name), "aether._lord.counter.hb")
         self.assertEqual(aether._sub_lord_ctl(), "aether._lord.ctl")
+        self.assertEqual(aether._DELIVERY_BUCKET, "aether_deliveries")
 
 
 if __name__ == "__main__":

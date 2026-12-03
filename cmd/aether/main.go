@@ -173,28 +173,92 @@ func psCmd(argv []string) {
 	if err != nil {
 		log.Fatalf("list: %v", err)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	printPS(os.Stdout, list, time.Now())
+}
 
-	now := time.Now().UnixMilli()
-	fmt.Printf("%-14s %-8s %-10s %-10s %s\n", "NAME", "PID", "STATUS", "VERSION", "AGE")
-	for _, e := range list {
-		age := time.Duration(now-e.UpdatedMs) * time.Millisecond
+// printPS renders the `aether ps` table: one row per thrall, sorted by name, with its pid, status,
+// mailbox depth against its limit, version and the age of its registry entry. Alert markers follow
+// the row: a rollout mismatch, a mailbox that turned messages away, poison casts and the last error.
+func printPS(w io.Writer, list []registry.NamedEntry, now time.Time) {
+	if len(list) == 0 {
+		fmt.Fprintln(w, "(registry empty - is `aether up` running?)")
+		return
+	}
+	sorted := append([]registry.NamedEntry(nil), list...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+
+	fmt.Fprintf(w, "%-14s %-8s %-10s %-12s %-10s %s\n", "NAME", "PID", "STATUS", "DEPTH", "VERSION", "AGE")
+	for _, e := range sorted {
+		age := now.Sub(time.UnixMilli(e.UpdatedMs))
 		pid := "-"
 		if e.PID > 0 {
 			pid = fmt.Sprintf("%d", e.PID)
 		}
-		row := fmt.Sprintf("%-14s %-8s %-10s %-10s %s", e.Name, pid, e.Status, orDash(e.Version), age.Round(time.Second))
+		row := fmt.Sprintf("%-14s %-8s %-10s %-12s %-10s %s",
+			e.Name, pid, e.Status, mailboxDepth(e.Entry), orDash(e.Version), age.Round(time.Second))
 		if versionMismatch(e.Version, e.ExpectedVersion) {
 			row += "  ! version mismatch (want " + e.ExpectedVersion + ")"
 		}
+		row += registryMailboxAlerts(e.Entry).markers()
 		if e.LastError != "" {
 			row += "  ! " + truncate(e.LastError, 40)
 		}
-		fmt.Println(row)
+		fmt.Fprintln(w, row)
 	}
-	if len(list) == 0 {
-		fmt.Println("(registry empty - is `aether up` running?)")
+}
+
+// mailboxDepth renders a thrall's mailbox as "depth/limit". A thrall whose SDK reports no limit (it
+// predates the bounded mailbox) reads as a dash: its depth has no scale to be read against.
+func mailboxDepth(e registry.Entry) string {
+	if e.MailboxMax <= 0 {
+		return "-"
 	}
+	return fmt.Sprintf("%d/%d", e.MailboxDepth, e.MailboxMax)
+}
+
+// mailboxAlerts is what a thrall's bounded mailbox turned away or gave up since the thrall started.
+// It is read from either place that carries it, the registry entry (ps, describe) or a lord's fleet
+// health summary (fleet), so every view renders the same markers from the same counts.
+type mailboxAlerts struct {
+	refused     uint64 // calls refused as overloaded because the mailbox was full
+	dropped     uint64 // casts dropped because the mailbox was full
+	natsDropped uint64 // messages the NATS library discarded before the mailbox saw them
+	poison      uint64 // durable casts given up after their last allowed handler start
+}
+
+// registryMailboxAlerts reads the mailbox alerts of a registry entry.
+func registryMailboxAlerts(e registry.Entry) mailboxAlerts {
+	return mailboxAlerts{refused: e.OverloadedTotal, dropped: e.DroppedTotal, natsDropped: e.NatsDroppedTotal, poison: e.PoisonTotal}
+}
+
+// fleetMailboxAlerts reads the mailbox alerts of a thrall in a fleet health summary.
+func fleetMailboxAlerts(th fleet.ThrallHealth) mailboxAlerts {
+	return mailboxAlerts{refused: th.Overloaded, dropped: th.Dropped, natsDropped: th.NatsDropped, poison: th.Poison}
+}
+
+// overloaded reports whether the mailbox, or the NATS library in front of it, has turned any
+// message away.
+func (a mailboxAlerts) overloaded() bool {
+	return a.refused > 0 || a.dropped > 0 || a.natsDropped > 0
+}
+
+// markers renders the alert markers a ps or fleet row carries: "  ! overloaded (refused N, dropped M)"
+// for a mailbox that turned something away, with ", nats K" only when the NATS library discarded
+// messages too (it seldom does: the mailbox fills first), then "  ! poison N" for durable casts given
+// up. A quiet mailbox renders as nothing, so the row stays clean.
+func (a mailboxAlerts) markers() string {
+	var s string
+	if a.overloaded() {
+		s += fmt.Sprintf("  ! overloaded (refused %d, dropped %d", a.refused, a.dropped)
+		if a.natsDropped > 0 {
+			s += fmt.Sprintf(", nats %d", a.natsDropped)
+		}
+		s += ")"
+	}
+	if a.poison > 0 {
+		s += fmt.Sprintf("  ! poison %d", a.poison)
+	}
+	return s
 }
 
 // describeCmd prints one thrall's full self-description from the registry: the operations it
@@ -242,24 +306,43 @@ func describeCmd(argv []string) {
 		fmt.Println(string(out))
 		return
 	}
+	printDescribe(os.Stdout, name, entry)
+}
 
-	fmt.Printf("%-12s %s\n", "name", name)
-	fmt.Printf("%-12s %s\n", "status", entry.Status)
+// printDescribe renders one thrall's registry entry as the `aether describe` key/value listing:
+// identity and liveness, version and rollout check, operations, mailbox and what it turned away, the
+// durable consumer and the casts given up as poison, deployment metadata and the last failure. The last error's time is shown in local time.
+func printDescribe(w io.Writer, name string, entry registry.Entry) {
+	fmt.Fprintf(w, "%-12s %s\n", "name", name)
+	fmt.Fprintf(w, "%-12s %s\n", "status", entry.Status)
 	if entry.PID > 0 {
-		fmt.Printf("%-12s %d\n", "pid", entry.PID)
+		fmt.Fprintf(w, "%-12s %d\n", "pid", entry.PID)
 	}
-	fmt.Printf("%-12s %s\n", "node", entry.Node)
-	fmt.Printf("%-12s %s\n", "version", orDash(entry.Version))
+	fmt.Fprintf(w, "%-12s %s\n", "node", entry.Node)
+	fmt.Fprintf(w, "%-12s %s\n", "version", orDash(entry.Version))
 	if entry.ExpectedVersion != "" {
-		fmt.Printf("%-12s %s\n", "expected", entry.ExpectedVersion)
+		fmt.Fprintf(w, "%-12s %s\n", "expected", entry.ExpectedVersion)
 		if versionMismatch(entry.Version, entry.ExpectedVersion) {
-			fmt.Printf("%-12s rollout mismatch: running %s, expected %s\n", "!", orDash(entry.Version), entry.ExpectedVersion)
+			fmt.Fprintf(w, "%-12s rollout mismatch: running %s, expected %s\n", "!", orDash(entry.Version), entry.ExpectedVersion)
 		}
 	}
-	fmt.Printf("%-12s %s\n", "call ops", orDash(strings.Join(entry.CallOps, ", ")))
-	fmt.Printf("%-12s %s\n", "cast ops", orDash(strings.Join(entry.CastOps, ", ")))
+	fmt.Fprintf(w, "%-12s %s\n", "call ops", orDash(strings.Join(entry.CallOps, ", ")))
+	fmt.Fprintf(w, "%-12s %s\n", "cast ops", orDash(strings.Join(entry.CastOps, ", ")))
 	if entry.Concurrency > 1 {
-		fmt.Printf("%-12s up to %d calls at once\n", "concurrency", entry.Concurrency)
+		fmt.Fprintf(w, "%-12s up to %d calls at once\n", "concurrency", entry.Concurrency)
+	}
+	fmt.Fprintf(w, "%-12s %s\n", "mailbox", describeMailbox(entry))
+	// The overload line needs a bound to mean anything: a thrall that reports no limit has refused
+	// and dropped nothing by construction, so the line would only repeat zeros it cannot vouch for.
+	alerts := registryMailboxAlerts(entry)
+	if entry.MailboxMax > 0 || alerts.overloaded() {
+		fmt.Fprintf(w, "%-12s %s\n", "overload", describeOverload(alerts))
+	}
+	if entry.Durable {
+		fmt.Fprintf(w, "%-12s %s\n", "durable", describeDurable(entry))
+	}
+	if entry.PoisonTotal > 0 {
+		fmt.Fprintf(w, "%-12s %s terminated after max_deliver handler starts\n", "poison", plural(entry.PoisonTotal, "durable cast"))
 	}
 	if len(entry.Metadata) > 0 {
 		keys := make([]string, 0, len(entry.Metadata))
@@ -272,13 +355,51 @@ func describeCmd(argv []string) {
 			if i == 0 {
 				label = "metadata"
 			}
-			fmt.Printf("%-12s %s = %s\n", label, k, entry.Metadata[k])
+			fmt.Fprintf(w, "%-12s %s = %s\n", label, k, entry.Metadata[k])
 		}
 	}
 	if entry.LastError != "" {
 		when := time.UnixMilli(entry.LastErrorMs).Format("2006-01-02 15:04:05")
-		fmt.Printf("%-12s %s (%s)\n", "last error", entry.LastError, when)
+		fmt.Fprintf(w, "%-12s %s (%s)\n", "last error", entry.LastError, when)
 	}
+}
+
+// describeMailbox renders the mailbox line of `aether describe`: the depth against the limit, or,
+// when no limit is reported (a thrall or a lord that predates the bounded mailbox), a dash, as in
+// `aether ps`: such an entry carries no depth in the bounded mailbox's sense, and printing its zero
+// as "0 messages" would state a measurement nobody made.
+func describeMailbox(e registry.Entry) string {
+	if e.MailboxMax <= 0 {
+		return "- (no limit reported)"
+	}
+	return fmt.Sprintf("%d/%d messages", e.MailboxDepth, e.MailboxMax)
+}
+
+// describeOverload renders the overload line of `aether describe`: the calls a full mailbox refused
+// and the casts it dropped, plus what the NATS library discarded when it did, or "none".
+func describeOverload(a mailboxAlerts) string {
+	if !a.overloaded() {
+		return "none"
+	}
+	s := plural(a.refused, "call") + " refused, " + plural(a.dropped, "cast") + " dropped"
+	if a.natsDropped > 0 {
+		s += ", " + plural(a.natsDropped, "message") + " dropped by the NATS library"
+	}
+	return s
+}
+
+// describeDurable renders the durable line of `aether describe`: the durable consumer's casts
+// waiting in the stream, delivered and not yet acknowledged, and redelivered among those.
+func describeDurable(e registry.Entry) string {
+	return fmt.Sprintf("backlog %d, unacked %d, redelivered %d", e.DurableBacklog, e.DurableAckPending, e.DurableRedelivered)
+}
+
+// plural renders a count with its noun, adding an "s" unless the count is one.
+func plural[N ~int | ~uint64](n N, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
 }
 
 // versionMismatch reports a rollout mismatch: the operator declared an expected version and the
@@ -396,8 +517,9 @@ func printFleet(w io.Writer, nodes []fleet.NodeView) {
 		nodeLine := fmt.Sprintf("%-16s %-24s %-6s %-14s %s ago",
 			n.App, n.LordID, state, fmt.Sprintf("%d (%d ready)", len(n.Thralls), ready), age)
 		fmt.Fprintln(w, sanitizePrintable(nodeLine))
-		// Per-thrall detail: the version and status that node reports, and a compact last-error
-		// marker when one is set - so a fleet-wide rollout or failure is visible without an ssh.
+		// Per-thrall detail: the version and status that node reports, then the same alert markers as
+		// ps (rollout mismatch, a mailbox that turned messages away, poison casts, the last error) -
+		// so a fleet-wide rollout, overload or failure is visible without an ssh.
 		sorted := append([]fleet.ThrallHealth(nil), n.Thralls...)
 		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 		for _, th := range sorted {
@@ -405,6 +527,7 @@ func printFleet(w io.Writer, nodes []fleet.NodeView) {
 			if versionMismatch(th.Version, th.ExpectedVersion) {
 				line += "  ! version mismatch (want " + th.ExpectedVersion + ")"
 			}
+			line += fleetMailboxAlerts(th).markers()
 			if th.LastError != "" {
 				line += "  ! " + truncate(th.LastError, 40)
 			}

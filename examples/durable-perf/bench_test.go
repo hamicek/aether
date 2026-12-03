@@ -78,6 +78,16 @@ func TestDurableThroughput(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("add stream: %v", err)
 	}
+	// The delivery ledger's bucket too: the lord provisions it at start, so the thrall finds it
+	// rather than creating it inside the timed window below.
+	if _, err := js.CreateKeyValue(&nats.KeyValueConfig{
+		Bucket:  wire.DeliveryBucket,
+		History: 1,
+		TTL:     wire.DeliveryBucketMaxAge,
+		Storage: nats.FileStorage,
+	}); err != nil {
+		t.Fatalf("create delivery ledger bucket: %v", err)
+	}
 	castSubj := wire.Cast(perfApp, perfName)
 	payload := []byte(`{"v":1,"kind":"cast","op":"inc","payload":{}}`)
 	for i := 0; i < n; i++ {

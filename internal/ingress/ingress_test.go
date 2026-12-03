@@ -125,6 +125,10 @@ func TestFailureForCall(t *testing.T) {
 		cause  string
 	}{
 		{"no responders", nats.ErrNoResponders, http.StatusServiceUnavailable, "thrall_unavailable"},
+		{"mailbox full", &thrall.CallError{Type: thrall.ErrOverloaded, Retryable: true},
+			http.StatusServiceUnavailable, "thrall_overloaded"},
+		{"wrapped mailbox full", fmt.Errorf("call: %w", &thrall.CallError{Type: thrall.ErrOverloaded, Retryable: true}),
+			http.StatusServiceUnavailable, "thrall_overloaded"},
 		{"reply timeout", nats.ErrTimeout, http.StatusGatewayTimeout, "thrall_timeout"},
 		{"dropped past its deadline", &thrall.CallError{Type: thrall.ErrDeadlineExceeded, Retryable: true},
 			http.StatusGatewayTimeout, "thrall_timeout"},
@@ -143,6 +147,36 @@ func TestFailureForCall(t *testing.T) {
 		}
 		if f.err == nil {
 			t.Errorf("%s: the failure must keep the error for the log", c.name)
+		}
+	}
+}
+
+// TestCallFailureResponses checks what the client receives for a failed call: a passing state (a
+// thrall not running, or one whose mailbox is full) is a 503 that tells the client when to come
+// back, a failure of the thrall is a 502 that does not.
+func TestCallFailureResponses(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		status     int
+		retryAfter string
+	}{
+		{"mailbox full", &thrall.CallError{Type: thrall.ErrOverloaded, Retryable: true}, http.StatusServiceUnavailable, retryAfterSeconds},
+		{"no responders", nats.ErrNoResponders, http.StatusServiceUnavailable, retryAfterSeconds},
+		{"handler error", &thrall.CallError{Type: thrall.ErrHandler, Message: "boom"}, http.StatusBadGateway, ""},
+		{"refusal", &thrall.CallError{Type: thrall.ErrRefused, Code: "nope"}, http.StatusBadGateway, ""},
+		{"response too large for the bus", &thrall.CallError{Type: thrall.ErrReplyTooLarge}, http.StatusBadGateway, ""},
+		{"reply timeout", nats.ErrTimeout, http.StatusGatewayTimeout, ""},
+	}
+	for _, c := range cases {
+		rr := httptest.NewRecorder()
+		writeFailure(rr, failureForCall(c.err))
+		res := rr.Result()
+		if res.StatusCode != c.status {
+			t.Errorf("%s: status = %d, want %d", c.name, res.StatusCode, c.status)
+		}
+		if got := res.Header.Get("Retry-After"); got != c.retryAfter {
+			t.Errorf("%s: Retry-After = %q, want %q", c.name, got, c.retryAfter)
 		}
 	}
 }

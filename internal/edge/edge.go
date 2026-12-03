@@ -117,23 +117,32 @@ func payloadFrom(body []byte, query url.Values) json.RawMessage {
 }
 
 // StatusForReply maps a completed call's reply to an HTTP status: a successful reply becomes 200,
-// and an error reply from the thrall becomes 502 (the upstream thrall failed) - except a call the
-// thrall dropped because its deadline had passed, which is the same outcome as the edge's own
-// timeout and so the same 504. A refusal is still a 502 here: turning a thrall's refusal codes into
-// client-facing statuses needs a route-level mapping this edge does not have.
+// and an error reply from the thrall becomes 502 (the upstream thrall failed), with two exceptions.
+// A call the thrall dropped because its deadline had passed is the same outcome as the edge's own
+// timeout and so the same 504. A call the thrall refused because its mailbox was full is a passing
+// state, not a failure: nothing ran, so it is a 503 the client may retry (see WriteStatus). A
+// refusal is still a 502 here: turning a thrall's refusal codes into client-facing statuses needs a
+// route-level mapping this edge does not have.
 func StatusForReply(reply wire.Envelope) int {
 	if reply.Status != wire.StatusError {
 		return http.StatusOK
 	}
-	if reply.Error != nil && reply.Error.Type == wire.ErrDeadlineExceeded {
-		return http.StatusGatewayTimeout
+	if reply.Error == nil {
+		return http.StatusBadGateway
 	}
-	return http.StatusBadGateway
+	switch reply.Error.Type {
+	case wire.ErrDeadlineExceeded:
+		return http.StatusGatewayTimeout
+	case wire.ErrOverloaded:
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusBadGateway
+	}
 }
 
 // StatusForError maps a transport-level failure of a call to an HTTP status: no responders (the
-// target thrall is not running or not subscribed) becomes 503, a timeout becomes 504, and any
-// other transport error becomes 502.
+// target thrall is not running or not subscribed) becomes 503, a passing state the client may
+// retry, a timeout becomes 504, and any other transport error becomes 502.
 func StatusForError(err error) int {
 	switch {
 	case errors.Is(err, nats.ErrNoResponders):
@@ -143,4 +152,17 @@ func StatusForError(err error) int {
 	default:
 		return http.StatusBadGateway
 	}
+}
+
+// retryAfterSeconds is what a 503 tells the client to wait before trying again.
+const retryAfterSeconds = "1"
+
+// WriteStatus writes a response the edge produces itself: the bare status text, nothing about the
+// thrall behind it. A 503 is a passing state (the thrall is not running, or its mailbox is full),
+// so it also tells the client when to come back.
+func WriteStatus(w http.ResponseWriter, status int) {
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", retryAfterSeconds)
+	}
+	http.Error(w, http.StatusText(status), status)
 }

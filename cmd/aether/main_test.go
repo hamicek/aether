@@ -10,6 +10,7 @@ import (
 
 	"github.com/hamicek/aether/internal/fleet"
 	"github.com/hamicek/aether/internal/natstest"
+	"github.com/hamicek/aether/internal/registry"
 	"github.com/hamicek/aether/internal/wire"
 )
 
@@ -225,6 +226,81 @@ func TestPrintFleetEmpty(t *testing.T) {
 	}
 	if strings.Contains(got, "APP") {
 		t.Errorf("empty fleet should print no header:\n%s", got)
+	}
+}
+
+// TestPrintFleetMailboxMarkers pins the mailbox markers on a fleet thrall line: the same text ps
+// prints, after a rollout mismatch and before the last error, and nothing at all for a thrall whose
+// mailbox is bounded but has turned nothing away.
+func TestPrintFleetMailboxMarkers(t *testing.T) {
+	nodes := []fleet.NodeView{{
+		Health: fleet.Health{
+			App: "demo", LordID: "hub-1", IntervalMs: 5000,
+			Thralls: []fleet.ThrallHealth{
+				{Name: "calm", Status: "ready", Version: "1.2.0", MailboxDepth: 3, MailboxMax: 10000,
+					DurableBacklog: 4, DurableAckPending: 2},
+				{Name: "flooder", Status: "ready", Version: "1.2.0", ExpectedVersion: "1.3.0", LastError: "boom",
+					MailboxDepth: 100, MailboxMax: 100, Overloaded: 7, Dropped: 12, NatsDropped: 3, Poison: 1},
+				{Name: "ledger", Status: "ready", Version: "2.0.0", Poison: 2},
+			},
+		},
+		LastSeen: time.Now().UnixMilli(),
+	}}
+
+	var buf bytes.Buffer
+	printFleet(&buf, nodes)
+	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("got %d lines, want 5 (header + node + 3 thralls)\n---\n%s", len(lines), buf.String())
+	}
+	want := []string{
+		"    calm           ready      1.2.0  -",
+		"    flooder        ready      1.2.0  ! version mismatch (want 1.3.0)" +
+			"  ! overloaded (refused 7, dropped 12, nats 3)  ! poison 1  ! boom  -",
+		"    ledger         ready      2.0.0  ! poison 2  -",
+	}
+	for i, w := range want {
+		if got := lines[2+i]; got != w {
+			t.Errorf("thrall line %d:\n got %q\nwant %q", i, got, w)
+		}
+	}
+}
+
+// TestMailboxAlertsMarkers pins the markers ps and fleet share: nothing for a quiet mailbox, the
+// overloaded marker as soon as any of its three counts is non-zero (the NATS count only when set),
+// and the poison marker on its own.
+func TestMailboxAlertsMarkers(t *testing.T) {
+	cases := []struct {
+		name   string
+		alerts mailboxAlerts
+		want   string
+	}{
+		{"quiet", mailboxAlerts{}, ""},
+		{"refused", mailboxAlerts{refused: 2}, "  ! overloaded (refused 2, dropped 0)"},
+		{"dropped", mailboxAlerts{dropped: 5}, "  ! overloaded (refused 0, dropped 5)"},
+		{"nats only", mailboxAlerts{natsDropped: 4}, "  ! overloaded (refused 0, dropped 0, nats 4)"},
+		{"poison only", mailboxAlerts{poison: 1}, "  ! poison 1"},
+		{"all", mailboxAlerts{refused: 7, dropped: 12, natsDropped: 3, poison: 1},
+			"  ! overloaded (refused 7, dropped 12, nats 3)  ! poison 1"},
+	}
+	for _, c := range cases {
+		if got := c.alerts.markers(); got != c.want {
+			t.Errorf("%s: markers() = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestMailboxAlertsSources proves the registry entry and the fleet summary map onto the same alerts,
+// field for field, so ps and fleet cannot drift apart on which count is which.
+func TestMailboxAlertsSources(t *testing.T) {
+	want := mailboxAlerts{refused: 1, dropped: 2, natsDropped: 3, poison: 4}
+	fromRegistry := registryMailboxAlerts(registry.Entry{OverloadedTotal: 1, DroppedTotal: 2, NatsDroppedTotal: 3, PoisonTotal: 4})
+	if fromRegistry != want {
+		t.Errorf("registry alerts = %+v, want %+v", fromRegistry, want)
+	}
+	fromFleet := fleetMailboxAlerts(fleet.ThrallHealth{Overloaded: 1, Dropped: 2, NatsDropped: 3, Poison: 4})
+	if fromFleet != want {
+		t.Errorf("fleet alerts = %+v, want %+v", fromFleet, want)
 	}
 }
 

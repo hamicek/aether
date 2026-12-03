@@ -148,6 +148,30 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                 "retryable": True})), "shop").call("account", "write")
         dropped = raised.exception
         self.assertEqual((dropped.type, dropped.retryable, dropped.refused), ("deadline_exceeded", True, False))
+        for err in (failed, dropped):
+            self.assertFalse(err.overloaded)
+            self.assertFalse(aether.is_overloaded(err))
+
+    async def test_a_call_refused_by_a_full_mailbox_reads_as_an_overload(self):
+        bus = FakeBus(lambda req: aether._overloaded_reply(req, 100, 1048576))
+
+        with self.assertRaises(aether.CallError) as raised:
+            await aether.Client(bus, "shop").call("account", "flood")
+
+        err = raised.exception
+        self.assertEqual((err.type, err.code, err.retryable, err.overloaded, err.refused),
+                         ("overloaded", "", True, True, False))
+        self.assertEqual(str(err), "overloaded: mailbox full (at most 100 messages or 1048576 bytes), "
+                                   "call refused before it could be handled")
+        self.assertTrue(aether.is_overloaded(err))
+        self.assertIsNone(aether.as_refusal(err))
+
+        # Only a CallError of that type reads as an overload: a refusal, a transport error or nothing
+        # does not.
+        refusal = aether.CallError({"type": "refused", "code": "busy", "message": "", "retryable": False})
+        self.assertFalse(refusal.overloaded)
+        for other in (refusal, RuntimeError("overloaded"), None):
+            self.assertFalse(aether.is_overloaded(other))
 
     async def test_old_thrall_replies_read_as_the_generic_type(self):
         # What every SDK sent for a failed handler before refusals existed: no "code".
@@ -257,12 +281,12 @@ class DeadlineTest(unittest.TestCase):
     def test_gate_drops_logs_and_counts_apart_from_processed(self):
         lines = []
         log = aether.Logger(base={"component": "test"}, level=10, fmt="json", write=lines.append)
-        stats = aether._MailboxStats()
+        mailbox = aether._Mailbox(aether._MailboxLimits(max=10, max_bytes=1000), log)
         with _env("AETHER_DEADLINE_SKEW_MS", None):
-            gate = aether._DeadlineGate(stats, log)
+            gate = aether._DeadlineGate(mailbox, log)
         now = int(time.time() * 1000)
 
-        stats.begin()
+        letter = mailbox.admit(100)
         self.assertIsNone(gate.drop({"v": 1, "id": "c-1", "kind": "call", "op": "write", "deadline": now + 1000}))
         self.assertEqual(lines, [])
 
@@ -273,8 +297,9 @@ class DeadlineTest(unittest.TestCase):
         self.assertIn("dropping expired call", logged["msg"])
         self.assertEqual((logged["op"], logged["trace"]), ("write", "t-77"))
         self.assertGreaterEqual(logged["overdue_ms"], 1000)
-        self.assertEqual(stats.snapshot(), {"mailbox_depth": 0, "mailbox_latency_ms": 0.0, "processed_total": 0,
-                                            "expired_total": 1})
+        mailbox.release(letter)  # the gate only counts a dropped call; its caller lets it go
+        self.assertEqual(mailbox.snapshot(), {"mailbox_depth": 0, "mailbox_latency_ms": 0.0, "processed_total": 0,
+                                              "expired_total": 1, "mailbox_max": 10})
 
 
 def _open_door(ev, attempts, _ctx):

@@ -34,6 +34,27 @@ type Entry struct {
 	// serialized thrall (see wire.ThrallDescribe).
 	Concurrency int               `json:"concurrency,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
+
+	// The bounded mailbox as of the thrall's last heartbeat (see wire.HeartbeatMetrics): its depth
+	// read against its message limit, and the cumulative counts of calls refused as overloaded,
+	// casts dropped, messages the NATS library discarded and durable casts given up as poison.
+	// MailboxMax is absent for a thrall whose SDK predates the bound, which a reader must tell apart
+	// from a bound: such a thrall's depth has no limit to be read against.
+	MailboxDepth     int    `json:"mailbox_depth,omitempty"`
+	MailboxMax       int    `json:"mailbox_max,omitempty"`
+	OverloadedTotal  uint64 `json:"overloaded_total,omitempty"`
+	DroppedTotal     uint64 `json:"dropped_total,omitempty"`
+	NatsDroppedTotal uint64 `json:"nats_dropped_total,omitempty"`
+	PoisonTotal      uint64 `json:"poison_total,omitempty"`
+
+	// Durable marks a thrall with a durable mailbox (durable = true in the manifest). The three counts
+	// after it are its JetStream consumer as the lord last sampled it: the casts waiting in the
+	// stream, the casts delivered and not yet acknowledged, and how many of those were delivered more
+	// than once. They read zero until the lord's first sample after the thrall created its consumer.
+	Durable            bool   `json:"durable,omitempty"`
+	DurableBacklog     uint64 `json:"durable_backlog,omitempty"`
+	DurableAckPending  int    `json:"durable_ack_pending,omitempty"`
+	DurableRedelivered int    `json:"durable_redelivered,omitempty"`
 }
 
 // NamedEntry = an Entry together with its key (the thrall's name) - for listing.

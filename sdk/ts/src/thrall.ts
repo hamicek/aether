@@ -1,5 +1,5 @@
-import { AckPolicy, DeliverPolicy, ErrorCode, nanos, type NatsConnection, type NatsError, type Subscription } from "nats";
-import { decode, encode, ErrorType, type Envelope, type HeartbeatMetrics, type ThrallDescribe } from "./envelope";
+import { ErrorCode, type NatsConnection, type NatsError, type Subscription } from "nats";
+import { decode, encode, ErrorType, type Envelope, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv, type Env } from "./connection";
 import { useConnection, startChild, stopChild, call, cast, castConfirmed, orNewTrace, type SpawnSpec, type CallOpts, type CastOpts, type CastConfirmedOpts } from "./client";
@@ -9,6 +9,8 @@ import { heartbeatIntervalMs } from "./heartbeat";
 import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
 import { DedupCache, dedupKey } from "./dedup";
 import { deadlineSkewMs, expiredReply, expiresInMs, overdueMs } from "./deadline";
+import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
+import { readDurableCasts } from "./durable";
 
 // Handler shapes hold the GenServer semantics:
 //   handleCall: (payload, state) => [reply, newState]
@@ -111,6 +113,50 @@ export function refusedReply(req: Envelope, refusal: RefuseError): Envelope {
 // exitProcess terminates the thrall process on escalation. A module-local seam (mirrors the Go
 // SDK's exitProcess var) so it stays swappable; production exits for real.
 let exitProcess: (code: number) => void = (code) => process.exit(code);
+
+// EscalationExit is what ending the process after an escalation takes from the thrall.
+export interface EscalationExit {
+  log: Logger;
+  setLastError: (msg: string) => void;
+  // dyingBreath publishes the final heartbeat carrying the last error and flushes it.
+  dyingBreath: () => Promise<void>;
+  // exit ends the process; exitProcess unless a test stands in for it.
+  exit?: (code: number) => void;
+}
+
+// exitEscalated ends the thrall after a handler escalated (the caller of a call has already been
+// answered). A durable cast is acknowledged first (ackDurable), so it is not redelivered into a crash
+// loop; then the reason becomes the last error, the dying breath carries it to the lord, and the
+// process exits abnormally so the lord restarts it. The exit is certain: a thrall that escalated
+// must not carry on, so an acknowledgement or a dying breath that fails (the bus is gone) is logged
+// and the process exits all the same. An unacknowledged cast comes back after the restart, where the
+// delivery ledger gives it up once it has crashed the thrall max_deliver times.
+export async function exitEscalated(
+  kind: "call" | "cast",
+  op: string | undefined,
+  esc: EscalateError,
+  path: EscalationExit,
+  ackDurable?: () => Promise<void>,
+): Promise<void> {
+  const { log, exit = exitProcess } = path;
+  if (ackDurable) {
+    try {
+      await ackDurable();
+    } catch (err) {
+      log.error("acknowledging the escalated durable cast failed; the server will deliver it again", { op, err: String(err) });
+    }
+  }
+  path.setLastError(`escalated: ${esc.reason}`);
+  try {
+    await path.dyingBreath(); // let the lord record the reason before the process dies
+  } catch (err) {
+    log.warn("the dying breath failed; the lord sees only the exit", { op, err: String(err) });
+  } finally {
+    const what = kind === "call" ? "handler" : "cast handler";
+    log.error(`${what} escalated - self-terminating for restart`, { op, reason: esc.reason });
+    exit(1);
+  }
+}
 
 // trace and msgId describe the message being handled, so a Ctx is only valid for the handler
 // invocation it was passed to: do not keep it for later. A serialized thrall reuses one Ctx for
@@ -255,18 +301,12 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   // it needs no lock of its own. Undefined unless the thrall opts in.
   const dedup = def.idempotent ? new DedupCache(def.idempotencyMax ?? 0) : undefined;
 
-  // Mailbox: serialized processing (1 message at a time) = the GenServer guarantee.
-  let tail: Promise<void> = Promise.resolve();
-  const serialize = (job: () => Promise<void>): Promise<void> => {
-    tail = tail.then(job, job);
-    return tail;
-  };
-
-  // Self-metrics reported on each heartbeat; see MailboxStats.
-  const stats = new MailboxStats();
-  const snapshot = () => stats.snapshot();
+  // The bounded mailbox: admission of every call and cast, the serialized queue (1 message at a
+  // time = the GenServer guarantee) and the self-metrics reported on each heartbeat.
+  const mailbox = new Mailbox(mailboxLimitsFromEnv(), log);
+  const snapshot = () => mailbox.snapshot();
   // Turns away calls whose caller has stopped waiting, before their handler runs.
-  const gate = new DeadlineGate(stats, log);
+  const gate = new DeadlineGate(mailbox, log);
 
   // The last handler failure, reported in the self-description. Set from a handler, read by the
   // heartbeat - JS is single-threaded, so a plain object needs no lock.
@@ -299,11 +339,12 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     publishHeartbeat(nc, name, snapshot, describe);
     return nc.flush();
   };
+  const escalationExit: EscalationExit = { log, setLastError, dyingBreath };
 
   // handleCall/handleCast over the serialized mailbox (shared by the core and durable branches).
-  // beginJob runs at enqueue time (before the serialized job), so mailbox_depth counts messages
-  // waiting in the promise chain - matching the Go/Python SDKs, where begin() runs before the
-  // mailbox lock.
+  // Every message arrives with the slot the mailbox admitted it into, so mailbox_depth counts it
+  // from its admission until its handler is done - matching the Go/Python SDKs.
+  //
   // replier builds the function that answers call e. A reply larger than one bus message cannot be
   // sent at all. Dropping it would leave the caller waiting out its timeout with nothing to go on,
   // so it is told what happened instead.
@@ -330,10 +371,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       // hanging until timeout; the dying breath then flushes both the reply and the final
       // heartbeat (carrying the reason) before the process exits.
       send(errReply(e, ErrorType.escalated, esc.reason));
-      setLastError(`escalated: ${esc.reason}`);
-      await dyingBreath();
-      log.error("handler escalated - self-terminating for restart", { op: e.op, reason: esc.reason });
-      exitProcess(1);
+      await exitEscalated("call", e.op, esc, escalationExit);
       return;
     }
     const refusal = asRefuse(err);
@@ -349,7 +387,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       // A web thrall answers its own failures as HTTP. An exception is the one way a handler here
       // can fail, a bug and a deliberate throw alike, so it is contained, counted and logged with
       // the request's trace and the stack - and the thrall carries on.
-      stats.panicked();
+      mailbox.panicked();
       log.error("handler failed - the request is answered with a failure, the thrall carries on", {
         op: e.op,
         trace,
@@ -362,12 +400,11 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     send(errReply(e, ErrorType.handler, String(err)));
   };
 
-  const mailboxCall = (e: Envelope, respond: (data: Uint8Array) => void): Promise<void> => {
-    const start = stats.begin();
+  const mailboxCall = (e: Envelope, respond: (data: Uint8Array) => void, slot: Slot): Promise<void> => {
     const send = replier(e, respond);
-    return serialize(async () => {
-      if (gate.drop(e, send)) return;
-      stats.started();
+    return mailbox.enqueue(async () => {
+      if (gate.drop(e, slot, send)) return;
+      mailbox.started();
       ctx.trace = orNewTrace(e.trace);
       ctx.msgId = e.id ?? "";
       log.debug("handling call", { op: e.op, trace: ctx.trace });
@@ -400,7 +437,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
         if (dkey) dedup!.put(dkey, reply); // cache only a successful reply
         send(okReply(e, reply));
       } finally {
-        stats.end(start);
+        mailbox.finish(slot);
       }
     });
   };
@@ -414,10 +451,10 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   let pool: CallPool | undefined;
   if (concurrency > SERIALIZED) {
     const shared = state;
-    const calls = (pool = new CallPool(concurrency, gate, stats));
-    onCall = (e, respond) => {
+    const calls = (pool = new CallPool(concurrency, gate, mailbox));
+    onCall = (e, respond, slot) => {
       const send = replier(e, respond);
-      const served = calls.submit(e, send, async () => {
+      const served = calls.submit(e, slot, send, async () => {
         const reqCtx = newCtx(orNewTrace(e.trace), e.id ?? "");
         log.debug("handling call", { op: e.op, trace: reqCtx.trace });
         const handler = def.handleCall?.[e.op ?? ""];
@@ -444,10 +481,9 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   // ackDurable acknowledges the source JetStream message (durable cast); undefined for a
   // non-durable core cast, which needs no ack. On escalation the poison cast is acked before
   // the crash, so it is not redelivered into a loop after the restart.
-  const onCast = (e: Envelope, ackDurable?: () => Promise<void>): Promise<void> => {
-    const start = stats.begin();
-    return serialize(async () => {
-      stats.started();
+  const onCast = (e: Envelope, slot: Slot, ackDurable?: () => Promise<void>): Promise<void> => {
+    return mailbox.enqueue(async () => {
+      mailbox.started();
       ctx.trace = orNewTrace(e.trace);
       ctx.msgId = e.id ?? "";
       log.debug("handling cast", { op: e.op, trace: ctx.trace });
@@ -457,7 +493,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
         const dkey = dedup ? dedupKey(e) : ""; // empty (no idem and no id) -> not deduped
         if (dkey) {
           const [, seen] = dedup!.get(dkey);
-          if (seen) return; // already processed; a durable cast is acked by the consume loop
+          if (seen) return; // already processed; a durable cast is acked by the durable reader
         }
         try {
           state = await handler(e.payload, state, ctx);
@@ -465,13 +501,9 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
         } catch (err) {
           const esc = asEscalate(err);
           if (esc) {
-            // Ack the poison cast before crashing so JetStream does not redeliver it into a
+            // The durable cast is acked before the crash so JetStream does not redeliver it into a
             // crash loop; a non-durable cast (no ackDurable) is simply dropped, as it is today.
-            if (ackDurable) await ackDurable();
-            setLastError(`escalated: ${esc.reason}`);
-            await dyingBreath(); // let the lord record the reason before the process dies
-            log.error("cast handler escalated - self-terminating for restart", { op: e.op, reason: esc.reason });
-            exitProcess(1);
+            await exitEscalated("cast", e.op, esc, escalationExit, ackDurable);
             return;
           }
           const refusal = asRefuse(err);
@@ -485,21 +517,33 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
           log.error("cast handler failed", { op: e.op, err: String(err) });
         }
       } finally {
-        stats.end(start);
+        mailbox.finish(slot);
       }
     });
   };
 
-  // The core subscriptions this thrall reads its messages from; a drain closes them first.
+  // What the mailbox does with an admitted message. Nobody awaits these promises: the handlers
+  // answer their own failures, so a rejection happened outside them (the bus went away
+  // mid-reply), and it is logged rather than left to end the process as an unhandled rejection.
+  const routes: MailboxRoutes = {
+    call: (e, respond, slot) => void onCall(e, respond, slot).catch((err) => log.error("serving a call failed outside its handler", { op: e.op, trace: e.trace, err: String(err) })),
+    cast: (e, slot) => void onCast(e, slot).catch((err) => log.error("handling a cast failed outside its handler", { op: e.op, trace: e.trace, err: String(err) })),
+  };
+
+  // The core subscriptions this thrall reads its messages from, and the durable reader; a drain
+  // stops them first.
   const inbound: Subscription[] = [];
+  let durableCasts: Promise<void> | undefined;
   if (durable) {
-    // Durable thrall: call/info over core (synchronous), cast via JetStream (survives a crash).
-    inbound.push(subscribeVerb(nc, subjects.call(env.app, name), (e, msg) => onCall(e, (d) => msg.respond(d))));
+    // Durable thrall: call/info over core (synchronous), cast via JetStream (survives a crash). The
+    // reader takes casts from the stream into the mailbox's room, each already holding its
+    // place, so no admission rule applies to them.
+    inbound.push(subscribeMailbox(nc, subjects.call(env.app, name), mailbox, routes, log));
     inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // TODO handleInfo
-    void consumeDurableCast(nc, env.app, name, onCast);
+    durableCasts = readDurableCasts(nc, env.app, name, mailbox, log, onCast);
   } else {
     // Non-durable thrall: a single wildcard subscription over call/cast/info (FIFO).
-    inbound.push(subscribeData(nc, env.app, name, onCall, onCast));
+    inbound.push(subscribeMailbox(nc, subjects.data(env.app, name), mailbox, routes, log));
   }
 
   // ctl: controlled shutdown from the lord (drain / shutdown)
@@ -509,12 +553,16 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       const e = decode(msg.data);
       if (e.op === "drain" || e.op === "shutdown") {
         // Stop reading first, as the Go SDK does: with the subscriptions closed nothing new is
-        // taken (a caller is told at once that nobody is listening, instead of waiting for a
-        // reply that will not come). Then finish what was already taken: the pooled calls that
-        // are running or waiting for a slot, then the mailbox.
+        // admitted (a caller is told at once that nobody is listening, instead of waiting for a
+        // reply that will not come), and with the mailbox closed the durable reader takes nothing
+        // more and hands over nothing more: it finishes the cast whose turn has come and leaves
+        // the rest of its batch for redelivery. Then finish everything already admitted: the
+        // pooled calls that are running or waiting for a slot, then the mailbox queue.
         for (const sub of inbound) sub.unsubscribe();
+        mailbox.close();
+        await durableCasts;
         await pool?.drain();
-        await tail;
+        await mailbox.idle();
         await def.terminate?.(e.op, state);
         await nc.drain();
         process.exit(0);
@@ -527,27 +575,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   await startLordLivenessFencing(nc, name, log);
 }
 
-// subscribeData: a single wildcard subscription (call/cast/info) for a non-durable thrall.
-export function subscribeData(
-  nc: NatsConnection,
-  app: string,
-  name: string,
-  onCall: (e: Envelope, respond: (d: Uint8Array) => void) => void,
-  onCast: (e: Envelope) => void,
-): Subscription {
-  const sub = nc.subscribe(subjects.data(app, name));
-  void (async () => {
-    for await (const msg of sub) {
-      const verb = msg.subject.slice(msg.subject.lastIndexOf(".") + 1);
-      const e = decode(msg.data);
-      if (verb === "call") onCall(e, (d) => msg.respond(d));
-      else if (verb === "cast") onCast(e);
-    }
-  })();
-  return sub;
-}
-
-// subscribeVerb: a core subscription on one specific subject.
+// subscribeVerb: a core subscription on one specific subject, outside the mailbox.
 export function subscribeVerb(
   nc: NatsConnection,
   subject: string,
@@ -562,105 +590,6 @@ export function subscribeVerb(
   return sub;
 }
 
-// Durable consumer tuning (mirrors the Go/Python SDKs). Unlike those two, the TS SDK never
-// fetched one message at a time - consume() already pulls in batches internally - so there is
-// no batch size to set here; what was missing is the ack bounds. ack_wait bounds how long a
-// delivered-but-unacked message may sit before redelivery; max_ack_pending caps the in-flight
-// unacked messages the server hands the consumer. Both are consumer config, so they apply when
-// the durable consumer is first created (an existing one, survived a crash, keeps its config).
-const durableAckWaitMs = 30_000;
-const durableMaxAckPending = 512;
-
-// consumeDurableCast: reads casts from a durable JetStream consumer with explicit ack.
-// While the thrall is down, casts accumulate in the stream (the lord created it) and are
-// drained on its return. At-least-once -> handlers must be idempotent.
-export async function consumeDurableCast(
-  nc: NatsConnection,
-  app: string,
-  name: string,
-  onCast: (e: Envelope, ackDurable?: () => Promise<void>) => Promise<void>,
-): Promise<void> {
-  const stream = subjects.stream(app, name);
-  const jsm = await nc.jetstreamManager();
-  try {
-    await jsm.consumers.add(stream, {
-      durable_name: name,
-      ack_policy: AckPolicy.Explicit,
-      filter_subject: subjects.cast(app, name),
-      deliver_policy: DeliverPolicy.All,
-      ack_wait: nanos(durableAckWaitMs),
-      max_ack_pending: durableMaxAckPending,
-    });
-  } catch {
-    // the durable consumer already exists (survived the thrall crash) - just attach to it
-  }
-
-  const js = nc.jetstream();
-  const consumer = await js.consumers.get(stream, name);
-  const messages = await consumer.consume();
-  for await (const m of messages) {
-    // On escalation onCast acks (awaiting server confirmation) before it crashes, so the poison
-    // cast is not redelivered; the happy path returns here and we ack in arrival order.
-    await onCast(decode(m.data), async () => { await m.ackAck(); }); // process (serialized, FIFO) ...
-    m.ack(); //                                                         ... and only then ack (at-least-once)
-  }
-}
-
-// MailboxStats collects the thrall's self-metrics reported on each heartbeat (mirrors the Go SDK
-// mailboxStats): depth = messages currently held, lastMs = duration of the most recent handler,
-// processed = cumulative count of handled messages, expired = cumulative count of calls dropped
-// unexecuted because their deadline had passed. begin/end bracket every handled message; a dropped
-// call ends with drop instead, so it is neither a processed message nor a latency sample.
-//
-// A message is accounted in three steps: begin when it is received, started when its turn comes
-// and its handler is about to run, end when the handler has returned (a dropped call ends with
-// drop instead of started/end). So depth - running is what is still waiting.
-export class MailboxStats {
-  private depth = 0;
-  private running = 0;
-  private processed = 0;
-  private expired = 0;
-  private panics = 0; // handler crashes contained by a web thrall
-  private lastMs = 0;
-
-  begin(): number {
-    this.depth++;
-    return performance.now();
-  }
-
-  // started marks the message's turn: it stops waiting and its handler runs. Paired with end.
-  started(): void {
-    this.running++;
-  }
-
-  end(start: number): void {
-    this.lastMs = performance.now() - start;
-    this.processed++;
-    this.running--;
-    this.depth--;
-  }
-
-  drop(): void {
-    this.expired++;
-    this.depth--;
-  }
-
-  // panicked counts a handler crash the thrall contained (the message itself still ends with end).
-  panicked(): void {
-    this.panics++;
-  }
-
-  // snapshot is the heartbeat payload. expired_total and in_flight are omitted while zero, matching
-  // the Go omitempty tags, so an idle thrall that never dropped a call reports the shape it always did.
-  snapshot(): HeartbeatMetrics {
-    const m: HeartbeatMetrics = { mailbox_depth: this.depth, mailbox_latency_ms: this.lastMs, processed_total: this.processed };
-    if (this.expired > 0) m.expired_total = this.expired;
-    if (this.running > 0) m.in_flight = this.running;
-    if (this.panics > 0) m.panics_total = this.panics;
-    return m;
-  }
-}
-
 // DeadlineGate stands in front of a thrall's call handlers and turns away calls whose caller has
 // already stopped waiting (see deadline.ts). It is consulted when the call's turn in the serialized
 // mailbox comes, i.e. at the last moment before the handler would run.
@@ -668,22 +597,22 @@ export class DeadlineGate {
   private readonly skewMs = deadlineSkewMs();
 
   constructor(
-    private readonly stats: MailboxStats,
+    private readonly mailbox: Mailbox,
     private readonly log: Logger,
   ) {}
 
-  // drop reports whether the call has expired. If it has, the call is accounted as dropped (not
-  // as processed), logged, and answered with "deadline_exceeded".
-  drop(e: Envelope, respond: (reply: Envelope) => void): boolean {
+  // drop reports whether the call has expired. If it has, the call gives its mailbox slot back as
+  // expired (not processed), is logged, and is answered with "deadline_exceeded".
+  drop(e: Envelope, slot: Slot, respond: (reply: Envelope) => void): boolean {
     const overdue = overdueMs(e, Date.now(), this.skewMs);
     if (overdue === undefined) return false;
-    this.expire(e, overdue, respond);
+    this.expire(e, slot, overdue, respond);
     return true;
   }
 
   // expire turns away a call whose deadline has passed, overdue ms ago.
-  expire(e: Envelope, overdue: number, respond: (reply: Envelope) => void): void {
-    this.stats.drop();
+  expire(e: Envelope, slot: Slot, overdue: number, respond: (reply: Envelope) => void): void {
+    this.mailbox.expire(slot);
     this.log.warn("dropping expired call - its caller stopped waiting", { op: e.op, trace: e.trace, overdue_ms: overdue });
     respond(expiredReply(e, overdue));
   }
@@ -695,16 +624,19 @@ export class DeadlineGate {
   }
 }
 
-// CallPool is what a concurrent web thrall has in place of the serialized mailbox for its calls:
+// CallPool is what a concurrent web thrall has in place of the serialized queue for its calls:
 // it runs up to limit handlers at once and makes the rest wait their turn. "At once" means
 // interleaved at their awaits on the one event loop - a handler that never awaits still runs to
 // completion alone.
 //
-// Waiting is bounded by the caller, not by a queue length. A call that finds every slot taken
+// A call reaches the pool already admitted by the thrall's mailbox, and holds its mailbox slot
+// while it waits and while it runs, so the mailbox bound covers the pool too: when running and
+// waiting calls fill the mailbox, the next call is refused as overloaded before it gets here.
+// Within that bound, waiting is limited by the caller. A call that finds every run slot taken
 // waits for one; if its deadline passes first it is dropped right then - unexecuted, accounted and
 // answered exactly as the deadline gate drops a call - so calls nobody waits for any more do not
-// pile up behind slow handlers. A call that carries no deadline waits as long as it takes. Slots
-// are handed out in arrival order, but a concurrent thrall makes no ordering promise.
+// pile up behind slow handlers. A call that carries no deadline waits as long as it takes. Run
+// slots are handed out in arrival order, but a concurrent thrall makes no ordering promise.
 export class CallPool {
   private active = 0;
   private readonly waiting: Array<{ grant: (taken: boolean) => void; timer?: ReturnType<typeof setTimeout> }> = [];
@@ -713,33 +645,33 @@ export class CallPool {
   constructor(
     private readonly limit: number,
     private readonly gate: DeadlineGate,
-    private readonly stats: MailboxStats,
+    private readonly mailbox: Mailbox,
   ) {}
 
-  // submit takes one received call. handle runs when a slot is free and the call's caller is still
-  // waiting; otherwise the call is dropped and respond carries the deadline_exceeded reply. The
-  // returned promise settles when the call is finished or dropped; it rejects only if handle does.
-  submit(e: Envelope, respond: (reply: Envelope) => void, handle: () => Promise<void>): Promise<void> {
-    const done = this.serve(e, respond, handle).finally(() => this.pending.delete(done));
+  // submit takes one admitted call together with its mailbox slot. handle runs when a run slot is
+  // free and the call's caller is still waiting; otherwise the call is dropped and respond carries
+  // the deadline_exceeded reply. Either way the mailbox slot is given back. The returned promise
+  // settles when the call is finished or dropped; it rejects only if handle does.
+  submit(e: Envelope, slot: Slot, respond: (reply: Envelope) => void, handle: () => Promise<void>): Promise<void> {
+    const done = this.serve(e, slot, respond, handle).finally(() => this.pending.delete(done));
     this.pending.add(done);
     return done;
   }
 
-  private async serve(e: Envelope, respond: (reply: Envelope) => void, handle: () => Promise<void>): Promise<void> {
-    const received = this.stats.begin();
+  private async serve(e: Envelope, slot: Slot, respond: (reply: Envelope) => void, handle: () => Promise<void>): Promise<void> {
     if (!(await this.acquire(e))) {
-      this.gate.expire(e, Date.now() - (e.deadline ?? 0), respond);
+      this.gate.expire(e, slot, Date.now() - (e.deadline ?? 0), respond);
       return;
     }
     try {
-      // The slot may have come free at the very moment the deadline passed; the gate decides, as
-      // it does for the mailbox, at the last moment before the handler would run.
-      if (this.gate.drop(e, respond)) return;
-      this.stats.started();
+      // The run slot may have come free at the very moment the deadline passed; the gate decides,
+      // as it does for the mailbox, at the last moment before the handler would run.
+      if (this.gate.drop(e, slot, respond)) return;
+      this.mailbox.started();
       try {
         await handle();
       } finally {
-        this.stats.end(received);
+        this.mailbox.finish(slot);
       }
     } finally {
       this.release();

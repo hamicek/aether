@@ -161,7 +161,7 @@ func TestMetricsSnapshotReflectsRecordedValues(t *testing.T) {
 	lm.incGaveUp("worker")
 	lm.incHeartbeatMiss("worker")
 	lm.recordHeartbeat("worker", wire.HeartbeatMetrics{MailboxDepth: 3, MailboxLatencyMs: 1.5, ProcessedTotal: 100, ExpiredTotal: 4, InFlight: 2})
-	lm.recordBacklog("worker", 7)
+	lm.recordDurable("worker", durableState{backlog: 7, ackPending: 5, redelivered: 2})
 
 	w, ok := lm.snapshot()["worker"]
 	if !ok {
@@ -182,8 +182,9 @@ func TestMetricsSnapshotReflectsRecordedValues(t *testing.T) {
 	if w.InFlight != 2 {
 		t.Errorf("in flight = %d, want 2", w.InFlight)
 	}
-	if w.DurableBacklog != 7 {
-		t.Errorf("durable backlog = %v, want 7", w.DurableBacklog)
+	if w.DurableBacklog != 7 || w.DurableAckPending != 5 || w.DurableRedelivered != 2 {
+		t.Errorf("durable = backlog %v / unacked %d / redelivered %d, want 7/5/2",
+			w.DurableBacklog, w.DurableAckPending, w.DurableRedelivered)
 	}
 }
 
@@ -350,5 +351,113 @@ func TestForgetAfterChildRemovedNoOrphan(t *testing.T) {
 	l.metrics.forget("worker")
 	if out := scrape(t, l); strings.Contains(out, `name="worker"`) {
 		t.Errorf("forget after child removal must leave no orphan series\n%s", out)
+	}
+}
+
+// TestOverloadMetricsAreExposed covers the bounded mailbox on /metrics (AE-086): the limit is a
+// gauge next to the depth, and the calls refused, casts dropped, messages the NATS library
+// discarded and casts given up as poison are counters. A heartbeat from an SDK that predates the
+// bound reads as zero for the counters but has no limit series at all: zero would read as a limit
+// of zero, and depth/limit as a division by it.
+func TestOverloadMetricsAreExposed(t *testing.T) {
+	l := newTestLord()
+	l.metrics.recordHeartbeat("flooder", wire.HeartbeatMetrics{MailboxDepth: 100, MailboxMax: 100,
+		OverloadedTotal: 7, DroppedTotal: 12, NatsDroppedTotal: 3, PoisonTotal: 1})
+	body := scrape(t, l)
+	for series, want := range map[string]float64{
+		`aether_mailbox_depth{name="flooder"}`:      100,
+		`aether_mailbox_max{name="flooder"}`:        100,
+		`aether_overloaded_total{name="flooder"}`:   7,
+		`aether_dropped_total{name="flooder"}`:      12,
+		`aether_nats_dropped_total{name="flooder"}`: 3,
+		`aether_poison_total{name="flooder"}`:       1,
+	} {
+		if v, ok := metricValue(t, body, series); !ok || v != want {
+			t.Errorf("%s = %v (present %v), want %v", series, v, ok, want)
+		}
+	}
+	for _, typ := range []string{
+		"# TYPE aether_mailbox_max gauge",
+		"# TYPE aether_overloaded_total counter",
+		"# TYPE aether_dropped_total counter",
+		"# TYPE aether_nats_dropped_total counter",
+		"# TYPE aether_poison_total counter",
+	} {
+		if !strings.Contains(body, typ) {
+			t.Errorf("/metrics missing %q", typ)
+		}
+	}
+
+	l.metrics.recordHeartbeat("legacy", wire.HeartbeatMetrics{MailboxDepth: 2})
+	body = scrape(t, l)
+	for _, series := range []string{
+		`aether_overloaded_total{name="legacy"}`, `aether_dropped_total{name="legacy"}`,
+		`aether_nats_dropped_total{name="legacy"}`, `aether_poison_total{name="legacy"}`,
+	} {
+		if v, ok := metricValue(t, body, series); !ok || v != 0 {
+			t.Errorf("%s without the field = %v (present %v), want 0", series, v, ok)
+		}
+	}
+	if _, ok := metricValue(t, body, `aether_mailbox_max{name="legacy"}`); ok {
+		t.Error("a thrall that reports no mailbox limit must have no aether_mailbox_max series")
+	}
+
+	// A thrall restarted on an older build stops reporting a limit: its old limit must not linger.
+	l.metrics.recordHeartbeat("flooder", wire.HeartbeatMetrics{MailboxDepth: 1})
+	if _, ok := metricValue(t, scrape(t, l), `aether_mailbox_max{name="flooder"}`); ok {
+		t.Error("the mailbox limit series outlived a heartbeat that no longer reports one")
+	}
+}
+
+// TestForgetDeletesOverloadSeries: the overload series are per-thrall like the rest, so a stopped
+// dynamic thrall leaves none of them behind, and its last mailbox is gone from the raw state too.
+func TestForgetDeletesOverloadSeries(t *testing.T) {
+	l := newTestLord()
+	l.metrics.recordHeartbeat("dyn", wire.HeartbeatMetrics{MailboxDepth: 5, MailboxMax: 10,
+		OverloadedTotal: 1, DroppedTotal: 2, NatsDroppedTotal: 3, PoisonTotal: 4})
+	l.metrics.forget("dyn")
+
+	out := scrape(t, l)
+	for _, metric := range []string{metricMailboxMax, metricOverloaded, metricDropped, metricNatsDropped, metricPoison} {
+		if series := metric + `{name="dyn"}`; strings.Contains(out, series) {
+			t.Errorf("forget left behind %q\n%s", series, out)
+		}
+	}
+	if mb := l.metrics.mailboxFor("dyn"); mb != (mailboxState{}) {
+		t.Errorf("mailbox after forget = %+v, want the zero value", mb)
+	}
+}
+
+// TestDurableConsumerMetricsAreExposed: a durable thrall's consumer sample is three gauges, and a
+// stopped dynamic thrall leaves none of them behind, in the exposition or in the raw state the
+// registry entry is built from.
+func TestDurableConsumerMetricsAreExposed(t *testing.T) {
+	l := newTestLord()
+	l.metrics.recordDurable("jobs", durableState{backlog: 40, ackPending: 128, redelivered: 3})
+	body := scrape(t, l)
+	for series, want := range map[string]float64{
+		`aether_durable_backlog{name="jobs"}`:     40,
+		`aether_durable_ack_pending{name="jobs"}`: 128,
+		`aether_durable_redelivered{name="jobs"}`: 3,
+	} {
+		if v, ok := metricValue(t, body, series); !ok || v != want {
+			t.Errorf("%s = %v (present %v), want %v", series, v, ok, want)
+		}
+	}
+	for _, typ := range []string{"# TYPE aether_durable_ack_pending gauge", "# TYPE aether_durable_redelivered gauge"} {
+		if !strings.Contains(body, typ) {
+			t.Errorf("/metrics missing %q", typ)
+		}
+	}
+
+	l.metrics.forget("jobs")
+	out := scrape(t, l)
+	for _, metric := range []string{metricDurableBacklog, metricDurableAckPending, metricDurableRedelivered} {
+		if series := metric + `{name="jobs"}`; strings.Contains(out, series) {
+			t.Errorf("forget left behind %q\n%s", series, out)
+		}
+	}
+	if ds := l.metrics.durableFor("jobs"); ds != (durableState{}) {
+		t.Errorf("durable state after forget = %+v, want the zero value", ds)
 	}
 }

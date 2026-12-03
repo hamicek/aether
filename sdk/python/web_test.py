@@ -68,9 +68,9 @@ class CallPoolTest(unittest.IsolatedAsyncioTestCase):
     def _pool(self, limit):
         os.environ["AETHER_DEADLINE_SKEW_MS"] = "0"  # the test and the pool share one clock
         try:
-            stats = aether._MailboxStats()
             log = _QuietLog()
-            return aether._CallPool(limit, aether._DeadlineGate(stats, log), stats, log), stats
+            mailbox = aether._Mailbox(aether._MailboxLimits(), log)
+            return aether._CallPool(limit, aether._DeadlineGate(mailbox, log), mailbox, log), mailbox
         finally:
             del os.environ["AETHER_DEADLINE_SKEW_MS"]
 
@@ -79,36 +79,36 @@ class CallPoolTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
 
     async def test_slow_call_does_not_hold_up_a_fast_one(self):
-        pool, stats = self._pool(2)
+        pool, mailbox = self._pool(2)
         slow, fast = _Held(), _Held()
         replies = []
 
         async def respond(reply):
             replies.append(reply)
 
-        pool.submit(_call("slow"), respond, slow.handle)
-        pool.submit(_call("fast"), respond, fast.handle)
+        pool.submit(_call("slow"), respond, slow.handle, mailbox.admit(0))
+        pool.submit(_call("fast"), respond, fast.handle, mailbox.admit(0))
         await self._settle()
         self.assertTrue(slow.started and fast.started)
-        self.assertEqual((stats.snapshot()["mailbox_depth"], stats.snapshot()["in_flight"]), (2, 2))
+        self.assertEqual((mailbox.snapshot()["mailbox_depth"], mailbox.snapshot()["in_flight"]), (2, 2))
 
         fast.release()
         await self._settle()
-        snap = stats.snapshot()
+        snap = mailbox.snapshot()
         self.assertEqual((snap["mailbox_depth"], snap["in_flight"], snap["processed_total"]), (1, 1, 1))
         slow.release()
         await pool.drain()
-        self.assertNotIn("in_flight", stats.snapshot())  # omitted while zero
+        self.assertNotIn("in_flight", mailbox.snapshot())  # omitted while zero
         self.assertEqual(replies, [])  # the pool itself answers only a call it drops
 
     async def test_calls_beyond_the_limit_wait_their_turn(self):
-        pool, stats = self._pool(1)
+        pool, mailbox = self._pool(1)
         held = [_Held(), _Held(), _Held()]
         for i, h in enumerate(held):
-            pool.submit(_call(f"c-{i}"), None, h.handle)
+            pool.submit(_call(f"c-{i}"), None, h.handle, mailbox.admit(0))
         await self._settle()
         self.assertEqual([h.started for h in held], [True, False, False])
-        self.assertEqual((stats.snapshot()["mailbox_depth"], stats.snapshot()["in_flight"]), (3, 1))
+        self.assertEqual((mailbox.snapshot()["mailbox_depth"], mailbox.snapshot()["in_flight"]), (3, 1))
 
         held[0].release()
         await self._settle()
@@ -116,10 +116,10 @@ class CallPoolTest(unittest.IsolatedAsyncioTestCase):
         held[1].release()
         held[2].release()
         await pool.drain()
-        self.assertEqual((stats.snapshot()["mailbox_depth"], stats.snapshot()["processed_total"]), (0, 3))
+        self.assertEqual((mailbox.snapshot()["mailbox_depth"], mailbox.snapshot()["processed_total"]), (0, 3))
 
     async def test_waiting_call_is_dropped_at_its_deadline(self):
-        pool, stats = self._pool(1)
+        pool, mailbox = self._pool(1)
         busy, late = _Held(), _Held()
         replies = []
         dropped = asyncio.Event()
@@ -128,9 +128,9 @@ class CallPoolTest(unittest.IsolatedAsyncioTestCase):
             replies.append(reply)
             dropped.set()
 
-        pool.submit(_call("busy"), respond, busy.handle)
+        pool.submit(_call("busy"), respond, busy.handle, mailbox.admit(0))
         sent = time.monotonic()
-        pool.submit(_call("late", _now_ms() + 80), respond, late.handle)
+        pool.submit(_call("late", _now_ms() + 80), respond, late.handle, mailbox.admit(0))
         await asyncio.wait_for(dropped.wait(), timeout=2)
         waited = time.monotonic() - sent
 
@@ -140,13 +140,13 @@ class CallPoolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(replies), 1)
         self.assertEqual((replies[0]["id"], replies[0]["error"]["type"], replies[0]["error"]["retryable"]),
                          ("late", "deadline_exceeded", True))
-        snap = stats.snapshot()
+        snap = mailbox.snapshot()
         self.assertEqual((snap["mailbox_depth"], snap["in_flight"], snap["expired_total"], snap["processed_total"]),
                          (1, 1, 1, 0))
 
         # The dropped call left the queue: the next one gets the slot as soon as it is free.
         nxt = _Held()
-        pool.submit(_call("next"), respond, nxt.handle)
+        pool.submit(_call("next"), respond, nxt.handle, mailbox.admit(0))
         busy.release()
         await self._settle()
         self.assertTrue(nxt.started)
@@ -154,24 +154,24 @@ class CallPoolTest(unittest.IsolatedAsyncioTestCase):
         await pool.drain()
 
     async def test_far_future_deadline_waits_for_a_slot(self):
-        pool, stats = self._pool(1)
+        pool, mailbox = self._pool(1)
         busy = _Held()
         replies = []
 
         async def respond(reply):
             replies.append(reply)
 
-        pool.submit(_call("busy"), respond, busy.handle)
+        pool.submit(_call("busy"), respond, busy.handle, mailbox.admit(0))
         # A month away, past what a 32-bit timer holds, and the largest 64-bit instant.
         far = [_now_ms() + 30 * 24 * 3600 * 1000, _now_ms() + 2 ** 40, 2 ** 63 - 1]
         waiting = [_Held() for _ in far]
         for i, deadline in enumerate(far):
-            pool.submit(_call(f"far-{i}", deadline), respond, waiting[i].handle)
+            pool.submit(_call(f"far-{i}", deadline), respond, waiting[i].handle, mailbox.admit(0))
         await asyncio.sleep(0.05)
 
         self.assertEqual(replies, [])  # none was dropped
-        self.assertNotIn("expired_total", stats.snapshot())
-        self.assertEqual((stats.snapshot()["mailbox_depth"], stats.snapshot()["in_flight"]), (4, 1))
+        self.assertNotIn("expired_total", mailbox.snapshot())
+        self.assertEqual((mailbox.snapshot()["mailbox_depth"], mailbox.snapshot()["in_flight"]), (4, 1))
 
         busy.release()
         for w in waiting:
@@ -179,19 +179,19 @@ class CallPoolTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(w.started)
             w.release()
         await pool.drain()
-        self.assertEqual((stats.snapshot()["mailbox_depth"], stats.snapshot()["processed_total"]), (0, 4))
+        self.assertEqual((mailbox.snapshot()["mailbox_depth"], mailbox.snapshot()["processed_total"]), (0, 4))
 
     async def test_drain_waits_for_every_call_it_was_given(self):
-        pool, _ = self._pool(1)
+        pool, mailbox = self._pool(1)
         running, waiting, late = _Held(), _Held(), _Held()
-        pool.submit(_call("running"), None, running.handle)
-        pool.submit(_call("waiting"), None, waiting.handle)
+        pool.submit(_call("running"), None, running.handle, mailbox.admit(0))
+        pool.submit(_call("waiting"), None, waiting.handle, mailbox.admit(0))
         await self._settle()
 
         drain = asyncio.ensure_future(pool.drain())
         await self._settle()
         # The thrall stops reading before it drains; a call it had already taken is still served.
-        pool.submit(_call("taken-before-the-stop"), None, late.handle)
+        pool.submit(_call("taken-before-the-stop"), None, late.handle, mailbox.admit(0))
         await self._settle()
         self.assertFalse(drain.done())
 
@@ -206,19 +206,19 @@ class CallPoolTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(drain, timeout=2)
 
     async def test_failing_handler_frees_its_slot(self):
-        pool, stats = self._pool(1)
+        pool, mailbox = self._pool(1)
 
         async def boom():
             raise RuntimeError("boom")
 
-        pool.submit(_call("boom"), None, boom)
+        pool.submit(_call("boom"), None, boom, mailbox.admit(0))
         nxt = _Held()
-        pool.submit(_call("next"), None, nxt.handle)
+        pool.submit(_call("next"), None, nxt.handle, mailbox.admit(0))
         await self._settle()
         self.assertTrue(nxt.started)
         nxt.release()
         await pool.drain()
-        self.assertEqual((stats.snapshot()["mailbox_depth"], stats.snapshot()["processed_total"]), (0, 2))
+        self.assertEqual((mailbox.snapshot()["mailbox_depth"], mailbox.snapshot()["processed_total"]), (0, 2))
 
 
 class WebDefTest(unittest.TestCase):

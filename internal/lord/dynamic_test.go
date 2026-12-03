@@ -1,12 +1,15 @@
 package lord
 
 import (
+	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/hamicek/aether/internal/obs"
 	"github.com/hamicek/aether/internal/registry"
 	"github.com/hamicek/aether/internal/wire"
 )
@@ -349,5 +352,78 @@ func TestDynamicSpawnNameConflictsStatic(t *testing.T) {
 	// The refused spawn must not have disturbed the existing static child.
 	if _, ok := tryCallInt(nc, "demo", "static", "pid"); !ok {
 		t.Fatal("static child stopped answering after a refused dynamic spawn over its name")
+	}
+}
+
+// TestDynamicSpawnMailboxLimits: a spawn request carries the mailbox limits and the poison
+// threshold to the child exactly as a manifest does, and a negative one is refused before anything
+// is started.
+func TestDynamicSpawnMailboxLimits(t *testing.T) {
+	eth := startEmbedded(t)
+	l := startLord(t, eth, manifest(t, "demo", "one_for_one", spec("static", "permanent", "local")))
+	nc := eth.Conn()
+	waitReady(t, eth, "static")
+
+	reply := spawnDynamic(t, nc, wire.SpawnSpec{Name: "dyn", Cmd: probeCmd(t), Durable: true,
+		MailboxMax: 100, MailboxMaxBytes: 1 << 20, MaxDeliver: 3})
+	if reply.Status != "ok" {
+		t.Fatalf("spawn reply status = %q, want ok (err=%+v)", reply.Status, reply.Error)
+	}
+	waitReady(t, eth, "dyn")
+	ch := l.childByName("dyn")
+	if ch == nil {
+		t.Fatal("dynamic child not under supervision")
+	}
+	if ch.spec.MailboxMax != 100 || ch.spec.MailboxMaxBytes != 1<<20 || ch.spec.MaxDeliver != 3 {
+		t.Errorf("child limits = %d / %d / %d, want 100 / 1048576 / 3",
+			ch.spec.MailboxMax, ch.spec.MailboxMaxBytes, ch.spec.MaxDeliver)
+	}
+	if got, ok := lastEnvValue(ch.env(), wire.EnvMailboxMax); !ok || got != "100" {
+		t.Errorf("child env %s = %q (present=%v), want 100", wire.EnvMailboxMax, got, ok)
+	}
+
+	reply = spawnDynamic(t, nc, wire.SpawnSpec{Name: "bad", Cmd: probeCmd(t), MailboxMax: -1})
+	if reply.Status != "error" || reply.Error == nil || reply.Error.Type != "spawn_failed" ||
+		!strings.Contains(reply.Error.Message, "mailbox_max") {
+		t.Fatalf("a negative mailbox_max must be refused as spawn_failed naming the setting, got %q %+v", reply.Status, reply.Error)
+	}
+	if l.childByName("bad") != nil {
+		t.Error("a refused spawn left a child under supervision")
+	}
+}
+
+// TestMaxDeliverWithoutDurableWarns: max_deliver counts redeliveries of a durable cast, so on a
+// thrall without durable it does nothing; the lord says so at provisioning (a warning, not a load
+// failure) and stays silent when the thrall is durable or the setting is unset.
+func TestMaxDeliverWithoutDurableWarns(t *testing.T) {
+	const warnMarker = "max_deliver has no effect"
+	cases := []struct {
+		name     string
+		spec     ThrallSpec
+		wantWarn bool
+	}{
+		{"max_deliver without durable warns", ThrallSpec{Name: "a", Cmd: "true", Restart: "permanent", Scope: "local", MaxDeliver: 3}, true},
+		{"max_deliver with durable is silent", ThrallSpec{Name: "a", Cmd: "true", Restart: "permanent", Scope: "local", Durable: true, MaxDeliver: 3}, false},
+		{"unset max_deliver is silent", ThrallSpec{Name: "a", Cmd: "true", Restart: "permanent", Scope: "local"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eth := startEmbedded(t)
+			l, err := New(&Manifest{App: "md", Strategy: "one_for_one", Thralls: []ThrallSpec{tc.spec}}, eth)
+			if err != nil {
+				t.Fatalf("lord.New: %v", err)
+			}
+			var buf bytes.Buffer
+			l.log = obs.NewWithWriter(&buf)
+			if err := l.provisionStreams(); err != nil {
+				t.Fatalf("provisionStreams: %v", err)
+			}
+			if got := strings.Contains(buf.String(), warnMarker); got != tc.wantWarn {
+				t.Errorf("warn present = %v, want %v; log:\n%s", got, tc.wantWarn, buf.String())
+			}
+			if tc.wantWarn && !strings.Contains(buf.String(), "level=WARN") {
+				t.Errorf("expected a WARN-level line; log:\n%s", buf.String())
+			}
+		})
 	}
 }

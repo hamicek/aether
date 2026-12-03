@@ -56,7 +56,7 @@ func (g deadlineGate) drop(e wire.Envelope, respond func(wire.Envelope)) bool {
 // processed), logged, and answered with ErrDeadlineExceeded - the caller is normally gone, but one
 // whose clock disagrees with ours is still waiting and should learn at once that nothing ran.
 func (g deadlineGate) expire(e wire.Envelope, overdue time.Duration, respond func(wire.Envelope)) {
-	g.stats.drop()
+	g.stats.expire()
 	g.log.Warn("dropping expired call - its caller stopped waiting", slog.String("op", e.Op),
 		slog.String("trace", e.Trace), slog.Int64("overdue_ms", overdue.Milliseconds()))
 	respond(ErrorReply(e, wire.WireError{

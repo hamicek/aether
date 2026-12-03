@@ -38,7 +38,8 @@ func rolePermissions(role Role) *natsserver.Permissions {
 	case RoleThrall:
 		// A thrall runs its data plane, beats its own heartbeat and may drive dynamic children via
 		// LordCtl, but must not command sibling thralls, forge lifecycle events, or write the fencing
-		// leases it only reads.
+		// leases it only reads. It does write the delivery ledger (wire.DeliveryBucket), where a
+		// durable thrall counts the handler starts of a redelivered cast, so that stays allowed.
 		deny := append([]string{perThrallCtl, wire.Events}, fencingKVWrites...)
 		return &natsserver.Permissions{
 			Publish:   &natsserver.SubjectPermission{Allow: []string{">"}, Deny: deny},
@@ -46,10 +47,13 @@ func rolePermissions(role Role) *natsserver.Permissions {
 		}
 	case RoleOperator:
 		// An operator calls/casts and observes, but must not drive supervision (LordCtl, per-thrall
-		// ctl), pose as a thrall (heartbeats), forge events, or write any runtime KV.
+		// ctl), pose as a thrall (heartbeats), forge events, or write any runtime KV. That includes
+		// the delivery ledger, which a thrall writes and must keep writing: a forged attempt count
+		// there would have a durable thrall give a healthy cast up as poison.
 		deny := append([]string{
 			wire.LordCtl(), perThrallCtl, perThrallHb, wire.Events,
 			"$KV." + registry.Bucket + ".>",
+			"$KV." + wire.DeliveryBucket + ".>",
 		}, fencingKVWrites...)
 		return &natsserver.Permissions{
 			Publish:   &natsserver.SubjectPermission{Allow: []string{">"}, Deny: deny},

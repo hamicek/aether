@@ -41,6 +41,7 @@ const (
 	ErrRefused          = wire.ErrRefused
 	ErrDeadlineExceeded = wire.ErrDeadlineExceeded
 	ErrReplyTooLarge    = wire.ErrReplyTooLarge
+	ErrOverloaded       = wire.ErrOverloaded
 )
 
 // CallSubject is the subject a thrall receives calls on: aether.<app>.<name>.call.
@@ -72,6 +73,18 @@ func errReply(req wire.Envelope, typ, message string) wire.Envelope {
 func tooLargeReply(req wire.Envelope, size int, maxPayload int64) wire.Envelope {
 	return errReply(req, wire.ErrReplyTooLarge,
 		fmt.Sprintf("reply of %d bytes does not fit one bus message (at most %d bytes)", size, maxPayload))
+}
+
+// overloadedReply builds the reply to a call refused because the mailbox was full: retryable, since
+// the call was never queued or executed. The text is part of the wire contract's golden fixtures, so
+// every SDK words it the same way.
+func overloadedReply(req wire.Envelope, mailboxMax int, mailboxMaxBytes int64) wire.Envelope {
+	return ErrorReply(req, wire.WireError{
+		Type: wire.ErrOverloaded,
+		Message: fmt.Sprintf("mailbox full (at most %d messages or %d bytes), call refused before it could be handled",
+			mailboxMax, mailboxMaxBytes),
+		Retryable: true,
+	})
 }
 
 func mustJSON(e wire.Envelope) []byte {

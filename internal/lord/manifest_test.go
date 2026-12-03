@@ -915,3 +915,45 @@ func TestLoadManifestOnGiveUp(t *testing.T) {
 		t.Fatalf("an unknown on_give_up must fail the load and name the setting, got %v", err)
 	}
 }
+
+// TestManifestMailboxLimits covers the per-thrall mailbox limits and poison threshold (AE-086): set
+// values parse, an unset one stays 0 (the thrall's environment decides), and a negative one fails
+// the load naming the thrall and the setting, instead of vanishing into the SDK default.
+func TestManifestMailboxLimits(t *testing.T) {
+	m, err := LoadManifest(writeManifest(t, `
+[[thrall]]
+name = "flooder"
+cmd  = "run"
+durable = true
+mailbox_max = 100
+mailbox_max_bytes = 1048576
+max_deliver = 3
+
+[[thrall]]
+name = "quiet"
+cmd  = "run"
+`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := m.Thralls[0]; got.MailboxMax != 100 || got.MailboxMaxBytes != 1<<20 || got.MaxDeliver != 3 {
+		t.Errorf("flooder limits = %d / %d / %d, want 100 / 1048576 / 3", got.MailboxMax, got.MailboxMaxBytes, got.MaxDeliver)
+	}
+	if got := m.Thralls[1]; got.MailboxMax != 0 || got.MailboxMaxBytes != 0 || got.MaxDeliver != 0 {
+		t.Errorf("unset limits = %d / %d / %d, want all 0", got.MailboxMax, got.MailboxMaxBytes, got.MaxDeliver)
+	}
+
+	// max_deliver without durable is accepted at load; the lord warns about it at provisioning.
+	if _, err := LoadManifest(writeManifest(t, "[[thrall]]\nname = \"c\"\ncmd = \"run\"\nmax_deliver = 3\n")); err != nil {
+		t.Errorf("max_deliver without durable must not fail the load: %v", err)
+	}
+
+	for _, setting := range []string{"mailbox_max = -1", "mailbox_max_bytes = -1", "max_deliver = -1"} {
+		_, err := LoadManifest(writeManifest(t, "[[thrall]]\nname = \"c\"\ncmd = \"run\"\n"+setting+"\n"))
+		key, _, _ := strings.Cut(setting, " ")
+		if err == nil || !strings.Contains(err.Error(), `thrall "c"`) || !strings.Contains(err.Error(), key) ||
+			!strings.Contains(err.Error(), "must not be negative") {
+			t.Errorf("%s: got %v, want an error naming the thrall and %s", setting, err, key)
+		}
+	}
+}

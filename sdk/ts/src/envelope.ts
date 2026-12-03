@@ -57,7 +57,47 @@ export const ErrorType = {
   // The handler ran, but its reply is larger than one bus message carries and could not be sent;
   // the caller gets this instead of waiting out its timeout. Not retryable.
   replyTooLarge: "reply_too_large",
+  // The thrall's mailbox was full when the call arrived, so it was refused at once and never
+  // queued or executed. Retryable, because nothing happened.
+  overloaded: "overloaded",
 } as const;
+
+// Mailbox limits, mirroring wire.DefaultMailboxMax and wire.DefaultMailboxMaxBytes. A thrall's
+// mailbox holds every message it has received and not yet finished, bounded by a message count and
+// a byte total (the count alone would let messages near max_payload hold gigabytes). A message is
+// admitted while the mailbox holds fewer than the count and admitting it keeps the total within the
+// bytes; an empty mailbox admits any message, so a large one cannot get stuck. A call that is not
+// admitted is answered with ErrorType.overloaded, a cast is dropped and counted.
+export const DEFAULT_MAILBOX_MAX = 10_000;
+export const DEFAULT_MAILBOX_MAX_BYTES = 64 * 1024 * 1024;
+
+// DEFAULT_MAX_DELIVER is how many times a durable thrall starts its handler on one cast before it
+// gives the message up as poison (terminated, logged and counted). Mirrors wire.DefaultMaxDeliver.
+export const DEFAULT_MAX_DELIVER = 5;
+
+// The environment variables that override the limits above for a thrall process (mirrors the
+// wire.Env* names). The lord injects only the values its manifest sets; a thrall otherwise inherits
+// them from the lord's environment. A value that is not a positive integer is ignored.
+export const ENV_MAILBOX_MAX = "AETHER_MAILBOX_MAX";
+export const ENV_MAILBOX_MAX_BYTES = "AETHER_MAILBOX_MAX_BYTES";
+export const ENV_MAX_DELIVER = "AETHER_MAX_DELIVER";
+
+// overloadedReply is the reply to a call refused because the mailbox was full: retryable, since the
+// call was never queued or executed. The text is part of the wire contract's golden fixtures, so
+// every SDK words it the same way.
+export function overloadedReply(req: Envelope, mailboxMax: number, mailboxMaxBytes: number): Envelope {
+  return {
+    v: 1,
+    id: req.id,
+    kind: "reply",
+    status: "error",
+    error: {
+      type: ErrorType.overloaded,
+      message: `mailbox full (at most ${mailboxMax} messages or ${mailboxMaxBytes} bytes), call refused before it could be handled`,
+      retryable: true,
+    },
+  };
+}
 
 // ThrallDescribe = a thrall's self-report of its own contract and most recent failure, carried in
 // the optional `describe` field of a heartbeat payload. Mirrors wire.ThrallDescribe on the Go side.
@@ -87,6 +127,13 @@ export interface ThrallDescribe {
 // panics_total is the cumulative count of handler crashes the thrall contained and survived - an
 // exception out of a web handler, answered with a 500 (omitted while zero; an ordinary thrall
 // never reports it).
+//
+// The overload fields report the bounded mailbox, all omitted while zero so a thrall built with an
+// SDK that predates the bound reports the shape it always did: mailbox_max is the message limit the
+// mailbox enforces (the scale mailbox_depth is read against), overloaded_total counts calls refused
+// because the mailbox was full, dropped_total casts dropped for the same reason, nats_dropped_total
+// messages the NATS client library discarded before the mailbox saw them (never reported by this
+// SDK: nats.js keeps no pending limit), and poison_total durable casts given up as poison.
 export interface HeartbeatMetrics {
   mailbox_depth: number;
   mailbox_latency_ms: number;
@@ -94,6 +141,11 @@ export interface HeartbeatMetrics {
   expired_total?: number;
   in_flight?: number;
   panics_total?: number;
+  mailbox_max?: number;
+  overloaded_total?: number;
+  dropped_total?: number;
+  nats_dropped_total?: number;
+  poison_total?: number;
 }
 
 const encoder = new TextEncoder();

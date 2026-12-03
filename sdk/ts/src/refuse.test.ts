@@ -1,7 +1,8 @@
 import { test, expect } from "bun:test";
 import { createMachine, type FSMDef } from "./fsm";
 import { newLogger } from "./log";
-import { asRefuse, DeadlineGate, MailboxStats, refuse, RefuseError, refusedReply, UNSPECIFIED_REFUSAL, type Ctx } from "./thrall";
+import { asRefuse, DeadlineGate, refuse, RefuseError, refusedReply, UNSPECIFIED_REFUSAL, type Ctx } from "./thrall";
+import { Mailbox, mailboxLimitsFromEnv } from "./mailbox";
 import { DEFAULT_DEADLINE_SKEW_MS, deadlineAfter, deadlineSkewMs, overdueMs } from "./deadline";
 import type { Envelope } from "./envelope";
 
@@ -98,16 +99,16 @@ function capturingLogger() {
 
 test("the deadline gate drops an expired call, says so in the log, and counts it apart from processed", () => {
   const { lines, log } = capturingLogger();
-  const stats = new MailboxStats();
+  const stats = new Mailbox(mailboxLimitsFromEnv({}), log);
   const gate = new DeadlineGate(stats, log);
   const replies: Envelope[] = [];
 
-  stats.begin();
-  expect(gate.drop({ v: 1, id: "c-1", kind: "call", op: "write", deadline: Date.now() + 1000 }, (r) => replies.push(r))).toBe(false);
+  const slot = stats.admit(0)!;
+  expect(gate.drop({ v: 1, id: "c-1", kind: "call", op: "write", deadline: Date.now() + 1000 }, slot, (r) => replies.push(r))).toBe(false);
   expect(lines).toEqual([]);
   expect(replies).toEqual([]);
 
-  expect(gate.drop({ v: 1, id: "c-2", trace: "t-77", kind: "call", op: "write", deadline: Date.now() - 1000 }, (r) => replies.push(r))).toBe(true);
+  expect(gate.drop({ v: 1, id: "c-2", trace: "t-77", kind: "call", op: "write", deadline: Date.now() - 1000 }, slot, (r) => replies.push(r))).toBe(true);
   expect(lines).toHaveLength(1);
   const logged = JSON.parse(lines[0]!);
   expect(logged.msg).toContain("dropping expired call");
@@ -118,7 +119,7 @@ test("the deadline gate drops an expired call, says so in the log, and counts it
   expect(replies[0]!.id).toBe("c-2");
   expect(replies[0]!.error?.type).toBe("deadline_exceeded");
   expect(replies[0]!.error?.retryable).toBe(true);
-  expect(stats.snapshot()).toEqual({ mailbox_depth: 0, mailbox_latency_ms: 0, processed_total: 0, expired_total: 1 });
+  expect(stats.snapshot()).toMatchObject({ mailbox_depth: 0, mailbox_latency_ms: 0, processed_total: 0, expired_total: 1 });
 });
 
 // A minimal ctx: these machines do not touch NATS.

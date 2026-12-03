@@ -13,6 +13,29 @@ round-trip bound: one server round-trip per cast); batching amortizes that round
 across the batch, and the gain grows with N as fixed startup cost fades. At N = 20000 the
 tuned build reads ~243k casts/s, held down by the 20 ms poll granularity, not the consumer.
 
+## AE-086: bounded mailbox, progress reports and the delivery ledger
+
+AE-086 made the durable consumer fetch only into the room the mailbox has, report progress
+on long handlers and count the handler starts of redelivered casts (the poison ledger).
+Same machine and harness, main and the AE-086 branch run alternately so a busy machine
+weighs on both alike, median of each:
+
+| Backlog | main | AE-086 | Change |
+|---|---|---|---|
+| 200 000 casts, 7 runs each | 395 849 casts/s | 365 515 casts/s | -7.7 % |
+| 1 000 000 casts, 3 runs each | 420 335 casts/s | 394 017 casts/s | -6.3 % |
+
+The difference grows with the backlog, so it is a per-cast cost, about 0.17 us a cast. Most
+of it is reading the cast's delivery metadata (`nats.Msg.Metadata`, ~125 ns and two
+allocations measured alone), which the ledger needs to tell a first delivery, which never
+touches the ledger, from a redelivery, which does. The bounded mailbox and the progress
+reports cost nothing measurable: the branch read ~396 000 casts/s at 200 000 before the
+ledger was added. Against a handler that does any real work the cost disappears; it shows
+here only because the `inc` handler does next to nothing.
+
+The harness now provisions the ledger's bucket before the timed window, as the lord does
+at start, so a thrall never creates it while being measured.
+
 ## Reading these numbers honestly
 
 - This is an **isolated drain** on one thrall with a trivial handler - it measures the

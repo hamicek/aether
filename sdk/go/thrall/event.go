@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 
@@ -77,7 +78,8 @@ func StartEvent(def EventManager) error {
 	}
 	durable := os.Getenv("AETHER_DURABLE") == "1"
 
-	opts, err := connectOptions(name)
+	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
+	opts, err := connectOptions(name, log)
 	if err != nil {
 		return err
 	}
@@ -86,7 +88,6 @@ func StartEvent(def EventManager) error {
 		return err
 	}
 	processClient.Store(NewClient(nc, app))
-	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
 	ctx := &Ctx{NATS: nc, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
 
 	// Each handler gets its own initial state, held parallel to def.Handlers.
@@ -103,37 +104,14 @@ func StartEvent(def EventManager) error {
 	}
 
 	m := &eventRunner{def: def, ctx: ctx, log: log, states: states, stats: &mailboxStats{}}
+	mb := newMailbox(mailboxLimitsFromEnv(), m.stats, log)
 
 	stop := make(chan struct{})
 	stopped := false
 
-	if durable {
-		callSub, err := nc.SubscribeSync(wire.Call(app, name))
-		if err != nil {
-			return err
-		}
-		go verbLoop(callSub, stop, m.onCallMsg)
-
-		infoSub, err := nc.SubscribeSync(wire.Info(app, name))
-		if err != nil {
-			return err
-		}
-		go verbLoop(infoSub, stop, func(_ *nats.Msg) {}) // info is out-of-band; not an event yet
-
-		go consumeDurableCast(nc, app, name, log, stop, m.onCastData)
-	} else {
-		dataSub, err := nc.SubscribeSync(wire.Data(app, name))
-		if err != nil {
-			return err
-		}
-		go verbLoop(dataSub, stop, func(msg *nats.Msg) {
-			switch lastToken(msg.Subject) {
-			case "call":
-				m.onCallMsg(msg)
-			case "cast":
-				m.onCastData(msg.Data, nil)
-			}
-		})
+	finishMailbox, err := listen(nc, app, name, durable, mb, m.deliver, m.onCast, log, stop)
+	if err != nil {
+		return err
 	}
 
 	if _, err := nc.Subscribe(wire.Ctl(name), func(msg *nats.Msg) {
@@ -150,7 +128,7 @@ func StartEvent(def EventManager) error {
 
 	// An event manager fans every event out to all handlers, so it declares no per-op contract;
 	// its self-description carries only the version (the ops sets stay empty).
-	go heartbeat(nc, name, m.stats, func() *wire.ThrallDescribe {
+	go heartbeat(nc, name, mb, func() *wire.ThrallDescribe {
 		return &wire.ThrallDescribe{Version: def.Version}
 	}, stop)
 
@@ -162,10 +140,12 @@ func StartEvent(def EventManager) error {
 	}
 
 	<-stop
+	// Drain: every event the mailbox admitted reaches its handlers before the manager terminates.
+	finishMailbox()
 	if def.Terminate != nil {
 		def.Terminate("drain")
 	}
-	return nc.Drain()
+	return closeConn(nc)
 }
 
 // eventRunner holds the serialized handler states and the dispatch. All handler state mutation
@@ -181,9 +161,19 @@ type eventRunner struct {
 	states []any // parallel to def.Handlers
 }
 
-// onCallMsg answers a call to the event manager with an error: v1 events are async (cast). A
+// deliver takes one message the mailbox admitted; the next waits until it is done.
+func (m *eventRunner) deliver(l *letter) {
+	defer l.done()
+	if lastToken(l.msg.Subject) == "call" {
+		m.onCall(l.msg)
+		return
+	}
+	m.onCast(l, nil)
+}
+
+// onCall answers a call to the event manager with an error: v1 events are async (cast). A
 // clear reply beats a silent timeout on the caller.
-func (m *eventRunner) onCallMsg(msg *nats.Msg) {
+func (m *eventRunner) onCall(msg *nats.Msg) {
 	var e wire.Envelope
 	if json.Unmarshal(msg.Data, &e) != nil {
 		return
@@ -191,23 +181,22 @@ func (m *eventRunner) onCallMsg(msg *nats.Msg) {
 	_ = msg.Respond(mustJSON(errReply(e, "events_async", "event manager is async: use cast, not call")))
 }
 
-// onCastData turns a cast into an event and fans it out to every handler. The ackDurable hook
+// onCast turns a cast into an event and fans it out to every handler. The ackDurable hook
 // (used by the plain thrall's escalate-before-crash path) is unused here: gen_event dispatch
 // has no escalation, so a durable cast is always acked by the consume loop after this returns.
-func (m *eventRunner) onCastData(data []byte, _ func()) {
+func (m *eventRunner) onCast(l *letter, _ func()) {
 	var e wire.Envelope
-	if json.Unmarshal(data, &e) != nil {
+	if json.Unmarshal(l.data, &e) != nil {
 		return
 	}
-	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCast}, e.Trace)
+	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCast}, e.Trace, l.received)
 }
 
 // dispatch delivers one event to all handlers in registration order, under the serialized
 // mailbox. A handler that returns an error or panics is logged and skipped (its state is left
-// unchanged); the remaining handlers still run.
-func (m *eventRunner) dispatch(ev Event, trace string) {
-	start := m.stats.begin()
-	defer m.stats.end(start)
+// unchanged); the remaining handlers still run. received is when the mailbox admitted the event.
+func (m *eventRunner) dispatch(ev Event, trace string, received time.Time) {
+	defer m.stats.end(received)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stats.started()

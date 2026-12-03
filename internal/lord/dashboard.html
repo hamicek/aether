@@ -8,7 +8,7 @@
   :root{
     --bg:#0e141a; --panel:#161f27; --panel2:#1c2731; --ink:#e4eaf0; --ink2:#9dabb7;
     --ink3:#6e7e8b; --rule:#2c3a46; --accent:#6fb4d8;
-    --ready:#5dbd93; --starting:#d6a94a; --down:#e4867b; --stale:#c98adf;
+    --ready:#5dbd93; --starting:#d6a94a; --down:#e4867b; --stale:#c98adf; --warn:#e0a458;
     --mono:ui-monospace,"SF Mono",Menlo,monospace; --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
   }
   *{box-sizing:border-box}
@@ -52,6 +52,7 @@
   .metrics .m{display:flex;flex-direction:column}
   .metrics .m .k{color:var(--ink3);font-size:9.5px;letter-spacing:.06em;text-transform:uppercase}
   .metrics .m .v{color:var(--ink);font-size:13px}
+  .metrics .m.warn .k,.metrics .m.warn .v{color:var(--warn)}
   .events{display:flex;flex-direction:column;gap:1px;font-family:var(--mono);font-size:11.5px;max-height:calc(100vh - 130px);overflow-y:auto}
   .ev{display:flex;gap:8px;padding:5px 0;border-bottom:1px solid var(--rule)}
   .ev .t{color:var(--ink3)}
@@ -103,14 +104,27 @@
       + '<div class="metrics">'
       +   metric("memory MB", (m.rss_bytes!=null && m.rss_bytes>0 ? (m.rss_bytes/1048576).toFixed(1) : null))
       +   metric("cpu %", (m.cpu_percent!=null ? m.cpu_percent.toFixed(1) : null))
-      +   metric("mailbox", m.mailbox_depth)
+      +   metric("mailbox", mailboxFill(m))
       +   metric("in flight", m.in_flight)
       +   metric("latency ms", (m.mailbox_latency_ms!=null?m.mailbox_latency_ms.toFixed(2):null))
       +   metric("processed", m.processed)
       +   metric("backlog", m.durable_backlog)
+      +   metric("ack pending", m.durable_ack_pending)
       +   metric("restarts", m.restarts)
       +   metric("restart", th.restart)
+      +   warnMetric("refused", m.overloaded)
+      +   warnMetric("dropped", m.dropped)
+      +   warnMetric("nats dropped", m.nats_dropped)
+      +   warnMetric("poison", m.poison)
+      +   warnMetric("redelivered", m.durable_redelivered)
       + '</div></div>';
+  }
+
+  // The mailbox reads as depth/limit, like the DEPTH column of `aether ps`; a thrall whose SDK
+  // reports no limit shows the bare depth, which has no scale to be read against.
+  function mailboxFill(m){
+    if(m.mailbox_depth==null) return null;
+    return m.mailbox_max>0 ? m.mailbox_depth+"/"+m.mailbox_max : m.mailbox_depth;
   }
 
   function group(label, list){
@@ -137,6 +151,10 @@
     box.innerHTML = html;
   }
   function metric(k,v){ return '<div class="m"><span class="k">'+esc(k)+'</span><span class="v">'+esc(fmt(v))+'</span></div>'; }
+  // warnMetric shows a counter only once it is non-zero, in the warning colour: a quiet mailbox
+  // adds no tiles, so a tile that does appear is something to look at. Ack pending is not one of
+  // them: a busy, healthy durable thrall always has casts in hand.
+  function warnMetric(k,v){ return v>0 ? '<div class="m warn"><span class="k">'+esc(k)+'</span><span class="v">'+esc(v)+'</span></div>' : ""; }
 
   function loadTree(){
     fetch("api/tree").then(function(r){return r.json();}).then(renderTree).catch(function(){});

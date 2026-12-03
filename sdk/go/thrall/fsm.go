@@ -133,7 +133,8 @@ func StartFSM[D any](def FSM[D]) error {
 	}
 	durable := os.Getenv("AETHER_DURABLE") == "1"
 
-	opts, err := connectOptions(name)
+	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
+	opts, err := connectOptions(name, log)
 	if err != nil {
 		return err
 	}
@@ -142,7 +143,6 @@ func StartFSM[D any](def FSM[D]) error {
 		return err
 	}
 	processClient.Store(NewClient(nc, app))
-	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
 	ctx := &Ctx{NATS: nc, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
 
 	data, err := def.Init(ctx)
@@ -160,33 +160,9 @@ func StartFSM[D any](def FSM[D]) error {
 	stop := make(chan struct{})
 	stopped := false
 
-	if durable {
-		callSub, err := nc.SubscribeSync(wire.Call(app, name))
-		if err != nil {
-			return err
-		}
-		go verbLoop(callSub, stop, m.onCallMsg)
-
-		infoSub, err := nc.SubscribeSync(wire.Info(app, name))
-		if err != nil {
-			return err
-		}
-		go verbLoop(infoSub, stop, func(_ *nats.Msg) {}) // info is out-of-band; not an FSM event yet
-
-		go consumeDurableCast(nc, app, name, log, stop, m.onCastData)
-	} else {
-		dataSub, err := nc.SubscribeSync(wire.Data(app, name))
-		if err != nil {
-			return err
-		}
-		go verbLoop(dataSub, stop, func(msg *nats.Msg) {
-			switch lastToken(msg.Subject) {
-			case "call":
-				m.onCallMsg(msg)
-			case "cast":
-				m.onCastData(msg.Data, nil)
-			}
-		})
+	finishMailbox, err := listen(nc, app, name, durable, m.mb, m.deliver, m.onCast, log, stop)
+	if err != nil {
+		return err
 	}
 
 	if _, err := nc.Subscribe(wire.Ctl(name), func(msg *nats.Msg) {
@@ -202,7 +178,7 @@ func StartFSM[D any](def FSM[D]) error {
 	}
 
 	fsmDescribe := def.describe()
-	go heartbeat(nc, name, m.stats, func() *wire.ThrallDescribe {
+	go heartbeat(nc, name, m.mb, func() *wire.ThrallDescribe {
 		d := *fsmDescribe
 		return &d
 	}, stop)
@@ -215,6 +191,9 @@ func StartFSM[D any](def FSM[D]) error {
 	}
 
 	<-stop
+	// Drain: every event the mailbox admitted is handled first - a state timeout can no longer
+	// enter once it has closed - and only then is the timer disarmed and the machine terminated.
+	finishMailbox()
 	m.mu.Lock()
 	m.stopTimer()
 	m.mu.Unlock()
@@ -222,7 +201,7 @@ func StartFSM[D any](def FSM[D]) error {
 		cur, d := m.snapshot()
 		def.Terminate("drain", cur, d)
 	}
-	return nc.Drain()
+	return closeConn(nc)
 }
 
 // fsmRunner holds the serialized machine state and dispatch. All state mutation happens under
@@ -232,6 +211,7 @@ type fsmRunner[D any] struct {
 	ctx   *Ctx
 	log   *slog.Logger
 	stats *mailboxStats
+	mb    *mailbox     // every event passes through it, state timeouts included
 	gate  deadlineGate // turns away calls whose caller has stopped waiting
 
 	mu         sync.Mutex
@@ -243,7 +223,8 @@ type fsmRunner[D any] struct {
 
 func newFSMRunner[D any](def FSM[D], ctx *Ctx, log *slog.Logger, data D) *fsmRunner[D] {
 	stats := &mailboxStats{}
-	return &fsmRunner[D]{def: def, ctx: ctx, log: log, cur: def.Initial, data: data, stats: stats, gate: newDeadlineGate(stats, log)}
+	return &fsmRunner[D]{def: def, ctx: ctx, log: log, cur: def.Initial, data: data, stats: stats,
+		mb: newMailbox(mailboxLimitsFromEnv(), stats, log), gate: newDeadlineGate(stats, log)}
 }
 
 func (m *fsmRunner[D]) snapshot() (string, D) {
@@ -252,39 +233,50 @@ func (m *fsmRunner[D]) snapshot() (string, D) {
 	return m.cur, m.data
 }
 
-// onCallMsg turns a call message into an event and dispatches it, replying with the outcome.
-func (m *fsmRunner[D]) onCallMsg(msg *nats.Msg) {
+// deliver takes one message the mailbox admitted and dispatches it as an event; the next waits
+// until it is done.
+func (m *fsmRunner[D]) deliver(l *letter) {
+	defer l.done()
+	if lastToken(l.msg.Subject) == "call" {
+		m.onCall(l)
+		return
+	}
+	m.onCast(l, nil)
+}
+
+// onCall turns a call into an event and dispatches it, replying with the outcome.
+func (m *fsmRunner[D]) onCall(l *letter) {
 	var e wire.Envelope
-	if json.Unmarshal(msg.Data, &e) != nil {
+	if json.Unmarshal(l.data, &e) != nil {
 		return
 	}
 	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCall}, e.Trace, func(reply wire.Envelope) {
-		_ = msg.Respond(mustJSON(reply))
-	}, e)
+		_ = l.msg.Respond(mustJSON(reply))
+	}, e, l.received)
 }
 
-// onCastData turns a cast into an event and dispatches it (no reply). The ackDurable hook (used
+// onCast turns a cast into an event and dispatches it (no reply). The ackDurable hook (used
 // by the plain thrall's escalate-before-crash path) is unused here: FSM dispatch has no
 // escalation, so a durable cast is always acked by the consume loop after this returns.
-func (m *fsmRunner[D]) onCastData(data []byte, _ func()) {
+func (m *fsmRunner[D]) onCast(l *letter, _ func()) {
 	var e wire.Envelope
-	if json.Unmarshal(data, &e) != nil {
+	if json.Unmarshal(l.data, &e) != nil {
 		return
 	}
-	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCast}, e.Trace, nil, e)
+	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCast}, e.Trace, nil, e, l.received)
 }
 
 // dispatch serializes stat accounting and locking around dispatchLocked. respond is non-nil
-// only for call events; req is the originating envelope (for building the reply).
-func (m *fsmRunner[D]) dispatch(ev Event, trace string, respond func(wire.Envelope), req wire.Envelope) {
-	start := m.stats.begin()
+// only for call events; req is the originating envelope (for building the reply); received is
+// when the mailbox admitted the event.
+func (m *fsmRunner[D]) dispatch(ev Event, trace string, respond func(wire.Envelope), req wire.Envelope, received time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if respond != nil && m.gate.drop(req, respond) {
 		return // a call whose caller has given up never becomes an event
 	}
 	m.stats.started()
-	defer m.stats.end(start)
+	defer m.stats.end(received)
 	m.guarded(ev, trace, respond, req)
 }
 
@@ -402,13 +394,19 @@ func (m *fsmRunner[D]) armLocked(to *StateTimeout[D]) {
 }
 
 // onTimeout delivers a state-timeout event into the serialized mailbox, unless a later (re)arm
-// or transition has superseded this timer (stale generation).
+// or transition has superseded this timer (stale generation). The machine armed the timeout
+// itself, so the mailbox holds the event without the right to refuse it; after a drain began it
+// is not delivered at all.
 func (m *fsmRunner[D]) onTimeout(gen uint64, op string) {
-	start := m.stats.begin()
-	defer m.stats.end(start)
+	l, ok := m.mb.hold(nil)
+	if !ok {
+		return
+	}
+	defer l.done()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stats.started()
+	defer m.stats.end(l.received)
 	if gen != m.timeoutGen {
 		return // superseded - a newer arm or transition happened first
 	}

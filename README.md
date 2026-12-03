@@ -72,17 +72,18 @@ Everything below is implemented and exercised for real (see the manifests in `ex
 | **Spawn** | ✅ | The lord starts thralls as OS processes, injects the `AETHER_*` env, watches their exit code |
 | **Polyglot SDK** | ✅ | **TS/Bun**, **Python**, **Go** - the same wire contract, indistinguishable to the lord. A thin **C#** client (consume + cast + durable mailbox) for data-processing thralls - see `sdk/csharp` and `examples/csharp-consumer` |
 | **Messaging** | ✅ | `call` (sync request/reply), `cast` (fire-and-forget), a serialized mailbox |
+| **Bounded mailbox** | ✅ | every thrall's mailbox is bounded by a count and bytes (default 10,000 messages, 64 MiB, per thrall in the manifest): a call to a full mailbox is refused at once with the retryable `overloaded` error (503 at the ingress), a cast is dropped and counted; visible in `ps`, `describe`, metrics, fleet health and the dashboard. Go + TS + Python - see [Overload](#overload-bounded-mailbox) |
 | **Client** | ✅ | calling a thrall needs only a NATS connection: `thrall.NewClient` / `new Client` / `aether.Client` work outside a handler, address a thrall in another app, carry a trace and an idempotency key; Go adds the typed `CallInto[T]`. Go + TS + Python - see [Calling a thrall](#calling-a-thrall-the-client) |
 | **Typed refusals** | ✅ | `Refuse(code, message)` from a handler -> the caller gets a typed error with a stable machine code, told apart from a failure by type, not by message text; a refusal is not the thrall's last error. Go + TS + Python - see [Refusing a request](#refusing-a-request) |
 | **Call deadline** | ✅ | every call says when its caller stops waiting; a thrall drops an expired call instead of executing it later (`aether_expired_total`). Go + TS + Python - see [Calling a thrall](#calling-a-thrall-the-client) |
 | **Behaviours** | ✅ | GenServer thrall (`Def` / `defThrall`), a state-machine thrall (`FSM` / `defFSM`, a gen_statem analogue - see [State machine](#state-machine-fsm-behaviour)) and an event manager (`EventManager` / `defEvent`, a gen_event analogue - see [Event manager](#event-manager-gen_event-behaviour)) |
 | **Supervision** | ✅ | `one_for_one`, `one_for_all`, `rest_for_one` + a restart-intensity window + backoff; `on_give_up = "exit"` ends the node (exit status 3) when a thrall is given up on, for the supervisor above to restart it |
-| **Graceful drain** | ✅ | `ctl:drain` -> the thrall stops reading, finishes the message in hand (a concurrent web thrall: every request it had taken) -> `terminate` -> escalation to SIGTERM/SIGKILL |
+| **Graceful drain** | ✅ | `ctl:drain` -> the thrall stops reading, finishes every message its mailbox had admitted (a durable thrall: the cast in hand, the rest of its batch is redelivered) -> `terminate` -> escalation to SIGTERM/SIGKILL |
 | **Lord-liveness fencing** | ✅ | no thrall survives its lord: every thrall verifies a KV lease and self-terminates when its lord dies, even on an external SIGKILL where the process-group kill never runs |
 | **Observability** | ✅ | Structured logs (lord + all SDKs), a Prometheus `/metrics` endpoint, heartbeat miss detection, cross-process tracing - see [Observability](#observability) |
 | **Fleet health** | ✅ | `[observability] fleet_health` -> each lord publishes a curated health summary on `aether._fleet.>`; `aether fleet` aggregates a view of every lord across the bus, cluster, or leaf sites (opt-in, mechanism not domain; supervision stays node-local) - see [Observability](#observability) |
 | **Self-description** | ✅ | Every thrall reports its ops (derived from its handler maps), self-declared version, and last error on the heartbeat; `aether describe` shows it, and `[[thrall]] metadata` adds operator deployment tags - see [Observability](#observability) |
-| **Durable mailbox** | ✅ | `durable=true` -> casts survive a thrall crash (JetStream). TS + Python + Go. What survives a *restart*: see [Durability](#durability) |
+| **Durable mailbox** | ✅ | `durable=true` -> casts survive a thrall crash (JetStream). A slow handler is reported in progress instead of redelivered, and a cast that keeps crashing the thrall is given up as poison after `max_deliver` handler starts. TS + Python + Go. What survives a *restart*: see [Durability](#durability) |
 | **Confirmed cast** | ✅ | send returns only once the durable mailbox stored the message, so the sender learns about a loss. TS + Python + Go. See [Confirmed cast](#confirmed-cast) |
 | **Event-sourced rebuild** | ✅ | `event_log=true` -> `Append` events to a retention log, `Rebuild` state from it in init - **state survives a restart** by replaying the log, not a snapshot. See [Event-sourced rebuild](#event-sourced-rebuild) |
 | **External NATS** | ✅ | `mode="external"` is purely a config switch - the same stack against a real cluster |
@@ -163,8 +164,8 @@ aether_<app>_<name>          # JetStream stream for the durable mailbox (dots ->
 
 ```bash
 aether up -f <manifest>          # bring up the ether + the lord per the manifest
-aether ps [--url <nats>]         # a table of thrall status (+ version) from the KV registry
-aether describe <name> [--json]  # one thrall's full self-description: ops, version, metadata, last error
+aether ps [--url <nats>]         # a table of thrall status, mailbox depth/limit and version from the KV registry
+aether describe <name> [--json]  # one thrall's full record: ops, version, mailbox, overload, metadata, last error
 aether events [--url <nats>]     # the live lifecycle stream
 aether fleet [--url <nats>] [--watch]  # network-wide fleet health across lords (opt-in)
 aether cast <name> <op> [json]   # send a cast to a thrall
@@ -404,6 +405,9 @@ restart = "permanent"                    # | transient | temporary
 scope   = "local"                        # | singleton
 durable = false                          # true -> cast over JetStream
 # fencing = false                        # opt out of lord-liveness fencing (see below)
+# mailbox_max = 10000                    # mailbox bound in messages (default 10000)
+# mailbox_max_bytes = 67108864           # ... and in bytes (default 64 MiB)
+# max_deliver = 5                        # durable only: handler starts before a cast is given up as poison
 ```
 
 **When the lord gives up.** A thrall started more than `max` times within `within_ms` is not
@@ -448,8 +452,9 @@ route."POST /decrement" = { thrall = "counter", op = "dec", kind = "cast" }
 ```
 
 A `call` route returns the thrall's reply as the body (200); a `cast` route returns 202. Errors map
-deterministically: application error -> 502 (a refusal included), no responders -> 503, reply
-timeout -> 504 (also when the thrall dropped the call past its deadline), unknown route -> 404. Each route's `thrall` is checked at manifest load against the declared thralls, so a
+deterministically: application error -> 502 (a refusal included), no responders -> 503, a full
+mailbox (`overloaded`) -> 503, reply timeout -> 504 (also when the thrall dropped the call past its
+deadline), unknown route -> 404. Every 503 carries `Retry-After: 1`. Each route's `thrall` is checked at manifest load against the declared thralls, so a
 typo (`thrall = "countr"`) fails `aether up` loudly instead of surfacing as a runtime timeout. A real
 port is held by one active instance (singleton); aether does no load balancing - put a reverse proxy
 in front to scale a single port. Runnable demo: `examples/webserver/`.
@@ -572,7 +577,7 @@ The ingress is an ordinary edge thrall (`thrall.StartEdge`), so the lord supervi
 | 431 | the request line and headers are over `-max-header-bytes` |
 | 500 | (from the web thrall, not the ingress) its handler failed - returned an error, threw or panicked; the thrall logged it under the request's trace and keeps serving |
 | 502 | the thrall answered with an error reply (a refusal, an escalation), with no usable status, or with a response too large for the bus |
-| 503 | the thrall is not running, or the route table cannot be reached (with `Retry-After`) |
+| 503 | the thrall is not running, its mailbox is full (it answered `overloaded`), or the route table cannot be reached (with `Retry-After`) |
 | 504 | no reply within `-timeout` - also when the thrall dropped the call past its deadline |
 
 Everything else is the web thrall's own response, forwarded as is. A web thrall answers its own
@@ -619,11 +624,67 @@ Also: `-addr` (default `:7391`), `-routes`, `-registry`, `-registry-subject`
 address, thrall, body sizes - and **no query string, headers or bodies**, which is where tokens and
 cookies travel. Every response the ingress produces itself is preceded by an `ingress request
 failed` line with the same trace, a stable `cause` (`no_route`, `routes_unavailable`,
-`body_too_large`, `request_too_large`, `body_timeout`, `thrall_unavailable`, `thrall_timeout`,
-`thrall_error`, `response_too_large`, `invalid_reply`) and the underlying error.
+`body_too_large`, `request_too_large`, `body_timeout`, `thrall_unavailable`, `thrall_overloaded`,
+`thrall_timeout`, `thrall_error`, `response_too_large`, `invalid_reply`) and the underlying error.
 
 `go build ./examples/http-ingress` still yields the same binary (a wrapper over the same program),
 for tooling that has not moved to `./cmd/http-ingress` yet. Design: [DESIGN.md §12b](./DESIGN.md).
+
+## Overload (bounded mailbox)
+
+A thrall that cannot keep up does not crash, so supervision does not help it; what it does with the
+messages it cannot take is the mailbox's job, and it behaves the same in Go, TS and Python.
+
+- **The mailbox is bounded** by a count and by bytes: `mailbox_max` (default **10,000** messages)
+  and `mailbox_max_bytes` (default **64 MiB**), per `[[thrall]]` or through `AETHER_MAILBOX_MAX` /
+  `AETHER_MAILBOX_MAX_BYTES` (set on the lord, they are the node's default). An empty mailbox admits
+  any message, so a large one is never shut out.
+- **A call to a full mailbox is refused at once** with the `overloaded` error (`retryable: true`):
+  nothing was queued or ran, so a retry is safe. Tell it apart with `thrall.IsOverloaded(err)` /
+  `isOverloaded(err)` / `is_overloaded(err)` (or `err.Overloaded()` / `err.overloaded`). The HTTP
+  ingress and the built-in edge turn it into **503 with `Retry-After`**.
+- **A cast to a full mailbox is dropped and counted** - never dropped without a count.
+- **One warning per episode** (`mailbox full (...): refusing calls and dropping casts`) and one info
+  line once both the depth and the bytes are back to half their limits (`mailbox recovered: refused
+  N calls and dropped M casts while full`), so a flood does not flood the log.
+- **A durable cast is never dropped for the bound.** The durable consumer fetches only as many casts
+  as the mailbox has room for, by count and by bytes (sized from the largest cast of its previous
+  batch, so only the first batch or one of larger casts can overshoot the byte limit, by at most a
+  batch), so under load they wait in the stream. A long handler is reported to
+  the server as in progress every `AckWait/3`, so neither it nor the casts behind it are redelivered
+  while the process lives. A cast whose handler keeps crashing the thrall (a panic, an OOM kill) is
+  given up as **poison** after `max_deliver` handler starts (default 5, `AETHER_MAX_DELIVER`):
+  terminated, logged and counted, its starts tracked in the KV bucket `aether_deliveries`.
+
+`aether ps` shows the depth against the limit and flags a thrall that turned messages away (a `-`
+in `DEPTH` is a thrall whose SDK predates the bound):
+
+```
+NAME           PID      STATUS     DEPTH        VERSION    AGE
+counter        4321     ready      3/10000      1.2.0      2s
+flooder        4400     ready      100/100      1.2.0      1s  ! overloaded (refused 7, dropped 12, nats 3)
+ledger         4500     ready      0/10000      2.0.0      1s  ! overloaded (refused 0, dropped 5)  ! poison 1
+```
+
+`nats` counts messages the NATS client library itself discarded before the mailbox saw them, which
+it seldom does: the mailbox fills first. `aether describe` adds `mailbox`, `overload`, `durable`
+(backlog, unacked, redelivered) and `poison` lines (`- (no limit reported)` for a thrall whose SDK
+predates the bound), `aether fleet` the same overload and poison markers per thrall, the dashboard a
+`depth/max` tile and warning tiles for non-zero counters (refused, dropped, nats dropped, poison,
+redelivered), and `/metrics` the series in [Observability](#observability).
+
+The bound covers the runtime only. Bus quotas (`max_payload`, `max_pending`, connections, JetStream
+storage) belong to the NATS account and memory and CPU to the OS (cgroups); [DESIGN.md §13d](./DESIGN.md)
+draws that boundary, recommends a configuration for a bus shared by tenants, and lists the known
+deviations between the SDKs. A flooded thrall keeps its overload to itself: its neighbour on the
+same node answered every call in the noisy-neighbour test, and `scripts/overload-perf.sh` measures
+the neighbour's p99 under the flood (target under 50 ms; measured 2.42 ms against 1.04 ms calm, see
+[examples/overload-perf/REPORT.md](./examples/overload-perf/REPORT.md)).
+
+**Compatibility.** Every new wire field is optional. An older thrall under a new lord reports no
+limit (a dash in `ps` and `describe`); a new thrall under an older lord runs with the SDK
+defaults; an older caller sees `overloaded` as an ordinary error reply. Details:
+[DESIGN.md §7](./DESIGN.md).
 
 ## Durability
 
@@ -640,6 +701,11 @@ durable mailbox survives depends on where JetStream stores it:
 Use `store_dir` for a single-host deployment that must keep the mailbox across restarts (see
 `examples/counter/aether-durable-persistent.toml`); use external NATS when durability must be
 independent of the application host. Full model: [DESIGN.md §13](./DESIGN.md).
+
+The lord creates the mailbox stream without size or age limits on purpose: a limit could only
+discard stored casts or refuse new ones. Bound the total with the NATS account's JetStream limits
+instead ([DESIGN.md §13d](./DESIGN.md)). How a slow handler and a cast that keeps crashing the
+thrall are handled: [Overload](#overload-bounded-mailbox).
 
 ### Confirmed cast
 
@@ -812,13 +878,20 @@ works the same embedded or external. Exposed series:
 | `aether_restarts_total{name}` | counter | restarts per thrall |
 | `aether_gave_up_total{name}` | counter | thralls the lord stopped restarting (intensity exceeded). With `on_give_up = "exit"` the node exits right after, so alert on the supervisor's restart count there, not on this |
 | `aether_heartbeat_misses_total{name}` | counter | detected heartbeat outages |
-| `aether_mailbox_depth{name}` | gauge | messages a thrall has received and not finished: waiting and running (self-reported) |
+| `aether_mailbox_depth{name}` | gauge | messages a thrall has received and not finished: waiting and running, plus those the NATS client library holds for it (self-reported) |
+| `aether_mailbox_max{name}` | gauge | the message limit of a thrall's mailbox (self-reported); no series for a thrall whose SDK predates the bound |
 | `aether_in_flight{name}` | gauge | handlers a thrall is running right now (self-reported); `mailbox_depth - in_flight` is what waits. 0 or 1 for a serialized thrall, up to its concurrency for a concurrent web thrall |
 | `aether_mailbox_latency_ms{name}` | gauge | most recent handler duration (self-reported) |
 | `aether_processed_total{name}` | counter | messages a thrall has processed (self-reported) |
 | `aether_panics_total{name}` | counter | handler crashes a **web** thrall contained (self-reported): each cost one request a 500, not the process. Any value above zero is a bug to find - the thrall's log has the trace and the stack |
 | `aether_expired_total{name}` | counter | calls a thrall dropped unexecuted because their caller's deadline had passed (self-reported); a steady climb means callers time out behind a slow handler, or the node's clock is off |
+| `aether_overloaded_total{name}` | counter | calls a thrall refused as `overloaded` because its mailbox was full (self-reported) |
+| `aether_dropped_total{name}` | counter | casts a thrall dropped because its mailbox was full (self-reported) |
+| `aether_nats_dropped_total{name}` | counter | messages the NATS client library discarded before the mailbox saw them (self-reported; Go and Python, the TS library discards nothing) |
+| `aether_poison_total{name}` | counter | durable casts a thrall gave up as poison after `max_deliver` handler starts (self-reported) |
 | `aether_durable_backlog{name}` | gauge | pending casts in a durable thrall's stream (JetStream `num_pending`) |
+| `aether_durable_ack_pending{name}` | gauge | durable casts delivered and not yet acknowledged (consumer `num_ack_pending`) |
+| `aether_durable_redelivered{name}` | gauge | of those, casts delivered more than once (consumer `num_redelivered`); one that stays up points at a cast that keeps crashing its thrall |
 | `aether_thrall_rss_bytes{name}` | gauge | thrall resident memory, summed over its process group |
 | `aether_thrall_cpu_percent{name}` | gauge | thrall CPU usage %, a delta over the sample interval, summed over its process group |
 
@@ -851,7 +924,8 @@ it appears in the logs - so one logical operation can be followed across process
 Erlang's `observer` / Phoenix LiveDashboard. Enable `dashboard = true` (it shares the `/metrics`
 server, so it needs `metrics_addr`) and open `http://127.0.0.1:7391/`. It shows the live tree -
 each thrall's status (`starting`/`ready`/`down`/`stale`), scope, restart policy, `durable`/
-`event_log` flags and self-metrics (memory/CPU, mailbox depth/latency, processed, durable backlog, restarts) -
+`event_log` flags and self-metrics (memory/CPU, mailbox depth against its limit, latency, processed, durable backlog and
+unacked casts, restarts, plus warning tiles for refused, dropped, nats dropped, poison and redelivered messages once they are non-zero) -
 and a live event feed pushed over SSE from the lifecycle stream, so the tree updates within ~1s of
 a spawn/crash/restart without a page refresh. It is a consumer of signals the lord already holds
 (no SDK change) and works the same embedded or external. It deliberately does **not** chart metrics
@@ -866,7 +940,8 @@ the bus**, opt in with `fleet_health = true` and each lord publishes a curated s
 fleet from those summaries - which lords are live or stale, their thralls, states and the verbs each
 thrall declares (call/cast, the same op names in the same order that `aether describe` shows; a
 thrall declaring none reads as a dash, and a long list is shortened with a `+N` tail while `describe`
-keeps it complete) - from one
+keeps it complete) and the same alert markers as `aether ps` (rollout mismatch, `! overloaded
+(...)`, `! poison N`, last error) - from one
 place. It is deliberately a separate subject from supervision: `_fleet` is a curated summary meant to
 be seen across lords, whereas the raw `aether._lord.>` channels are node-local. The payload is a JSON
 contract, so an application dashboard can consume it in any language; a *domain* dashboard
@@ -894,8 +969,9 @@ fleet_health_interval_ms = 5000    # publish cadence (default 5000)
 **Self-description (what a thrall is, and what build runs).** Every thrall reports a
 self-description on its heartbeat, so you can ask what it is without an ssh: the operations it
 answers, its self-declared version, and the reason of its most recent failure. `aether describe
-<name>` prints it; `aether ps` shows a version column and a compact last-error marker; `aether fleet`
-shows the version and last error per thrall across the network.
+<name>` prints it; `aether ps` shows a version column, the mailbox depth and compact markers (rollout mismatch,
+`! overloaded (...)`, `! poison N`, last error); `aether fleet` shows the version and the same markers per
+thrall across the network.
 
 ```bash
 aether describe counter
@@ -904,6 +980,8 @@ aether describe counter
 # version      1.4.0
 # call ops     get, value
 # cast ops     inc, reset
+# mailbox      3/10000 messages
+# overload     none
 # metadata     site = A
 # last error   handler_error: bad payload (2026-08-29 14:03:11)
 ```
@@ -1170,3 +1248,6 @@ The runtime has conscious gaps, tracked in [ROADMAP.md](./ROADMAP.md): liveness 
 (today durability covers the mailbox, not the state - see [Durability](#durability); event-sourced
 rebuild covers the rest). Thrall-level fencing for orphaned singletons - once listed here - is **done** (both singleton
 and lord-liveness fencing; see [Singleton fencing](#singleton-fencing-liveness-not-write-exclusivity)).
+Overload protection is **done** too ([Overload](#overload-bounded-mailbox)); what it leaves open - a
+watchdog for a stuck handler, account limits generated from the manifest, a dead-letter stream for
+poison casts, the bound in the thin C# client - is listed in [DESIGN.md §14](./DESIGN.md).

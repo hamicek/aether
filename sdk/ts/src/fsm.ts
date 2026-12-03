@@ -5,7 +5,7 @@
 // timeout event never interleaves an in-flight handler. Events on the wire are ordinary
 // call/cast - the envelope is unchanged.
 
-import type { NatsConnection } from "nats";
+import type { NatsConnection, Subscription } from "nats";
 import { decode, encode, ErrorType, type Envelope, type HeartbeatMetrics, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv } from "./connection";
@@ -13,16 +13,15 @@ import { useConnection, call, cast, castConfirmed, startChild, stopChild, orNewT
 import { newLogger, type Logger } from "./log";
 import { appendEvent } from "./rebuild";
 import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
+import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
+import { readDurableCasts } from "./durable";
 import {
-  subscribeData,
   subscribeVerb,
-  consumeDurableCast,
   startHeartbeat,
   okReply,
   errReply,
   asRefuse,
   refusedReply,
-  MailboxStats,
   DeadlineGate,
   type Ctx,
 } from "./thrall";
@@ -84,8 +83,10 @@ export function fsmDescribe<D>(def: FSMDef<D>): ThrallDescribe {
 }
 
 // Machine is the serialized state-machine core, independent of NATS (so it is unit-testable).
+// send enqueues an event on the machine's mailbox. An event from the bus comes with the slot the
+// mailbox admitted it into; one sent without a slot (in process) takes its place unconditionally.
 export interface Machine<D> {
-  send(ev: Event, req: Envelope | undefined, respond?: (reply: Envelope) => void): Promise<void>;
+  send(ev: Event, req: Envelope | undefined, respond?: (reply: Envelope) => void, slot?: Slot): Promise<void>;
   state(): string;
   data(): D;
   snapshot(): HeartbeatMetrics;
@@ -94,20 +95,21 @@ export interface Machine<D> {
 }
 
 // createMachine builds the serialized dispatch + timeout machinery for an FSM. All state
-// mutation happens on one promise chain, so events never interleave.
-export function createMachine<D>(def: FSMDef<D>, ctx: Ctx, initialData: D, log: Logger): Machine<D> {
+// mutation happens on the mailbox's serialized queue, so events never interleave. The mailbox is
+// the thrall's (startFSM admits the bus traffic into it); a machine built on its own gets one with
+// the limits from the environment.
+export function createMachine<D>(
+  def: FSMDef<D>,
+  ctx: Ctx,
+  initialData: D,
+  log: Logger,
+  mailbox: Mailbox = new Mailbox(mailboxLimitsFromEnv(), log),
+): Machine<D> {
   let current = def.initial;
   let data = initialData;
 
-  const stats = new MailboxStats();
   // Turns away calls whose caller has stopped waiting, before they become an event.
-  const gate = new DeadlineGate(stats, log);
-
-  let tail: Promise<void> = Promise.resolve();
-  const serialize = (job: () => Promise<void>): Promise<void> => {
-    tail = tail.then(job, job);
-    return tail;
-  };
+  const gate = new DeadlineGate(mailbox, log);
 
   // State-timeout machinery: a generation token so a timer that fires after being superseded
   // (a transition or a re-arm) is recognized as stale and ignored.
@@ -123,7 +125,8 @@ export function createMachine<D>(def: FSMDef<D>, ctx: Ctx, initialData: D, log: 
     const gen = timeoutGen;
     const op = to.op;
     timer = setTimeout(() => {
-      void send({ op, payload: {}, kind: "timeout" }, undefined, undefined, gen);
+      // A state timeout is the machine's own event, never turned away by the admission rule.
+      void enqueue({ op, payload: {}, kind: "timeout" }, undefined, undefined, mailbox.occupy(0), gen);
     }, to.after);
     timer.unref?.();
   };
@@ -195,24 +198,24 @@ export function createMachine<D>(def: FSMDef<D>, ctx: Ctx, initialData: D, log: 
     else if (out.timeout) armTimeout(out.timeout);
   };
 
-  // send enqueues an event onto the serialized chain. `gen` (set only by the timer) drops a
-  // stale timeout that a newer arm/transition has superseded.
-  function send(
+  // enqueue puts an event that holds slot onto the serialized queue. `gen` (set only by the timer)
+  // drops a stale timeout that a newer arm/transition has superseded.
+  function enqueue(
     ev: Event,
     req: Envelope | undefined,
-    respond?: (reply: Envelope) => void,
+    respond: ((reply: Envelope) => void) | undefined,
+    slot: Slot,
     gen?: number,
   ): Promise<void> {
-    const start = stats.begin();
-    return serialize(async () => {
+    return mailbox.enqueue(async () => {
       // A call whose caller has given up never becomes an event.
-      if (ev.kind === "call" && req && respond && gate.drop(req, respond)) return;
-      stats.started();
+      if (ev.kind === "call" && req && respond && gate.drop(req, slot, respond)) return;
+      mailbox.started();
       try {
         if (gen !== undefined && gen !== timeoutGen) return; // superseded timeout
         await dispatch(ev, req, respond);
       } finally {
-        stats.end(start);
+        mailbox.finish(slot);
       }
     });
   }
@@ -220,11 +223,11 @@ export function createMachine<D>(def: FSMDef<D>, ctx: Ctx, initialData: D, log: 
   armTimeout(def.states[current]?.timeout); // arm the initial state's timeout
 
   return {
-    send: (ev, req, respond) => send(ev, req, respond),
+    send: (ev, req, respond, slot) => enqueue(ev, req, respond, slot ?? mailbox.occupy(0)),
     state: () => current,
     data: () => data,
-    snapshot: () => stats.snapshot(),
-    drain: () => tail,
+    snapshot: () => mailbox.snapshot(),
+    drain: () => mailbox.idle(),
     stop: () => {
       timeoutGen++;
       if (timer) {
@@ -266,21 +269,34 @@ export async function startFSM<D>(def: FSMDef<D>): Promise<void> {
     stopChild: (childName, opts) => stopChild(nc, childName, opts),
   };
 
-  const machine = createMachine(def, ctx, await def.init(ctx), log);
+  const mailbox = new Mailbox(mailboxLimitsFromEnv(), log);
+  const machine = createMachine(def, ctx, await def.init(ctx), log, mailbox);
 
   // onCall/onCast return the send promise so the durable consumer can await processing before
   // it acks (process-then-ack, at-least-once) - matching the Go/Python SDKs and the GenServer.
-  const onCall = (e: Envelope, respond: (d: Uint8Array) => void): Promise<void> =>
-    machine.send({ op: e.op ?? "", payload: e.payload, kind: "call" }, e, (reply) => respond(encode(reply)));
-  const onCast = (e: Envelope): Promise<void> =>
-    machine.send({ op: e.op ?? "", payload: e.payload, kind: "cast" }, e);
+  const onCall = (e: Envelope, respond: (d: Uint8Array) => void, slot: Slot): Promise<void> =>
+    machine.send({ op: e.op ?? "", payload: e.payload, kind: "call" }, e, (reply) => respond(encode(reply)), slot);
+  const onCast = (e: Envelope, slot: Slot): Promise<void> =>
+    machine.send({ op: e.op ?? "", payload: e.payload, kind: "cast" }, e, undefined, slot);
+  // Nobody awaits a message from the bus; a rejection happened outside the reaction (the bus went
+  // away mid-reply) and is logged.
+  const routes: MailboxRoutes = {
+    call: (e, respond, slot) => void onCall(e, respond, slot).catch((err) => log.error("fsm event failed outside its reaction", { op: e.op, err: String(err) })),
+    cast: (e, slot) => void onCast(e, slot).catch((err) => log.error("fsm event failed outside its reaction", { op: e.op, err: String(err) })),
+  };
 
+  // The subscriptions the machine reads its events from, and the durable reader; a drain stops
+  // them first.
+  const inbound: Subscription[] = [];
+  let durableCasts: Promise<void> | undefined;
   if (durable) {
-    subscribeVerb(nc, subjects.call(env.app, name), (e, msg) => void onCall(e, (d) => msg.respond(d)));
-    subscribeVerb(nc, subjects.info(env.app, name), () => {}); // info is out-of-band; not an FSM event yet
-    void consumeDurableCast(nc, env.app, name, onCast); // awaits onCast -> processes before ack
+    inbound.push(subscribeMailbox(nc, subjects.call(env.app, name), mailbox, routes, log));
+    inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // info is out-of-band; not an FSM event yet
+    // awaits onCast -> processes before ack; a durable cast already holds its place in the mailbox
+    // from the moment the reader took it, so no admission rule applies to it
+    durableCasts = readDurableCasts(nc, env.app, name, mailbox, log, (e, slot) => onCast(e, slot));
   } else {
-    subscribeData(nc, env.app, name, onCall, onCast);
+    inbound.push(subscribeMailbox(nc, subjects.data(env.app, name), mailbox, routes, log));
   }
 
   const ctlSub = nc.subscribe(subjects.ctl(name));
@@ -288,7 +304,12 @@ export async function startFSM<D>(def: FSMDef<D>): Promise<void> {
     for await (const msg of ctlSub) {
       const e = decode(msg.data);
       if (e.op === "drain" || e.op === "shutdown") {
-        await machine.drain(); // finish the in-flight mailbox before terminating
+        // Stop reading (the durable reader finishes the cast whose turn has come and leaves the
+        // rest of its batch for redelivery), then finish every event already admitted.
+        for (const sub of inbound) sub.unsubscribe();
+        mailbox.close();
+        await durableCasts;
+        await machine.drain();
         machine.stop();
         await def.terminate?.(e.op, machine.state(), machine.data());
         await nc.drain();

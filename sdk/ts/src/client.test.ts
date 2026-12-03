@@ -42,6 +42,20 @@ test("startChild sends a spawn ctl on aether._lord.ctl and returns the name", as
   expect(spec.durable).toBe(true);
 });
 
+test("startChild carries the mailbox limits in their wire names, and only when set", async () => {
+  const sent: Envelope[] = [];
+  const nc = fakeLord(
+    (r) => ({ v: 1, id: r.id, kind: "reply", status: "ok", payload: { name: (r.payload as { name: string }).name } }),
+    (_, r) => sent.push(r),
+  );
+
+  await startChild(nc, { name: "worker-1", cmd: "./w", durable: true, mailboxMax: 100, mailboxMaxBytes: 1048576, maxDeliver: 3 });
+  await startChild(nc, { name: "worker-2", cmd: "./w" });
+
+  expect(sent[0]!.payload).toEqual({ name: "worker-1", cmd: "./w", durable: true, mailbox_max: 100, mailbox_max_bytes: 1048576, max_deliver: 3 });
+  expect(sent[1]!.payload).toEqual({ name: "worker-2", cmd: "./w" });
+});
+
 test("stopChild sends a stop ctl with the name", async () => {
   let op = "";
   let name = "";

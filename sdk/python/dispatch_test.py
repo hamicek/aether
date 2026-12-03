@@ -55,14 +55,18 @@ class DispatchTest(unittest.IsolatedAsyncioTestCase):
         self.server.terminate()
         self.server.wait()
 
-    async def _start_peer(self, app, name, skew_ms=None):
+    async def _start_peer(self, app, name, skew_ms=None, mailbox_max=None):
         """Run the peer thrall the way the lord would - identity through the environment - and
-        return once it answers on its call subject. skew_ms sets its clock-skew tolerance."""
+        return once it answers on its call subject. skew_ms sets its clock-skew tolerance,
+        mailbox_max the most messages its mailbox holds."""
         env = {**os.environ, "AETHER_NATS_URL": self.url, "AETHER_APP": app, "AETHER_NAME": name,
                "AETHER_LOG_LEVEL": "error", "AETHER_HEARTBEAT_INTERVAL_MS": "100"}
-        env.pop("AETHER_DEADLINE_SKEW_MS", None)
+        for key in ("AETHER_DEADLINE_SKEW_MS", "AETHER_MAILBOX_MAX", "AETHER_MAILBOX_MAX_BYTES"):
+            env.pop(key, None)
         if skew_ms is not None:
             env["AETHER_DEADLINE_SKEW_MS"] = str(skew_ms)
+        if mailbox_max is not None:
+            env["AETHER_MAILBOX_MAX"] = str(mailbox_max)
         self.peers.append(subprocess.Popen([sys.executable, PEER], env=env, stdout=subprocess.DEVNULL))
         probe = aether.Client(self.nc, app)
         for _ in range(100):
@@ -193,6 +197,33 @@ class DispatchTest(unittest.IsolatedAsyncioTestCase):
                                            "ts": int(time.time() * 1000)})
         self.assertEqual(f"{reply['error']['type']}: {reply['error']['message']}",
                          "refused: the balance is 3, the withdrawal 50")
+
+    async def test_full_mailbox_refuses_calls_and_drops_casts(self):
+        await self._start_peer("ae", "small", mailbox_max=1)
+        small = aether.Client(self.nc, "ae")
+        self.assertEqual(await small.call("small", "ticks"), {"ticks": 0})
+
+        # Hold the only place in the mailbox; what arrives meanwhile does not fit.
+        held = asyncio.create_task(small.call("small", "hold", {"ms": 1500}, timeout=5))
+        await self._heartbeat("small", lambda m: m.get("in_flight") == 1)
+        for _ in range(5):
+            await small.cast("small", "tick")
+        started = time.monotonic()
+        with self.assertRaises(aether.CallError) as raised:  # sent after the casts, so judged after them
+            await small.call("small", "ticks", timeout=5)
+        self.assertLess(time.monotonic() - started, 1)  # at once, not at the end of the hold
+        err = raised.exception
+        self.assertTrue(aether.is_overloaded(err))
+        self.assertEqual((err.type, err.retryable), ("overloaded", True))
+        self.assertEqual(err.message, f"mailbox full (at most 1 messages or {aether.DEFAULT_MAILBOX_MAX_BYTES} bytes), "
+                                      "call refused before it could be handled")
+
+        self.assertEqual(await held, "released")
+        self.assertEqual(await small.call("small", "ticks"), {"ticks": 0})  # no dropped cast ran
+        await small.cast("small", "tick")  # with room again a cast is handled
+        self.assertEqual(await small.call("small", "ticks"), {"ticks": 1})
+        beat = await self._heartbeat("small", lambda m: m["mailbox_depth"] == 0 and "dropped_total" in m)
+        self.assertEqual((beat["mailbox_max"], beat["overloaded_total"], beat["dropped_total"]), (1, 1, 5))
 
 
 if __name__ == "__main__":

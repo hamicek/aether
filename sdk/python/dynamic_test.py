@@ -65,6 +65,18 @@ class DynamicSupervisor(unittest.IsolatedAsyncioTestCase):
         _, req = lord.seen
         self.assertEqual(req["payload"], {"name": "w", "cmd": "./w"})
 
+    async def test_start_child_carries_the_mailbox_limits(self):
+        # The mailbox limits travel under their wire names (internal/wire SpawnSpec).
+        lord = _FakeLord(lambda req: _ok(req, {"name": req["payload"]["name"]}))
+        ctx = aether.Ctx(nats=lord, name="mgr", app="demo")
+
+        await ctx.start_child(aether.SpawnSpec(name="w", cmd="./w", durable=True, mailbox_max=100,
+                                               mailbox_max_bytes=1048576, max_deliver=3))
+
+        _, req = lord.seen
+        self.assertEqual(req["payload"], {"name": "w", "cmd": "./w", "durable": True, "mailbox_max": 100,
+                                          "mailbox_max_bytes": 1048576, "max_deliver": 3})
+
     async def test_stop_child_sends_stop_with_name(self):
         lord = _FakeLord(lambda req: _ok(req))
         ctx = aether.Ctx(nats=lord, name="mgr", app="demo")

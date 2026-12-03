@@ -1,9 +1,10 @@
 // The cross-language test peer, TypeScript flavour. See README.md in this directory.
-import { CallError, defThrall, refuse, start } from "../../sdk/ts/src/index";
+import { CallError, defThrall, isOverloaded, refuse, start } from "../../sdk/ts/src/index";
 
 interface State {
   balance: number;
   writes: number;
+  ticks: number;
 }
 
 interface Relay {
@@ -17,7 +18,7 @@ interface Relay {
 await start(
   defThrall<State>({
     name: "", // taken from AETHER_NAME
-    init: () => ({ balance: 3, writes: 0 }),
+    init: () => ({ balance: 3, writes: 0, ticks: 0 }),
     handleCall: {
       balance: (_p, s) => [s.balance, s],
       withdraw: (p, s) => {
@@ -39,6 +40,8 @@ await start(
       },
       writes: (_p, s) => [s.writes, s],
       bulk: (p, s) => ["x".repeat((p as { bytes: number }).bytes), s],
+      ticks: (_p, s) => [{ ticks: s.ticks }, s],
+      mem: (_p, s) => [{ rss_bytes: process.memoryUsage().rss }, s],
       relay: async (p, s, ctx) => {
         const r = p as Relay;
         try {
@@ -47,13 +50,25 @@ await start(
         } catch (err) {
           if (err instanceof CallError) {
             return [
-              { ok: false, typed: true, type: err.type, code: err.code, message: err.reason, retryable: err.retryable, text: err.message },
+              {
+                ok: false,
+                typed: true,
+                type: err.type,
+                code: err.code,
+                message: err.reason,
+                retryable: err.retryable,
+                overloaded: isOverloaded(err),
+                text: err.message,
+              },
               s,
             ];
           }
           return [{ ok: false, typed: false, text: String(err) }, s];
         }
       },
+    },
+    handleCast: {
+      tick: (_p, s) => ({ ...s, ticks: s.ticks + 1 }),
     },
   }),
 );
