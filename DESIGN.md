@@ -1737,7 +1737,9 @@ Stated here so nobody has to discover them:
   cast and those behind it can be redelivered once `AckWait` passes. Go reports from a goroutine of
   its own.
 - **The ledger fails open.** When it cannot be reached (no bucket, a KV error), nothing is ever given
-  up; the handler runs uncounted, with one warning per episode.
+  up; the handler runs uncounted, with one warning per episode. It is not free: a ledger read that
+  gets no answer holds the redelivered cast for up to the JetStream request timeout (5 s), and
+  nats-server 2.10 answers a read of a deleted bucket only that way.
 - **A failed termination leaves the key**, so the poison cast is given up the moment it comes back
   after `AckWait`. The termination is sent unconfirmed in all three SDKs (like a plain ack): one lost
   on the way brings the cast back with its count already cleared, and it gets another round of

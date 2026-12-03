@@ -724,7 +724,9 @@ test("a ledger that stops answering lets every cast run, with one warning per ep
   expect((await ledger.begin(redelivery(4))).poison).toBe(false);
   expect(warnings()).toEqual([unreachable, unreachable]);
   expect(lines.filter((l) => l.level === "error")).toEqual([]);
-});
+  // nats-server 2.10 (the version CI and the embedded ether run) answers a read of a deleted KV
+  // stream only when the JetStream request times out, 5 s for each of the four reads above.
+}, 40_000);
 
 test("a ledger entry that is not a count, or a deleted one, reads as no start", async () => {
   if (!hasServer) return;
