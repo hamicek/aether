@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -308,18 +309,20 @@ func describeCmd(argv []string) {
 		if err != nil {
 			log.Fatalf("marshal: %v", err)
 		}
+		// Raw machine output, meant for jq: printed as the registry holds it, not sanitized.
 		fmt.Println(string(out))
 		return
 	}
-	printDescribe(os.Stdout, name, entry)
+	printDescribe(os.Stdout, name, entry, time.Local)
 }
 
 // printDescribe renders one thrall's registry entry as the `aether describe` key/value listing:
 // identity and liveness, version and rollout check, operations, mailbox and what it turned away, the
 // durable consumer and the casts given up as poison, deployment metadata and the last failure. The
-// last error's time is shown in local time. As in ps, every string taken from the registry is
-// sanitized where it is rendered: a newline inside the last error becomes '?', never a forged line.
-func printDescribe(w io.Writer, name string, entry registry.Entry) {
+// last error's time is shown in loc (the CLI passes time.Local). As in ps, every string taken from the
+// registry is sanitized where it is rendered: a newline inside the last error becomes '?', never a
+// forged line.
+func printDescribe(w io.Writer, name string, entry registry.Entry, loc *time.Location) {
 	version := orDash(sanitizePrintable(entry.Version))
 	expected := sanitizePrintable(entry.ExpectedVersion)
 	fmt.Fprintf(w, "%-12s %s\n", "name", sanitizePrintable(name))
@@ -368,7 +371,7 @@ func printDescribe(w io.Writer, name string, entry registry.Entry) {
 		}
 	}
 	if entry.LastError != "" {
-		when := time.UnixMilli(entry.LastErrorMs).Format("2006-01-02 15:04:05")
+		when := time.UnixMilli(entry.LastErrorMs).In(loc).Format("2006-01-02 15:04:05")
 		fmt.Fprintf(w, "%-12s %s (%s)\n", "last error", sanitizePrintable(entry.LastError), when)
 	}
 }
@@ -441,22 +444,32 @@ func eventsCmd(argv []string) {
 
 	fmt.Println("listening for lifecycle events (Ctrl-C to stop)...")
 	_, err := nc.Subscribe(wire.Events, func(m *nats.Msg) {
-		var ev struct {
-			Event string `json:"event"`
-			Name  string `json:"name"`
-			PID   int    `json:"pid"`
-			TS    int64  `json:"ts"`
+		if line, ok := formatEvent(m.Data, time.Local); ok {
+			fmt.Println(line)
 		}
-		if json.Unmarshal(m.Data, &ev) != nil {
-			return
-		}
-		ts := time.UnixMilli(ev.TS).Format("15:04:05")
-		fmt.Printf("%s  %-11s %-12s pid=%d\n", ts, ev.Event, ev.Name, ev.PID)
 	})
 	if err != nil {
 		log.Fatalf("subscribe: %v", err)
 	}
 	<-ctx.Done()
+}
+
+// formatEvent renders one lifecycle event as an `aether events` line: its time in loc, the event,
+// the thrall's name and its pid. A message that is not a lifecycle event reports false and is
+// skipped. The event and the name come off the bus, so they are sanitized where they are rendered,
+// before the padding: a forged event can neither repaint the terminal nor split the line.
+func formatEvent(data []byte, loc *time.Location) (string, bool) {
+	var ev struct {
+		Event string `json:"event"`
+		Name  string `json:"name"`
+		PID   int    `json:"pid"`
+		TS    int64  `json:"ts"`
+	}
+	if json.Unmarshal(data, &ev) != nil {
+		return "", false
+	}
+	ts := time.UnixMilli(ev.TS).In(loc).Format("15:04:05")
+	return fmt.Sprintf("%s  %-11s %-12s pid=%d", ts, sanitizePrintable(ev.Event), sanitizePrintable(ev.Name), ev.PID), true
 }
 
 // fleetCmd shows the fleet: every lord publishing a health summary on aether._fleet.>. Without
@@ -639,9 +652,14 @@ func payloadArg(rest []string) (json.RawMessage, error) {
 		return json.RawMessage("{}"), nil
 	}
 	payload := json.RawMessage(rest[2])
-	// Unmarshal validates the whole input before it decodes, and unlike json.Valid it says where the
-	// input went wrong.
+	// Unmarshal validates the whole input before it decodes, and unlike json.Valid it says what is
+	// wrong. Its syntax error also counts the bytes read up to the fault, which locates it in a long
+	// payload: the offending byte for an invalid character, the last byte for input that ends early.
 	if err := json.Unmarshal(payload, new(json.RawMessage)); err != nil {
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) {
+			return nil, fmt.Errorf("payload is not valid JSON: %w (byte %d of %d)", err, syntax.Offset, len(payload))
+		}
 		return nil, fmt.Errorf("payload is not valid JSON: %w", err)
 	}
 	return payload, nil
@@ -722,19 +740,22 @@ func callCmd(argv []string) {
 		fmt.Fprintln(os.Stderr, "error: "+describeErrorReply(reply.Error))
 		os.Exit(1)
 	}
+	// Raw machine output, meant for jq: the payload is printed as the thrall sent it, not sanitized.
 	fmt.Println(string(reply.Payload))
 }
 
 // describeErrorReply renders the error of an error reply for the operator: "<type>: <message>",
 // with the refusal code when the thrall declined the request - "refused (insufficient_funds): ...".
+// Type, code and message are the thrall's own words decoded from JSON, so a "\u001b" in them is a
+// real escape: each is sanitized here, where it becomes text for the operator's terminal.
 func describeErrorReply(e *wire.WireError) string {
 	switch {
 	case e == nil:
 		return "error reply without detail"
 	case e.Code != "":
-		return fmt.Sprintf("%s (%s): %s", e.Type, e.Code, e.Message)
+		return fmt.Sprintf("%s (%s): %s", sanitizePrintable(e.Type), sanitizePrintable(e.Code), sanitizePrintable(e.Message))
 	default:
-		return e.Type + ": " + e.Message
+		return sanitizePrintable(e.Type) + ": " + sanitizePrintable(e.Message)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/nats-io/nats.go"
 
@@ -43,6 +44,18 @@ func TestPayloadArg(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "payload is not valid JSON") {
 			t.Errorf("payload %q: error %q does not say the payload is not valid JSON", invalid, err)
+		}
+	}
+
+	// The error locates the fault: the offending byte, or the last one when the input ends early.
+	for _, c := range []struct{ payload, where string }{
+		{`{bad`, "(byte 2 of 4)"},
+		{`{"n":1,"m":x}`, "(byte 12 of 13)"},
+		{`{"a":`, "(byte 5 of 5)"},
+	} {
+		_, err := payloadArg([]string{"worker", "op", c.payload})
+		if err == nil || !strings.HasSuffix(err.Error(), c.where) {
+			t.Errorf("payload %q: error %v, want it to end with %q", c.payload, err, c.where)
 		}
 	}
 }
@@ -136,6 +149,64 @@ func TestCallAndCastRejectInvalidPayload(t *testing.T) {
 				t.Fatalf("waiting for a message to the thrall: %v", err)
 			}
 		})
+	}
+}
+
+// TestInvalidPayloadFailsBeforeConnecting: with a bus address nothing listens on, call and cast
+// still report the invalid payload, not a failed connection: the payload is checked before the
+// command connects, so a bad payload never costs a dial, let alone a sent message.
+func TestInvalidPayloadFailsBeforeConnecting(t *testing.T) {
+	for _, verb := range []string{"cast", "call"} {
+		t.Run(verb, func(t *testing.T) {
+			run := runCLI(t, verb, "--url", "nats://127.0.0.1:1", "--app", "demo", "worker", "op", "{bad")
+			if run.code == 0 {
+				t.Errorf("exit status 0, want non-zero; stdout %q, stderr %q", run.stdout, run.stderr)
+			}
+			if !strings.Contains(run.stderr, "not valid JSON") {
+				t.Errorf("stderr does not say the payload is not valid JSON: %q", run.stderr)
+			}
+			if strings.Contains(run.stderr, "connection to") {
+				t.Errorf("stderr reports a connection attempt, so the payload was checked after connecting: %q", run.stderr)
+			}
+		})
+	}
+}
+
+// TestCallErrorReplyStripsControlChars: an error reply whose code and message carry escapes
+// (JSON-encoded on the wire, real control characters once decoded) reaches the operator's stderr as
+// one line with no control character in it, and the call exits non-zero.
+func TestCallErrorReplyStripsControlChars(t *testing.T) {
+	sec := natstest.SecuredServer(t)
+	nc, err := dial(endpoint{URL: sec.URL, CA: sec.CAFile, NkeySeed: sec.SeedFile})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(nc.Close)
+
+	const escape = "\x1b[2J\x1b]0;owned\a\r\n"
+	reply, err := json.Marshal(wire.Envelope{V: 1, Kind: wire.KindReply, Status: wire.StatusError, Error: &wire.WireError{
+		Type: wire.ErrRefused, Code: "no" + escape + "pe", Message: "forged" + escape + "line",
+	}})
+	if err != nil {
+		t.Fatalf("encode reply: %v", err)
+	}
+	if _, err := nc.Subscribe(wire.Call("demo", "worker"), func(m *nats.Msg) { _ = m.Respond(reply) }); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	run := runCLI(t, "call", "--url", sec.URL, "--ca", sec.CAFile, "--nkey", sec.SeedFile, "--app", "demo", "worker", "op")
+	if run.code == 0 {
+		t.Errorf("exit status 0, want non-zero; stdout %q, stderr %q", run.stdout, run.stderr)
+	}
+	line, ok := strings.CutSuffix(run.stderr, "\n")
+	if !ok || !strings.HasPrefix(line, "error: refused (no") {
+		t.Fatalf("stderr is not the one-line error reply: %q", run.stderr)
+	}
+	if i := strings.IndexFunc(line, unicode.IsControl); i >= 0 {
+		t.Errorf("stderr carries control character %U: %q", []rune(line[i:])[0], run.stderr)
 	}
 }
 

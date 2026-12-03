@@ -73,11 +73,6 @@ func TestPrintPSEmpty(t *testing.T) {
 // depth, as in ps, and no overload line, since such a thrall cannot report one). The durable line shows only for a durable
 // thrall, zeros included: an idle durable consumer is a fact worth stating, not an absent one.
 func TestPrintDescribeGolden(t *testing.T) {
-	// describe prints the last error's time in local time; pin the zone so the output is stable.
-	local := time.Local
-	time.Local = time.UTC
-	t.Cleanup(func() { time.Local = local })
-
 	want := map[string]string{
 		"counter": `name         counter
 status       ready
@@ -146,7 +141,8 @@ last error   boom (2026-12-03 11:59:29)
 	}
 	for _, e := range psFixture() {
 		var buf bytes.Buffer
-		printDescribe(&buf, e.Name, e.Entry)
+		// The last error's time renders in UTC, so the output does not depend on the machine's zone.
+		printDescribe(&buf, e.Name, e.Entry, time.UTC)
 		if got := buf.String(); got != want[e.Name] {
 			t.Errorf("describe %s:\n%s\nwant:\n%s", e.Name, got, want[e.Name])
 		}
@@ -179,10 +175,6 @@ func noisyEntry(noise string) registry.NamedEntry {
 // operator's terminal from ps or describe. Each one becomes a single '?' in place, so a newline in a
 // value cannot forge a line and the columns start where they would for the same value without it.
 func TestPrintPSAndDescribeStripControlChars(t *testing.T) {
-	local := time.Local
-	time.Local = time.UTC
-	t.Cleanup(func() { time.Local = local })
-
 	views := map[string]func(registry.NamedEntry) string{
 		"ps": func(e registry.NamedEntry) string {
 			var buf bytes.Buffer
@@ -191,7 +183,7 @@ func TestPrintPSAndDescribeStripControlChars(t *testing.T) {
 		},
 		"describe": func(e registry.NamedEntry) string {
 			var buf bytes.Buffer
-			printDescribe(&buf, e.Name, e.Entry)
+			printDescribe(&buf, e.Name, e.Entry, time.UTC)
 			return buf.String()
 		},
 	}
