@@ -28,7 +28,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 import nats
 from nats.aio.subscription import DEFAULT_SUB_PENDING_MSGS_LIMIT
-from nats.errors import MaxPayloadError, SlowConsumerError
+from nats.errors import MaxPayloadError, NoRespondersError, SlowConsumerError
 from nats.js.errors import BucketNotFoundError, KeyNotFoundError, NotFoundError
 
 
@@ -488,6 +488,51 @@ def _deadline_after(now_ms: int, timeout: float) -> Optional[int]:
     """The deadline a caller stamps on a call it will wait `timeout` seconds for, starting at
     now_ms. A non-positive timeout yields None (no deadline), never an already expired one."""
     return now_ms + int(round(timeout * 1000)) if timeout > 0 else None
+
+
+def _call_deadline(e: dict) -> Optional[int]:
+    """The instant (Unix ms) the caller of a call stops waiting, as a handler's Ctx carries it: the
+    envelope's deadline, or None for a call without one (an older caller)."""
+    deadline = e.get("deadline")
+    return deadline if isinstance(deadline, int) and deadline > 0 else None
+
+
+# Waiting for the target of a call to come up (Client.call(wait_for_target=...)). A lord starts its
+# thralls concurrently, so a thrall that calls another right after it starts may find nobody
+# subscribed yet: the call fails at once with NoRespondersError. The wait turns that into a bounded
+# retry. It is safe because it retries exactly that error, which means nobody received the message
+# - so nothing ever runs twice. The pause between attempts starts short, so a target that is a
+# moment from subscribing is reached quickly, and doubles up to a ceiling, so a target that takes
+# longer is not hammered. Mirrors the Go SDK's WithWaitForTarget.
+_WAIT_FIRST_PAUSE = 0.1
+_WAIT_MAX_PAUSE = 1.0
+
+
+async def _call_waiting_for_target(target: str, wait: float, not_after_ms: Optional[int],
+                                   notify: Optional[Callable[[str, float], Any]],
+                                   attempt: Callable[[], Awaitable[Any]]) -> Any:
+    """Run attempt until it does not fail for want of a target, or until the wait is over: `wait`
+    seconds from now, or the deadline of the message a handler is handling (not_after_ms),
+    whichever comes first. No attempt starts after that; the last NoRespondersError is raised
+    unchanged, as a call without the wait would have raised it."""
+    start = time.monotonic()
+    until = start + wait
+    if not_after_ms is not None:
+        until = min(until, start + (not_after_ms / 1000 - time.time()))
+    pause = _WAIT_FIRST_PAUSE
+    while True:
+        try:
+            return await attempt()
+        except NoRespondersError:
+            left = until - time.monotonic()
+            if left <= 0:
+                raise
+            if notify is not None:
+                await _maybe(notify(target, time.monotonic() - start))
+            await asyncio.sleep(min(pause, left))
+            if time.monotonic() >= until:
+                raise
+            pause = min(2 * pause, _WAIT_MAX_PAUSE)
 
 
 def _overdue_ms(e: dict, now_ms: int, skew_ms: int) -> Optional[int]:
@@ -1744,7 +1789,8 @@ class Client:
 
     async def call(self, target: str, op: str, payload: Any = None, timeout: float = 5.0,
                    idempotency_key: str | None = None, app: str | None = None,
-                   trace: str | None = None) -> Any:
+                   trace: str | None = None, wait_for_target: float | None = None,
+                   on_waiting_for_target: Optional[Callable[[str, float], Any]] = None) -> Any:
         """Synchronous request/reply (GenServer.call). Returns the reply payload; raises a
         CallError when the target answered with an error reply, or the NATS error when no reply
         arrived. app addresses a thrall in another app (aether.<app>.<target>.call).
@@ -1752,20 +1798,56 @@ class Client:
         The envelope carries the instant this call stops waiting (now + timeout), so a thrall that
         only gets to it later drops it instead of executing a request nobody is waiting for.
         idempotency_key: on an idempotent thrall a retry carrying the same key returns the first
-        reply. See AE-077."""
-        now_ms = int(time.time() * 1000)
-        req = {"v": 1, "id": _next_id(), "trace": _or_new_trace(trace or self._trace), "kind": "call",
-               "to": target, "op": op, "payload": payload if payload is not None else {}, "ts": now_ms}
-        if idempotency_key:
-            req["idem"] = idempotency_key
-        deadline = _deadline_after(now_ms, timeout)
-        if deadline is not None:
-            req["deadline"] = deadline
-        msg = await self._nc.request(_sub_call(app or self.app, target), _encode(req), timeout=timeout)
-        reply = _decode(msg.data)
-        if reply.get("status") == "error":
-            raise CallError(reply.get("error"))
-        return reply.get("payload")
+        reply. See AE-077.
+
+        wait_for_target: how many seconds to wait for the target to come up on the bus. While the
+        call fails because nobody is subscribed to the target (NoRespondersError), it is sent again
+        after a pause (0.1 s, doubling up to 1 s); once the wait is over it raises that error, as a
+        call without it would have at once. Nothing else is retried - a timeout, an error reply
+        from the target (a refusal, overloaded) or any other failure is raised as it happens - so a
+        message the target has received is never sent again. Every attempt is a fresh call with
+        `timeout`; the wait is on top of it. None or 0 = no wait. From a handler (Ctx.call) the
+        wait also ends at the deadline of the message being handled; mind that the handler waits
+        inside the thrall's mailbox, which handles no other message meanwhile. Across a leaf node
+        and a hub a missing target may surface as a timeout rather than as no responders; such a
+        call is then not retried (the safe direction).
+
+        on_waiting_for_target(target, waited_seconds) is called (and awaited, if it is a coroutine
+        function) each time such a call found no target and is about to pause - for an edge that
+        wants to tell its user the system is still coming up."""
+        return await self._call(target, op, payload, timeout, idempotency_key, app, trace,
+                                wait_for_target, on_waiting_for_target, None)
+
+    async def _call(self, target: str, op: str, payload: Any, timeout: float,
+                    idempotency_key: str | None, app: str | None, trace: str | None,
+                    wait_for_target: float | None,
+                    on_waiting_for_target: Optional[Callable[[str, float], Any]],
+                    not_after_ms: Optional[int]) -> Any:
+        """call, with the wait for the target also ending at not_after_ms: the deadline of the
+        message a handler is handling (Ctx.call)."""
+        subject = _sub_call(app or self.app, target)
+        call_trace = _or_new_trace(trace or self._trace)  # one trace for every attempt: one operation
+        body = payload if payload is not None else {}
+
+        async def attempt() -> Any:
+            now_ms = int(time.time() * 1000)
+            req = {"v": 1, "id": _next_id(), "trace": call_trace, "kind": "call",
+                   "to": target, "op": op, "payload": body, "ts": now_ms}
+            if idempotency_key:
+                req["idem"] = idempotency_key
+            deadline = _deadline_after(now_ms, timeout)
+            if deadline is not None:
+                req["deadline"] = deadline
+            msg = await self._nc.request(subject, _encode(req), timeout=timeout)
+            reply = _decode(msg.data)
+            if reply.get("status") == "error":
+                raise CallError(reply.get("error"))
+            return reply.get("payload")
+
+        if not wait_for_target or wait_for_target <= 0:
+            return await attempt()
+        return await _call_waiting_for_target(target, wait_for_target, not_after_ms,
+                                              on_waiting_for_target, attempt)
 
     async def cast(self, target: str, op: str, payload: Any = None,
                    idempotency_key: str | None = None, app: str | None = None,
@@ -1813,6 +1895,11 @@ class Ctx:
     # for strict single-writer against an external resource, send this epoch with every write and
     # have the resource reject a lower one - the write-side fencing token pattern (DESIGN §14).
     singleton_epoch: int = 0
+    # _deadline is the instant (Unix ms) the sender of the message being handled stops waiting for
+    # it: the deadline of a call, None for anything else (a cast, a timer, an event). The SDK sets
+    # it before each handler runs, so it never outlives its message. It bounds how long ctx.call
+    # may wait for a target to come up (wait_for_target). Mirrors the Go SDK's unexported field.
+    _deadline: Optional[int] = field(default=None, repr=False)
 
     def _client(self) -> Client:
         """This thrall's view of the ether: its connection and app, carrying the trace of the
@@ -1821,11 +1908,14 @@ class Ctx:
 
     async def call(self, target: str, op: str, payload: Any = None, timeout: float = 5.0,
                    idempotency_key: str | None = None, app: str | None = None,
-                   trace: str | None = None) -> Any:
+                   trace: str | None = None, wait_for_target: float | None = None,
+                   on_waiting_for_target: Optional[Callable[[str, float], Any]] = None) -> Any:
         """Trace-propagating request/reply to another thrall (GenServer.call): the downstream
         message carries the trace of the message currently being handled (or trace, when given).
-        app addresses a thrall in another app. See Client.call for what it returns and raises."""
-        return await self._client().call(target, op, payload, timeout, idempotency_key, app, trace)
+        app addresses a thrall in another app. With wait_for_target the wait also ends at the
+        deadline of the message being handled. See Client.call for what it returns and raises."""
+        return await self._client()._call(target, op, payload, timeout, idempotency_key, app, trace,
+                                          wait_for_target, on_waiting_for_target, self._deadline)
 
     async def cast(self, target: str, op: str, payload: Any = None,
                    idempotency_key: str | None = None, app: str | None = None,
@@ -2048,6 +2138,7 @@ async def start(defn: ThrallDef) -> None:
                 ran = True
                 ctx.trace = _or_new_trace(e.get("trace") or "")
                 ctx.msg_id = e.get("id") or ""
+                ctx._deadline = _call_deadline(e)
                 ctx.log.debug("handling call", op=e.get("op"), trace=ctx.trace)
                 handler = defn.handle_call.get(e.get("op"))
                 if handler is None:
@@ -2087,7 +2178,8 @@ async def start(defn: ThrallDef) -> None:
 
     def pooled_call(e: dict, msg, letter: _Letter) -> None:
         async def handle() -> None:
-            req_ctx = replace(ctx, trace=_or_new_trace(e.get("trace") or ""), msg_id=e.get("id") or "")
+            req_ctx = replace(ctx, trace=_or_new_trace(e.get("trace") or ""), msg_id=e.get("id") or "",
+                              _deadline=_call_deadline(e))
             ctx.log.debug("handling call", op=e.get("op"), trace=req_ctx.trace)
             handler = defn.handle_call.get(e.get("op"))
             if handler is None:
@@ -2125,6 +2217,7 @@ async def start(defn: ThrallDef) -> None:
                 ran = True
                 ctx.trace = _or_new_trace(e.get("trace") or "")
                 ctx.msg_id = e.get("id") or ""
+                ctx._deadline = None  # nobody waits for a cast
                 ctx.log.debug("handling cast", op=e.get("op"), trace=ctx.trace)
                 handler = defn.handle_cast.get(e.get("op"))
                 if handler is not None:
@@ -2615,6 +2708,8 @@ class _Machine:
     async def _dispatch(self, ev: Event, req, respond) -> None:
         self.ctx.trace = _or_new_trace("" if ev.kind == "timeout" else ((req or {}).get("trace") or ""))
         self.ctx.msg_id = (req or {}).get("id") or ""
+        # Only a call has a caller waiting for it; a cast and a timeout event have none.
+        self.ctx._deadline = _call_deadline(req) if ev.kind == "call" and req is not None else None
         self.log.debug("fsm event", state=self.cur, op=ev.op, kind=ev.kind, trace=self.ctx.trace)
 
         if ev.kind == "call" and ev.op == _FSM_STATE_OP:
@@ -2887,6 +2982,7 @@ class _EventBus:
 
     async def _dispatch(self, ev: Event, trace: str) -> None:
         self.ctx.trace = _or_new_trace(trace or "")
+        self.ctx._deadline = None  # an event is a cast: nobody waits for it
         self.log.debug("event", op=ev.op, handlers=len(self.defn.handlers), trace=self.ctx.trace)
         for hname, h in self.defn.handlers.items():
             try:
