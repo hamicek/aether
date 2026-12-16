@@ -17,22 +17,25 @@ export interface CallOpts {
   app?: string;
   // How long to wait for the target to come up on the bus. While the call rejects because nobody is
   // subscribed to the target ("no responders"), it is sent again after a pause (100 ms, doubling up
-  // to 1 s); once the wait is over it rejects with that error, as a call without the option would
+  // to 1 s, the last one cut short so that the last attempt is made when the wait ends); if that
+  // attempt finds no target either, it rejects with that error, as a call without the option would
   // have at once. Nothing else is retried - a timeout, an error reply from the target (a refusal,
   // overloaded) or any other failure is thrown as it happens - so a message the target has received
   // is never sent again. Every attempt is a fresh call with timeoutMs; the wait is on top of it.
   // Omitted or 0 = no wait.
   //
   // From a handler (ctx.call) the wait also ends at the deadline of the message being handled, if
-  // it has one. Mind that the handler waits inside the thrall's mailbox: the thrall handles no other
-  // message meanwhile. Across a leaf node and a hub a missing target may surface as a timeout
+  // it has one and it comes first: the call gives up as soon as no further attempt fits before that
+  // deadline. Mind that the handler waits inside the thrall's mailbox: the thrall handles no other
+  // message meanwhile, and a drain waits for it too. Across a leaf node and a hub a missing target may surface as a timeout
   // rather than as no responders; such a call is then not retried (the safe direction). Mirrors the
   // Go SDK's WithWaitForTarget.
   waitForTargetMs?: number;
   // Called each time a call with waitForTargetMs found no target and is about to pause before
   // trying again, with the target and how long the call has waited so far - for an edge that wants
-  // to tell its user the system is still coming up.
-  onWaitingForTarget?: (target: string, waitedMs: number) => void;
+  // to tell its user the system is still coming up. An async function is awaited; what it throws
+  // (or rejects with) ends the call with that error.
+  onWaitingForTarget?: (target: string, waitedMs: number) => void | Promise<void>;
 }
 
 // A cast never learns whether anybody received it, so it has nothing to wait for.

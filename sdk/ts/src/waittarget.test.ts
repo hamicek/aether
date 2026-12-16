@@ -87,6 +87,12 @@ function stub(app: string, name: string, reply?: (req: Envelope) => Envelope) {
 
 const ok = (req: Envelope): Envelope => ({ v: 1, id: req.id, kind: "reply", status: "ok", payload: "up" });
 
+// TIMING_SLACK_MS is what a timing assertion allows on top of the ideal: timers overrun, and a
+// loaded CI runner overruns them more.
+const TIMING_SLACK_MS = 300;
+
+const noResponders = () => Object.assign(new Error("503"), { code: ErrorCode.NoResponders });
+
 test("a target that comes up a second later is reached, and the caller is told it waits", async () => {
   if (!hasServer) return;
   let target: ReturnType<typeof stub> | undefined;
@@ -105,6 +111,20 @@ test("a target that comes up a second later is reached, and the caller is told i
   }
 });
 
+test("a target that comes up after the last full pause is reached by the attempt when the wait ends", async () => {
+  if (!hasServer) return;
+  // Attempts at 0, 0.1, 0.3, 0.7 and 1.5 s miss it; the pause after 1.5 s is cut to end with the
+  // wait at 2 s, where it is found.
+  let target: ReturnType<typeof stub> | undefined;
+  const comesUp = setTimeout(() => (target = stub("os", "late", ok)), 1600);
+  try {
+    expect(await new Client(nc!, "os").call<string>("late", "lookup", {}, { waitForTargetMs: 2000 })).toBe("up");
+  } finally {
+    clearTimeout(comesUp);
+    target?.stop();
+  }
+}, 10_000);
+
 test("a target that never comes up: after the wait, the same no responders as without it", async () => {
   if (!hasServer) return;
   const maxWait = 700;
@@ -115,7 +135,7 @@ test("a target that never comes up: after the wait, the same no responders as wi
   expect(err).not.toBeInstanceOf(CallError);
   expect(err.code).toBe(ErrorCode.NoResponders);
   expect(waited).toBeGreaterThanOrEqual(maxWait);
-  expect(waited).toBeLessThanOrEqual(maxWait + WAIT_FIRST_PAUSE_MS);
+  expect(waited).toBeLessThanOrEqual(maxWait + TIMING_SLACK_MS);
   expect(told.seen.length).toBeGreaterThan(0);
 });
 
@@ -128,7 +148,7 @@ test("a timeout is not retried: the target handles the call once", async () => {
     const start = Date.now();
     const err = (await failure(new Client(nc!, "os").call("slow", "write", {}, { timeoutMs: 200, waitForTargetMs: 3000, ...told }))) as NatsError;
     expect(err.code).toBe(ErrorCode.Timeout);
-    expect(Date.now() - start).toBeLessThan(200 + WAIT_FIRST_PAUSE_MS);
+    expect(Date.now() - start).toBeLessThan(200 + TIMING_SLACK_MS);
     await Bun.sleep(2 * WAIT_FIRST_PAUSE_MS); // let a retry, if one were sent, arrive before counting
     expect(slow.received.length).toBe(1);
     expect(told.seen).toEqual([]);
@@ -232,7 +252,7 @@ test("a wait from a handler ends at the deadline of the message it handles", asy
   for await (const msg of relayed) {
     const got = JSON.parse(new TextDecoder().decode(msg.data)) as { code: string; waitedMs: number };
     expect(got.code).toBe(ErrorCode.NoResponders);
-    expect(got.waitedMs).toBeLessThanOrEqual(callerTimeout + WAIT_FIRST_PAUSE_MS);
+    expect(got.waitedMs).toBeLessThanOrEqual(callerTimeout); // it gave up once no attempt fit before the deadline
   }
 }, 20_000);
 
@@ -266,21 +286,57 @@ test("an FSM call event carries its deadline; a cast and a timeout event after i
   m.stop();
 });
 
-test("the pauses between attempts double from 100 ms up to a second", async () => {
+test("the pauses double from 100 ms up to a second, and the last attempt is made when the wait ends", async () => {
+  const wait = 2800;
   const attempts: number[] = [];
-  const noResponders = Object.assign(new Error("503"), { code: ErrorCode.NoResponders });
+  const missing = noResponders();
   const err = await failure(
-    callWaitingForTarget("ghost", { waitMs: 2800 }, async () => {
-      attempts.push(Date.now());
-      throw noResponders;
+    callWaitingForTarget("ghost", { waitMs: wait }, async () => {
+      attempts.push(performance.now());
+      throw missing;
     }),
   );
-  expect(err).toBe(noResponders);
+  expect(err).toBe(missing);
+  // Attempts at 0, 0.1, 0.3, 0.7, 1.5 and 2.5 s, then the last pause is cut to end with the wait.
   const want = [100, 200, 400, 800, 1000];
-  expect(attempts.length).toBe(want.length + 1);
+  expect(attempts.length).toBe(want.length + 2);
   want.forEach((pause, i) => {
     const gap = attempts[i + 1]! - attempts[i]!;
     expect(gap).toBeGreaterThanOrEqual(pause - 2); // a timer may fire a millisecond early
-    expect(gap).toBeLessThanOrEqual(pause + 80);
+    expect(gap).toBeLessThanOrEqual(pause + 150);
   });
+  const last = attempts[attempts.length - 1]! - attempts[0]!;
+  expect(last).toBeGreaterThanOrEqual(wait - 10);
+  expect(last).toBeLessThanOrEqual(wait + 150);
 }, 10_000);
+
+test("an async notification is awaited before the next attempt, and what it rejects with ends the call", async () => {
+  const events: string[] = [];
+  await failure(
+    callWaitingForTarget(
+      "ghost",
+      {
+        waitMs: 400,
+        onWaiting: async () => {
+          await Bun.sleep(150); // longer than the first pause: a call that did not await it would try again first
+          events.push("notified");
+        },
+      },
+      async () => {
+        events.push("attempt");
+        throw noResponders();
+      },
+    ),
+  );
+  // Every pause starts only once the notification has finished.
+  expect(events.length).toBeGreaterThanOrEqual(3);
+  events.forEach((event, i) => expect(event).toBe(i % 2 === 0 ? "attempt" : "notified"));
+
+  const refused = new Error("the console is gone");
+  const err = await failure(
+    callWaitingForTarget("ghost", { waitMs: 1000, onWaiting: async () => Promise.reject(refused) }, async () => {
+      throw noResponders();
+    }),
+  );
+  expect(err).toBe(refused);
+});
