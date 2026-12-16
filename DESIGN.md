@@ -1492,8 +1492,13 @@ privilege" (see §9/§10) without depending on `$SYS`. The metric model is expor
 room for an OTLP bridge later.
 
 The lord also samples each thrall's **resident memory and CPU** (`aether_thrall_rss_bytes` /
-`aether_thrall_cpu_percent`) on a poll loop, via one `ps` per tick aggregated by process group.
-This matters because a thrall runs as `sh -c '<cmd>'` in its own process group, so its real
+`aether_thrall_cpu_percent`) on a poll loop, one sample of every process per tick aggregated by
+process group. The source is picked by the OS, with no setting: on Linux the lord reads
+`/proc/<pid>/stat` directly (no subprocess, CPU time in clock ticks rather than whole seconds, and
+no `ps` needed - a distroless image or an initramfs without busybox has none), falling back to
+`ps` when `/proc` cannot be read; elsewhere (macOS) it runs one `ps`. When every source fails the
+tick is skipped and the lord logs one warning for the whole outage (and one line when sampling
+recovers), so a host without them is visible, not silently empty. This matters because a thrall runs as `sh -c '<cmd>'` in its own process group, so its real
 footprint is the sum over the group (the `sh` leader plus the interpreter grandchild), not the
 leader PID; CPU is a delta over the sample interval, not a lifetime average. Like the durable
 backlog these are lord-observed (the SDK carries nothing extra), so they work uniformly across

@@ -39,6 +39,9 @@ func TestMain(m *testing.M) {
 	if soakDispatch != nil && soakDispatch() {
 		return
 	}
+	if runProcStatsBurnerIfAsked() {
+		return
+	}
 	os.Exit(m.Run())
 }
 
