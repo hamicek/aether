@@ -301,7 +301,8 @@ func (m *fsmRunner[D]) guarded(ev Event, trace string, respond func(wire.Envelop
 func (m *fsmRunner[D]) dispatchLocked(ev Event, trace string, respond func(wire.Envelope), req wire.Envelope) {
 	m.ctx.Trace = orNewTrace(trace)
 	m.ctx.MsgID = req.ID // empty for a timeout event (no originating envelope); mirrors the TS/Python FSM
-	m.ctx.deadline = time.Time{} // a cast or a timeout event: nobody waits for it
+	// Only a call has a caller waiting for it; a cast and a timeout event have none.
+	m.ctx.deadline = time.Time{}
 	if ev.Kind == wire.KindCall {
 		m.ctx.deadline = callDeadline(req)
 	}
