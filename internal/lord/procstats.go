@@ -3,12 +3,22 @@ package lord
 // Process resource sampling for the observer dashboard: each thrall's resident memory (RSS) and
 // CPU %. A thrall runs as `sh -c '<cmd>'` in its own process group (Setpgid), so the PID the lord
 // holds (child.pid()) is the sh leader - its RSS/CPU is tiny. The real load is the interpreter
-// grandchild, so both are summed over the WHOLE process group, keyed by pgid. One `ps` per poll
-// samples every process; the poll then looks up each thrall's pgid.
+// grandchild, so both are summed over the WHOLE process group, keyed by pgid. One sample per poll
+// covers every process; the poll then looks up each thrall's pgid.
+//
+// A sample comes from the first source that works, in the order procStatSources gives (one per
+// OS, picked by build tags, no setting). On Linux that is /proc, read directly, then `ps` as the
+// fallback: a minimal Linux (a distroless image, an initramfs without busybox) has no `ps` at all,
+// but always has /proc. Elsewhere (macOS) there is no /proc, so `ps` is the only source. When every
+// source fails the poll skips the sample and warns once until sampling recovers - supervision never
+// depends on it.
 
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -71,15 +81,59 @@ func parseProcStats(psOut string) map[int]procAgg {
 	return out
 }
 
+// procStatSource is one way to sample every process at once, aggregated by process group.
+type procStatSource struct {
+	name   string
+	sample func(context.Context) (map[int]procAgg, error)
+}
+
+// procStatSampler takes a sample from the first of its sources that succeeds. When all of them
+// fail it logs one warning and stays quiet on later failures, until a sample succeeds again (logged
+// once as info), so a host without any usable source does not flood the log every poll. It is
+// owned by the poll goroutine, so it needs no locking.
+type procStatSampler struct {
+	sources []procStatSource
+	log     *slog.Logger
+	failing bool // the last sample failed on every source and that was already logged
+}
+
+// sample returns the aggregates from the first working source, or the joined errors of all of
+// them. A canceled context (the lord shutting down) is returned as is, without logging or touching
+// the failing state: it says nothing about the sources.
+func (s *procStatSampler) sample(ctx context.Context) (map[int]procAgg, error) {
+	var errs []error
+	for _, src := range s.sources {
+		agg, err := src.sample(ctx)
+		if err == nil {
+			if s.failing {
+				s.failing = false
+				s.log.Info("thrall RSS/CPU sampling recovered", slog.String("source", src.name))
+			}
+			return agg, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", src.name, err))
+	}
+	err := errors.Join(errs...)
+	if !s.failing {
+		s.failing = true
+		s.log.Warn("thrall RSS/CPU sampling unavailable, the metrics stay empty until it recovers",
+			slog.Any("error", err))
+	}
+	return nil, err
+}
+
 // procStatsSampleTimeout bounds a single ps invocation. ps is not expected to hang, but a wedged one
 // would otherwise stall the poll goroutine (further RSS/CPU samples) - a cheap insurance, not a
 // supervision concern.
 const procStatsSampleTimeout = 2 * time.Second
 
-// sampleProcStats runs ps once and returns per-process-group aggregates. A single subprocess per
-// poll, independent of the thrall count. The parent context (the lord's app context) plus a per-call
-// timeout bound a hung ps, so lord shutdown or the deadline reclaims the goroutine.
-func sampleProcStats(ctx context.Context) (map[int]procAgg, error) {
+// samplePS is the `ps` source: it runs ps once and returns per-process-group aggregates. A single
+// subprocess per poll, independent of the thrall count. The parent context (the lord's app context)
+// plus a per-call timeout bound a hung ps, so lord shutdown or the deadline reclaims the goroutine.
+func samplePS(ctx context.Context) (map[int]procAgg, error) {
 	ctx, cancel := context.WithTimeout(ctx, procStatsSampleTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "ps", "-A", "-o", "pgid=,rss=,time=").Output()
@@ -107,13 +161,14 @@ type cpuSample struct {
 }
 
 // pollProcStats periodically samples each live thrall's process-group RSS and CPU and records
-// them. It runs from Start, independent of the NATS mode. A failed ps sample is skipped, never
-// fatal, so it cannot stall supervision. The previous CPU time per thrall lives here (only this
+// them. It runs from Start, independent of the NATS mode. A failed sample is skipped, never fatal,
+// so it cannot stall supervision. The previous CPU time per thrall lives here (only this
 // goroutine touches it), so the CPU percentage is a delta over the poll interval.
 func (l *Lord) pollProcStats() {
 	if l.procStatsPollEvery <= 0 {
 		return
 	}
+	sampler := &procStatSampler{sources: procStatSources(), log: l.log}
 	prev := map[string]cpuSample{}
 	t := time.NewTicker(l.procStatsPollEvery)
 	defer t.Stop()
@@ -122,19 +177,19 @@ func (l *Lord) pollProcStats() {
 		case <-l.appCtx.Done():
 			return
 		case now := <-t.C:
-			l.pollProcStatsOnce(prev, now)
+			l.pollProcStatsOnce(sampler, prev, now)
 		}
 	}
 }
 
-// pollProcStatsOnce samples ps once and records RSS + CPU% for every live thrall, keyed by its
+// pollProcStatsOnce takes one sample and records RSS + CPU% for every live thrall, keyed by its
 // process group (pgid == the leader pid, thanks to Setpgid). prev carries the last CPU time per
 // thrall for the delta; entries for thralls no longer live are dropped, so a restarted thrall
 // (fresh process, reset counter) starts clean instead of producing a bogus delta.
-func (l *Lord) pollProcStatsOnce(prev map[string]cpuSample, now time.Time) {
-	agg, err := sampleProcStats(l.appCtx)
+func (l *Lord) pollProcStatsOnce(sampler *procStatSampler, prev map[string]cpuSample, now time.Time) {
+	agg, err := sampler.sample(l.appCtx)
 	if err != nil {
-		return // ps unavailable this tick - skip, never disturb supervision
+		return // no source this tick (the sampler warned) - skip, never disturb supervision
 	}
 
 	type childSnap struct {
@@ -161,7 +216,7 @@ func (l *Lord) pollProcStatsOnce(prev map[string]cpuSample, now time.Time) {
 		}
 		a, ok := agg[k.pgid]
 		if !ok {
-			continue // live but its process group is not visible to ps this tick - keep the last value
+			continue // live but its process group is not in this sample - keep the last value
 		}
 		cpu := 0.0
 		if p, ok := prev[k.name]; ok {

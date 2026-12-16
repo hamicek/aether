@@ -1,19 +1,23 @@
 package lord
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"math"
+	"strings"
 	"testing"
 	"time"
 )
 
-// TestSampleProcStatsHonorsCanceledContext proves the ps invocation is bound to its context: an
+// TestSamplePSHonorsCanceledContext proves the ps invocation is bound to its context: an
 // already-canceled context returns an error without waiting, so a wedged ps cannot outlive a lord
 // shutdown or the per-call timeout.
-func TestSampleProcStatsHonorsCanceledContext(t *testing.T) {
+func TestSamplePSHonorsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := sampleProcStats(ctx); err == nil {
+	if _, err := samplePS(ctx); err == nil {
 		t.Fatal("want an error for an already-canceled context, got nil")
 	}
 }
@@ -87,5 +91,130 @@ func TestCPUPercent(t *testing.T) {
 	// CPU-time decrease (a restarted process whose counter reset) -> 0, not negative.
 	if got := cpuPercent(100, 1, 2*time.Second); got != 0 {
 		t.Errorf("cpuPercent on a counter reset = %v, want 0", got)
+	}
+}
+
+// fakeProcStatSource is a scripted sampling source that counts its calls; err decides whether the
+// next call fails.
+type fakeProcStatSource struct {
+	name  string
+	agg   map[int]procAgg
+	err   error
+	calls int
+}
+
+func (f *fakeProcStatSource) source() procStatSource {
+	return procStatSource{name: f.name, sample: func(context.Context) (map[int]procAgg, error) {
+		f.calls++
+		if f.err != nil {
+			return nil, f.err
+		}
+		return f.agg, nil
+	}}
+}
+
+// newTestSampler builds a sampler over the given fake sources whose log lands in the returned
+// buffer, so a test can count warnings and infos.
+func newTestSampler(srcs ...*fakeProcStatSource) (*procStatSampler, *bytes.Buffer) {
+	var buf bytes.Buffer
+	s := &procStatSampler{log: slog.New(slog.NewTextHandler(&buf, nil))}
+	for _, f := range srcs {
+		s.sources = append(s.sources, f.source())
+	}
+	return s, &buf
+}
+
+// TestProcStatSamplerFirstSourceWins: a working first source answers and the fallback is never
+// run, so on Linux a readable /proc means no ps subprocess at all.
+func TestProcStatSamplerFirstSourceWins(t *testing.T) {
+	first := &fakeProcStatSource{name: "first", agg: map[int]procAgg{1: {RSSBytes: 10}}}
+	second := &fakeProcStatSource{name: "second", agg: map[int]procAgg{2: {RSSBytes: 20}}}
+	s, buf := newTestSampler(first, second)
+
+	agg, err := s.sample(context.Background())
+	if err != nil {
+		t.Fatalf("sample: %v", err)
+	}
+	if agg[1].RSSBytes != 10 || second.calls != 0 {
+		t.Errorf("got %v with %d fallback calls, want the first source's sample and no fallback", agg, second.calls)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("a healthy sample logged %q, want nothing", buf.String())
+	}
+}
+
+// TestProcStatSamplerFallsBack: a failing first source (no /proc) hands over to the next one
+// (ps) quietly, since a sample was still taken.
+func TestProcStatSamplerFallsBack(t *testing.T) {
+	first := &fakeProcStatSource{name: "first", err: errors.New("not mounted")}
+	second := &fakeProcStatSource{name: "second", agg: map[int]procAgg{2: {RSSBytes: 20}}}
+	s, buf := newTestSampler(first, second)
+
+	agg, err := s.sample(context.Background())
+	if err != nil {
+		t.Fatalf("sample: %v", err)
+	}
+	if agg[2].RSSBytes != 20 {
+		t.Errorf("got %v, want the fallback's sample", agg)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("a fallback sample logged %q, want nothing", buf.String())
+	}
+}
+
+// TestProcStatSamplerWarnsOncePerOutage: when every source fails the sample is an error naming
+// each source, and the warning is logged once for the whole outage, not every poll. A recovery
+// is logged once, and the next outage warns again.
+func TestProcStatSamplerWarnsOncePerOutage(t *testing.T) {
+	first := &fakeProcStatSource{name: "procfs", err: errors.New("not mounted")}
+	second := &fakeProcStatSource{name: "ps", err: errors.New("executable file not found")}
+	s, buf := newTestSampler(first, second)
+
+	for i := 0; i < 3; i++ {
+		_, err := s.sample(context.Background())
+		if err == nil {
+			t.Fatalf("poll %d: want an error when every source fails", i)
+		}
+		if msg := err.Error(); !strings.Contains(msg, "procfs: not mounted") || !strings.Contains(msg, "ps: executable file not found") {
+			t.Errorf("poll %d: error %q does not name each source's failure", i, msg)
+		}
+	}
+	if got := strings.Count(buf.String(), "level=WARN"); got != 1 {
+		t.Fatalf("warnings after 3 failed polls = %d, want 1; log:\n%s", got, buf.String())
+	}
+
+	second.err = nil
+	if _, err := s.sample(context.Background()); err != nil {
+		t.Fatalf("sample after recovery: %v", err)
+	}
+	if _, err := s.sample(context.Background()); err != nil {
+		t.Fatalf("second sample after recovery: %v", err)
+	}
+	if got := strings.Count(buf.String(), "level=INFO"); got != 1 {
+		t.Errorf("recovery infos = %d, want 1; log:\n%s", got, buf.String())
+	}
+
+	second.err = errors.New("gone again")
+	_, _ = s.sample(context.Background())
+	_, _ = s.sample(context.Background())
+	if got := strings.Count(buf.String(), "level=WARN"); got != 2 {
+		t.Errorf("warnings after a second outage = %d, want 2 (one per outage); log:\n%s", got, buf.String())
+	}
+}
+
+// TestProcStatSamplerQuietOnShutdown: a sample cut short by the lord shutting down is not an
+// outage, so it neither warns nor tries the remaining sources.
+func TestProcStatSamplerQuietOnShutdown(t *testing.T) {
+	first := &fakeProcStatSource{name: "first", err: context.Canceled}
+	second := &fakeProcStatSource{name: "second", agg: map[int]procAgg{}}
+	s, buf := newTestSampler(first, second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.sample(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if second.calls != 0 || s.failing || buf.Len() != 0 {
+		t.Errorf("shutdown sample: fallback calls %d, failing %v, log %q; want none of them", second.calls, s.failing, buf.String())
 	}
 }
