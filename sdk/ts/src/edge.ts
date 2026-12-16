@@ -12,7 +12,7 @@ import type { NatsConnection } from "nats";
 import { decode } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv } from "./connection";
-import { useConnection, call, cast, castConfirmed, startChild, stopChild } from "./client";
+import { useConnection, ctxCall, cast, castConfirmed, startChild, stopChild } from "./client";
 import { newLogger } from "./log";
 import { appendEvent } from "./rebuild";
 import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
@@ -66,7 +66,7 @@ export async function startEdge(def: EdgeDef): Promise<void> {
     trace: "",
     msgId: "", // the edge is an HTTP ingress, not a command handler; no per-message id is threaded
     singletonEpoch: fenceConfigFromEnv()?.epoch ?? 0,
-    call: (target, op, payload = {}, opts = {}) => call(target, op, payload, { ...opts, trace: opts.trace || ctx.trace }),
+    call: (target, op, payload = {}, opts = {}) => ctxCall(ctx, target, op, payload, opts),
     cast: (target, op, payload = {}, opts = {}) => cast(target, op, payload, { ...opts, trace: ctx.trace }),
     castConfirmed: (target, op, payload = {}, opts = {}) => castConfirmed(target, op, payload, { ...opts, trace: ctx.trace }),
     append: (event, opts) => appendEvent(nc, env.app, name, event, opts),

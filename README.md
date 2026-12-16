@@ -76,6 +76,7 @@ Everything below is implemented and exercised for real (see the manifests in `ex
 | **Client** | ✅ | calling a thrall needs only a NATS connection: `thrall.NewClient` / `new Client` / `aether.Client` work outside a handler, address a thrall in another app, carry a trace and an idempotency key; Go adds the typed `CallInto[T]`. Go + TS + Python - see [Calling a thrall](#calling-a-thrall-the-client) |
 | **Typed refusals** | ✅ | `Refuse(code, message)` from a handler -> the caller gets a typed error with a stable machine code, told apart from a failure by type, not by message text; a refusal is not the thrall's last error. Go + TS + Python - see [Refusing a request](#refusing-a-request) |
 | **Call deadline** | ✅ | every call says when its caller stops waiting; a thrall drops an expired call instead of executing it later (`aether_expired_total`). Go + TS + Python - see [Calling a thrall](#calling-a-thrall-the-client) |
+| **Wait for the target** | ✅ | opt-in per call: a call to a thrall that has not subscribed yet (the lord starts thralls concurrently) is retried, only while it fails with "no responders", so nothing runs twice; bounded by a maximum wait and, from a handler, by the deadline of the message being handled. `aether call --wait`. Go + TS + Python - see [Calling a thrall](#calling-a-thrall-the-client) |
 | **Behaviours** | ✅ | GenServer thrall (`Def` / `defThrall`), a state-machine thrall (`FSM` / `defFSM`, a gen_statem analogue - see [State machine](#state-machine-fsm-behaviour)) and an event manager (`EventManager` / `defEvent`, a gen_event analogue - see [Event manager](#event-manager-gen_event-behaviour)) |
 | **Supervision** | ✅ | `one_for_one`, `one_for_all`, `rest_for_one` + a restart-intensity window + backoff; `on_give_up = "exit"` ends the node (exit status 3) when a thrall is given up on, for the supervisor above to restart it |
 | **Graceful drain** | ✅ | `ctl:drain` -> the thrall stops reading, finishes every message its mailbox had admitted (a durable thrall: the cast in hand, the rest of its batch is redelivered) -> `terminate` -> escalation to SIGTERM/SIGKILL |
@@ -170,6 +171,7 @@ aether events [--url <nats>]     # the live lifecycle stream
 aether fleet [--url <nats>] [--watch]  # network-wide fleet health across lords (opt-in)
 aether cast <name> <op> [json]   # send a cast to a thrall (invalid JSON fails before anything is sent)
 aether call <name> <op> [json]   # send a call and print the reply (same payload check)
+aether call --wait 10s <name> <op>  # ... waiting up to 10 s for the thrall to come up on the bus
 ```
 
 In embedded mode `ps`/`events`/`cast`/`call` connect via `.aether-endpoint`
@@ -184,6 +186,10 @@ external bus (server TLS + nkeys) pass `--ca <file>` / `--nkey <seed>` (or the
 replaced by `?`, so a thrall cannot send escape sequences or forged rows to the operator's terminal.
 The reply payload of `call` and `describe --json` are machine output for tools like `jq` and are
 printed as they are.
+
+`aether call --wait <duration>` waits for a thrall that is not up yet - right after `aether up`,
+say - and says once on stderr that it is waiting; only "no responders" is retried (see
+[Calling a thrall](#calling-a-thrall-the-client)).
 
 ## A thrall in TS (example)
 
@@ -308,6 +314,38 @@ twice. The drop is logged, counted in `aether_expired_total{name}`, and answered
 narrows the double-write window, it does not close it (a handler that started just in time still
 finishes late): pair it with an idempotency key where a duplicate write would hurt. Details in
 `DESIGN.md` §9c.
+
+**Waiting for the target.** The lord starts its thralls concurrently, so a thrall that calls
+another right after it starts may find nobody subscribed yet: the call fails at once with "no
+responders". Instead of a retry loop in every thrall, a call can be asked to wait for its target -
+here a console (a client, outside any handler) that tells its user the system is still starting:
+
+```go
+reg, err := thrall.CallInto[Registry](client, "registry", "list", nil, 2*time.Second,
+    thrall.WithWaitForTarget(30*time.Second),
+    thrall.OnWaitingForTarget(func(target string, waited time.Duration) { /* "still starting..." */ }))
+```
+```ts
+const reg = await client.call<Registry>("registry", "list", {}, { timeoutMs: 2000, waitForTargetMs: 30_000,
+  onWaitingForTarget: (target, waitedMs) => { /* "still starting..." */ } });
+```
+```python
+reg = await client.call("registry", "list", timeout=2.0, wait_for_target=30.0,
+                        on_waiting_for_target=lambda target, waited: ...)
+```
+
+Only "no responders" is retried - it means nobody received the message, so nothing can run twice.
+A timeout, an error reply (a refusal, `overloaded`) or any other failure is returned as it
+happens, never retried. Every attempt is a fresh call with its own timeout; the wait is on top of
+it. The pause between attempts is 100 ms, doubling up to 1 s; the last one is cut short so the last
+attempt is made when the wait ends, and if that one finds no target either, the call fails with the
+same "no responders" error as without the option. The notification may be async (TS, Python); it
+is awaited, and what it throws ends the call. The same option works from a handler (`ctx`), where
+the wait also ends at the deadline of the message being handled. **A handler that waits blocks its
+thrall's mailbox**: the thrall handles no other message meanwhile, and a drain waits for it too, so
+keep the wait short there, or call from `init` or outside the handler. Across a leaf node and a hub a missing target may surface as a timeout
+rather than as "no responders"; such a call is not retried (the safe direction). A cast takes no
+such option: a publish never learns whether anybody received it. The C# client does not have it.
 
 ## State machine (FSM) behaviour
 

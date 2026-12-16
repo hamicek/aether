@@ -1,7 +1,8 @@
 import type { NatsConnection, NatsError } from "nats";
 import { decode, encode, ErrorType, type Envelope, type WireError } from "./envelope";
 import { subjects } from "./subjects";
-import { deadlineAfter } from "./deadline";
+import { deadlineAfter, messageDeadline } from "./deadline";
+import { callWaitingForTarget } from "./waittarget";
 
 export interface CallOpts {
   timeoutMs?: number;
@@ -14,8 +15,30 @@ export interface CallOpts {
   // The app the target lives in: the message goes to aether.<app>.<target>.<verb> instead of the
   // sender's own app. This is how an application reaches a shared thrall deployed in another app.
   app?: string;
+  // How long to wait for the target to come up on the bus. While the call rejects because nobody is
+  // subscribed to the target ("no responders"), it is sent again after a pause (100 ms, doubling up
+  // to 1 s, the last one cut short so that the last attempt is made when the wait ends); if that
+  // attempt finds no target either, it rejects with that error, as a call without the option would
+  // have at once. Nothing else is retried - a timeout, an error reply from the target (a refusal,
+  // overloaded) or any other failure is thrown as it happens - so a message the target has received
+  // is never sent again. Every attempt is a fresh call with timeoutMs; the wait is on top of it.
+  // Omitted or 0 = no wait.
+  //
+  // From a handler (ctx.call) the wait also ends at the deadline of the message being handled, if
+  // it has one and it comes first: the call gives up as soon as no further attempt fits before that
+  // deadline. Mind that the handler waits inside the thrall's mailbox: the thrall handles no other
+  // message meanwhile, and a drain waits for it too. Across a leaf node and a hub a missing target may surface as a timeout
+  // rather than as no responders; such a call is then not retried (the safe direction). Mirrors the
+  // Go SDK's WithWaitForTarget.
+  waitForTargetMs?: number;
+  // Called each time a call with waitForTargetMs found no target and is about to pause before
+  // trying again, with the target and how long the call has waited so far - for an edge that wants
+  // to tell its user the system is still coming up. An async function is awaited; what it throws
+  // (or rejects with) ends the call with that error.
+  onWaitingForTarget?: (target: string, waitedMs: number) => void | Promise<void>;
 }
 
+// A cast never learns whether anybody received it, so it has nothing to wait for.
 export type CastOpts = Pick<CallOpts, "trace" | "idempotencyKey" | "app">;
 
 // CallError = the error a call rejects with when the target answered with an error reply. It
@@ -103,26 +126,10 @@ export class Client {
   // call = synchronous request/reply (GenServer.call). Resolves with the reply payload; rejects
   // with a CallError when the target answered with an error reply, or with the NATS error when no
   // reply arrived. The envelope carries the instant this call stops waiting, so a thrall that only
-  // gets to it later drops it instead of executing a request nobody is waiting for.
+  // gets to it later drops it instead of executing a request nobody is waiting for. With
+  // opts.waitForTargetMs it is sent again while nobody is subscribed to the target (see CallOpts).
   async call<R = unknown>(target: string, op: string, payload: unknown = {}, opts: CallOpts = {}): Promise<R> {
-    const timeoutMs = opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
-    const now = Date.now();
-    const req: Envelope = {
-      v: 1,
-      id: nextId(),
-      trace: orNewTrace(opts.trace || this.defaults.trace),
-      idem: opts.idempotencyKey,
-      kind: "call",
-      to: target,
-      op,
-      payload,
-      ts: now,
-      deadline: deadlineAfter(now, timeoutMs),
-    };
-    const msg = await this.nc.request(subjects.call(opts.app || this.app, target), encode(req), { timeout: timeoutMs });
-    const reply = decode(msg.data);
-    if (reply.status === "error") throw new CallError(reply.error);
-    return reply.payload as R;
+    return sendCall<R>(this.nc, opts.app || this.app, target, op, payload, { ...opts, trace: opts.trace || this.defaults.trace });
   }
 
   // cast = fire-and-forget (GenServer.cast): it says nothing about whether the target received
@@ -144,6 +151,42 @@ export class Client {
 
 const DEFAULT_CALL_TIMEOUT_MS = 5000;
 
+// sendCall is a call over an explicit connection and app. notAfterMs, the deadline of the message a
+// handler is handling, ends a wait for the target no later than that.
+async function sendCall<R>(
+  nc: NatsConnection,
+  appName: string,
+  target: string,
+  op: string,
+  payload: unknown,
+  opts: CallOpts,
+  notAfterMs?: number,
+): Promise<R> {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+  const trace = orNewTrace(opts.trace); // one trace for every attempt: they are one operation
+  const attempt = async (): Promise<R> => {
+    const now = Date.now();
+    const req: Envelope = {
+      v: 1,
+      id: nextId(),
+      trace,
+      idem: opts.idempotencyKey,
+      kind: "call",
+      to: target,
+      op,
+      payload,
+      ts: now,
+      deadline: deadlineAfter(now, timeoutMs),
+    };
+    const msg = await nc.request(subjects.call(appName, target), encode(req), { timeout: timeoutMs });
+    const reply = decode(msg.data);
+    if (reply.status === "error") throw new CallError(reply.error);
+    return reply.payload as R;
+  };
+  if (!opts.waitForTargetMs || opts.waitForTargetMs <= 0) return attempt();
+  return callWaitingForTarget(target, { waitMs: opts.waitForTargetMs, notAfterMs, onWaiting: opts.onWaitingForTarget }, attempt);
+}
+
 // The connection of the thrall running in this process (set by start(), or manually by a
 // standalone script via useConnection()). It backs the module-level call/cast, which address the
 // app named by AETHER_APP. Code that is not a thrall should build its own Client instead.
@@ -156,10 +199,18 @@ export function useConnection(nc: NatsConnection): void {
 // own is the client over the shared connection. The app is read per send, as it always was, so a
 // script may set AETHER_APP after useConnection().
 function own(): Client {
+  return new Client(sharedConnection(), ownApp());
+}
+
+function sharedConnection(): NatsConnection {
   if (!shared) {
     throw new Error("no connection - call start() or useConnection(nc)");
   }
-  return new Client(shared, process.env.AETHER_APP ?? "");
+  return shared;
+}
+
+function ownApp(): string {
+  return process.env.AETHER_APP ?? "";
 }
 
 let seq = 0;
@@ -183,6 +234,20 @@ export function orNewTrace(trace?: string): string {
 // than throwing synchronously.
 export async function call<R = unknown>(target: string, op: string, payload: unknown = {}, opts: CallOpts = {}): Promise<R> {
   return own().call<R>(target, op, payload, opts);
+}
+
+// ctxCall is the call behind a handler's ctx.call: over this process's shared connection, carrying
+// the trace of the message being handled, with a wait for the target that ends no later than that
+// message's deadline. Internal: index.ts does not export it.
+export async function ctxCall<R = unknown>(
+  ctx: { trace: string },
+  target: string,
+  op: string,
+  payload: unknown = {},
+  opts: CallOpts = {},
+): Promise<R> {
+  const withTrace = { ...opts, trace: opts.trace || ctx.trace };
+  return sendCall<R>(sharedConnection(), opts.app || ownApp(), target, op, payload, withTrace, messageDeadline(ctx));
 }
 
 // cast = fire-and-forget (GenServer.cast). Pass opts.trace to propagate a trace (Ctx.cast

@@ -60,6 +60,11 @@ type Ctx struct {
 	// for strict single-writer against an external resource, send this epoch with every write and
 	// have the resource reject a lower one - see the write-side fencing token pattern in DESIGN.md.
 	SingletonEpoch uint64
+	// deadline is the instant the sender of the message being handled stops waiting for it: the
+	// deadline of a call, the zero time for anything else (a cast, a timer, an event). The SDK
+	// sets it before each handler runs, so it never outlives its message. It bounds how long
+	// Ctx.Call may wait for a target to come up (WithWaitForTarget).
+	deadline time.Time
 }
 
 // singletonEpochFromEnv reads the fencing epoch the lord injected for a singleton thrall (0 for a
@@ -312,6 +317,7 @@ func run[S any](def Def[S], how dispatch) error {
 		defer stats.end(l.received)
 		ctx.Trace = orNewTrace(e.Trace)
 		ctx.MsgID = e.ID
+		ctx.deadline = callDeadline(e)
 		log.Debug("handling call", slog.String("op", e.Op), slog.String("trace", ctx.Trace))
 		h, ok := def.HandleCall[e.Op]
 		if !ok {
@@ -372,6 +378,7 @@ func run[S any](def Def[S], how dispatch) error {
 				reqCtx := base
 				reqCtx.Trace = orNewTrace(e.Trace)
 				reqCtx.MsgID = e.ID
+				reqCtx.deadline = callDeadline(e)
 				log.Debug("handling call", slog.String("op", e.Op), slog.String("trace", reqCtx.Trace))
 				h, ok := def.HandleCall[e.Op]
 				if !ok {
@@ -408,6 +415,7 @@ func run[S any](def Def[S], how dispatch) error {
 		stats.started()
 		ctx.Trace = orNewTrace(e.Trace)
 		ctx.MsgID = e.ID
+		ctx.deadline = time.Time{} // nobody waits for a cast
 		log.Debug("handling cast", slog.String("op", e.Op), slog.String("trace", ctx.Trace))
 		h, ok := def.HandleCast[e.Op]
 		if !ok {

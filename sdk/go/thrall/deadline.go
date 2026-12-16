@@ -22,6 +22,15 @@ func deadlineSkew() time.Duration {
 	return wire.DefaultDeadlineSkewMs * time.Millisecond
 }
 
+// callDeadline is the instant the caller of a call stops waiting, as a handler's Ctx carries it:
+// the envelope's deadline, or the zero time for a call without one (an older caller).
+func callDeadline(e wire.Envelope) time.Time {
+	if e.Deadline <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(e.Deadline)
+}
+
 // deadlineGate stands in front of a thrall's call handlers and turns away calls whose caller has
 // already stopped waiting. A call can sit in the mailbox behind a slow handler for longer than its
 // caller's timeout; executing it then does work nobody receives the result of, and when the caller

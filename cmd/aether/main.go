@@ -27,6 +27,7 @@ import (
 	"github.com/hamicek/aether/internal/obs"
 	"github.com/hamicek/aether/internal/registry"
 	"github.com/hamicek/aether/internal/wire"
+	"github.com/hamicek/aether/sdk/go/thrall"
 )
 
 // endpointFile holds the URL of the running bus + app, so that ps/events/cast/call
@@ -699,11 +700,14 @@ func castCmd(argv []string) {
 }
 
 // callCmd sends a sync call and prints the reply payload: `aether call <name> <op> [json-payload]`.
+// It calls through the Go SDK's Client, so the envelope and the wait for a target that is not up
+// yet (--wait) are those of every thrall.
 func callCmd(argv []string) {
 	fs := flag.NewFlagSet("call", flag.ExitOnError)
 	url := fs.String("url", "", "bus address")
 	app := fs.String("app", "", "app namespace (default from endpoint)")
 	timeout := fs.Duration("timeout", 2*time.Second, "timeout")
+	wait := fs.Duration("wait", 0, "how long to wait for the target to come up on the bus (0 = fail at once if it is not up)")
 	ca, nkey := credFlags(fs)
 	_ = fs.Parse(argv)
 	rest := fs.Args()
@@ -720,28 +724,26 @@ func callCmd(argv []string) {
 	nc := connect(ep)
 	defer nc.Close()
 
-	now := time.Now()
-	req := wire.Envelope{V: 1, ID: nats.NewInbox(), Trace: nats.NewInbox(), Kind: wire.KindCall, To: name, Op: op, Payload: payload,
-		TS: now.UnixMilli(), Deadline: wire.DeadlineAfter(now, *timeout)}
-	data, err := json.Marshal(req)
-	if err != nil {
-		log.Fatalf("call %s %s: encode envelope: %v", name, op, err)
-	}
-	msg, err := nc.Request(wire.Call(ep.App, name), data, *timeout)
-	if err != nil {
+	announced := false
+	reply, err := thrall.NewClient(nc, ep.App).Call(name, op, payload, *timeout,
+		thrall.WithWaitForTarget(*wait),
+		thrall.OnWaitingForTarget(func(target string, _ time.Duration) {
+			if !announced {
+				announced = true
+				fmt.Fprintf(os.Stderr, "waiting for %s to come up...\n", target)
+			}
+		}))
+	var callErr *thrall.CallError
+	switch {
+	case errors.As(err, &callErr):
+		fmt.Fprintln(os.Stderr, "error: "+describeErrorReply(&wire.WireError{Type: callErr.Type, Code: callErr.Code, Message: callErr.Message}))
+		os.Exit(1)
+	case err != nil:
 		fmt.Fprintf(os.Stderr, "call %s %s: %v\n", name, op, err)
 		os.Exit(1)
 	}
-	var reply wire.Envelope
-	if err := json.Unmarshal(msg.Data, &reply); err != nil {
-		log.Fatalf("reply: %v", err)
-	}
-	if reply.Status == wire.StatusError {
-		fmt.Fprintln(os.Stderr, "error: "+describeErrorReply(reply.Error))
-		os.Exit(1)
-	}
 	// Raw machine output, meant for jq: the payload is printed as the thrall sent it, not sanitized.
-	fmt.Println(string(reply.Payload))
+	fmt.Println(string(reply))
 }
 
 // describeErrorReply renders the error of an error reply for the operator: "<type>: <message>",

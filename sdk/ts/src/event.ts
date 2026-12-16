@@ -12,8 +12,9 @@ import type { NatsConnection, Subscription } from "nats";
 import { decode, encode, type Envelope, type HeartbeatMetrics } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv } from "./connection";
-import { useConnection, call, cast, castConfirmed, startChild, stopChild, orNewTrace } from "./client";
+import { useConnection, ctxCall, cast, castConfirmed, startChild, stopChild, orNewTrace } from "./client";
 import { newLogger, type Logger } from "./log";
+import { setMessageDeadline } from "./deadline";
 import { appendEvent } from "./rebuild";
 import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
@@ -71,6 +72,7 @@ export function createEventBus(
 
   const dispatch = async (ev: EventMsg, trace?: string): Promise<void> => {
     ctx.trace = orNewTrace(trace);
+    setMessageDeadline(ctx, undefined); // an event is a cast: nobody waits for it
     log.debug("event", { op: ev.op, handlers: names.length, trace: ctx.trace });
     for (const name of names) {
       try {
@@ -129,7 +131,7 @@ export async function startEvent(def: EventManagerDef): Promise<void> {
     trace: "",
     msgId: "", // gen_event is fan-out notification, not command handling; no per-event id is threaded
     singletonEpoch: fenceConfigFromEnv()?.epoch ?? 0,
-    call: (target, op, payload = {}, opts = {}) => call(target, op, payload, { ...opts, trace: opts.trace || ctx.trace }),
+    call: (target, op, payload = {}, opts = {}) => ctxCall(ctx, target, op, payload, opts),
     cast: (target, op, payload = {}, opts = {}) => cast(target, op, payload, { ...opts, trace: ctx.trace }),
     castConfirmed: (target, op, payload = {}, opts = {}) => castConfirmed(target, op, payload, { ...opts, trace: ctx.trace }),
     append: (event, opts) => appendEvent(nc, env.app, name, event, opts),

@@ -201,6 +201,7 @@ func (m *eventRunner) dispatch(ev Event, trace string, received time.Time) {
 	defer m.mu.Unlock()
 	m.stats.started()
 	m.ctx.Trace = orNewTrace(trace)
+	m.ctx.deadline = time.Time{} // an event is a cast: nobody waits for it
 	m.log.Debug("event", slog.String("op", ev.Op), slog.Int("handlers", len(m.def.Handlers)), slog.String("trace", m.ctx.Trace))
 	for i, h := range m.def.Handlers {
 		next, err := m.runHandler(h, ev, m.states[i])

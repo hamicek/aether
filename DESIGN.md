@@ -372,6 +372,43 @@ bridge to another transport - the Go SDK re-exports the wire contract from `inte
 `thrall.ErrorReply`, the kind / status / error-type constants). They are aliases of the wire types,
 so there is still exactly one definition.
 
+#### Waiting for a target that is not up yet
+
+The lord starts its thralls concurrently: it does not wait for one to subscribe before it starts
+the next (§9b), so a thrall that calls another right after it starts may find nobody subscribed
+yet, and the NATS request fails at once with **no responders**. Every application where a thrall
+calls another early has the same need, and a hand-written retry loop per thrall is both repetitive
+and easy to get wrong - retry a timeout, and a request the target did receive runs twice.
+
+So a call can be asked to wait for its target: `WithWaitForTarget(maxWait)` /
+`waitForTargetMs` / `wait_for_target`, with `OnWaitingForTarget` / `onWaitingForTarget` /
+`on_waiting_for_target` to tell the caller's user that the system is still coming up. `aether call
+--wait <duration>` is the same, through the Go client. The rules are what make it safe:
+
+- **Only no responders is retried.** It means no subscriber took the message, so nobody received
+  it. A timeout (the target may have received it), an error reply (a refusal, `overloaded`,
+  `deadline_exceeded`) and any other failure are returned as they happen. Nothing runs twice.
+- **Each attempt is a whole call** with a fresh envelope (a new id and deadline, the same trace and
+  idempotency key) and the call's own timeout; the wait for the target is separate and on top.
+- **The pause** starts at 100 ms and doubles up to 1 s: a target a moment from subscribing is
+  reached quickly, one that takes longer is not hammered. The last pause is cut short so that the
+  last attempt is made when the wait ends - a target that comes up in the final second is still
+  found. If that attempt finds no target either, the call fails with its no responders error, so
+  the caller's code does not change.
+- **From a handler** the wait also ends at the deadline of the message being handled (the SDK keeps
+  it on the `Ctx`, internally, and clears it for a cast, a timer and an event): waiting for a target
+  after the caller of this handler has given up is pointless, so the call gives up as soon as no
+  further attempt fits before that deadline. The wait happens inside the thrall's serialized
+  mailbox, which **handles no other message meanwhile**, and a drain waits for the handler like for
+  any other - the price of waiting in a handler rather than in `init` or outside it.
+- **The notification** (`OnWaitingForTarget` and its mirrors) runs before each pause. In TS and
+  Python it may be async and is awaited; what it throws (in Go: a panic) ends the call.
+
+Limits: across a leaf node and a hub a missing subscriber may not be reported as no responders but
+end as a timeout; such a call is then not retried, which is the safe direction. A cast cannot wait:
+a publish never learns whether anybody received it. The wire contract is unchanged - it is purely
+client behaviour - and the C# client does not implement it.
+
 ### Refusing a request
 
 A handler has three ways to say that a request did not go through, and they mean different things:
@@ -666,6 +703,11 @@ gateway.call("counter","get")
    ^
 gateway <-- the NATS request returns 2 (or a TimeoutError after timeoutMs)
 ```
+
+If nothing is subscribed to `aether.demo.counter.call` yet - the counter is still starting - the
+request fails at once with **no responders** instead: nobody received it, so a caller that asked to
+wait for its target sends it again after a pause, and only then (§8, "Waiting for a target that is
+not up yet").
 
 ### A full mailbox: refused at once, not queued
 

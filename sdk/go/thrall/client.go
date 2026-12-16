@@ -16,13 +16,20 @@ import (
 )
 
 // SendOption customizes an outgoing call/cast: an idempotency key, the trace to carry, the app the
-// target lives in. Options given to a single send override the defaults a Client was built with.
+// target lives in, how long a call waits for its target to come up. Options given to a single send
+// override the defaults a Client was built with.
 type SendOption func(*sendOpts)
 
 type sendOpts struct {
 	idem  string
 	trace string
 	app   string
+	// waitForTarget and onWaitingForTarget are WithWaitForTarget and OnWaitingForTarget.
+	waitForTarget      time.Duration
+	onWaitingForTarget func(target string, waited time.Duration)
+	// notAfter is the deadline of the message a handler is handling, set by Ctx.Call: a wait for
+	// the target never lasts past it. Zero outside a handler, or for a message without a deadline.
+	notAfter time.Time
 }
 
 // WithIdempotencyKey attaches a stable idempotency key to a call/cast. On an idempotent thrall a
@@ -108,14 +115,28 @@ func (c *Client) App() string { return c.app }
 //
 // The envelope carries the instant this call stops waiting (now + timeout), so a thrall that only
 // gets to it later drops it instead of executing a request nobody is waiting for.
+//
+// With WithWaitForTarget the call is sent again while nobody is subscribed to the target, each time
+// as a fresh call with this timeout; see the option for what is and is not retried.
 func (c *Client) Call(target, op string, payload any, timeout time.Duration, opts ...SendOption) (json.RawMessage, error) {
 	o := c.defaults.with(opts)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("call %s/%s: encode payload: %w", target, op, err)
 	}
+	o.trace = orNewTrace(o.trace) // one trace for every attempt: they are one operation
+	attempt := func() (json.RawMessage, error) { return c.callOnce(target, op, body, timeout, o) }
+	if o.waitForTarget <= 0 {
+		return attempt()
+	}
+	return callWaitingForTarget(target, o, attempt)
+}
+
+// callOnce sends one call with an envelope of its own (a fresh id and deadline) and reads the reply.
+// o.trace is already resolved: an attempt does not mint one.
+func (c *Client) callOnce(target, op string, body json.RawMessage, timeout time.Duration, o sendOpts) (json.RawMessage, error) {
 	now := time.Now()
-	req := wire.Envelope{V: 1, ID: nats.NewInbox(), Trace: orNewTrace(o.trace), Idem: o.idem, Kind: wire.KindCall,
+	req := wire.Envelope{V: 1, ID: nats.NewInbox(), Trace: o.trace, Idem: o.idem, Kind: wire.KindCall,
 		To: target, Op: op, Payload: body, TS: now.UnixMilli(), Deadline: wire.DeadlineAfter(now, timeout)}
 	msg, err := c.nc.Request(wire.Call(c.appFor(o), target), mustJSON(req), timeout)
 	if err != nil {
@@ -247,14 +268,16 @@ func CastConfirmed(target, op string, payload any, timeout time.Duration, opts .
 	return c.CastConfirmed(target, op, payload, timeout, opts...)
 }
 
-// client is the Ctx's view of the ether: its connection and app, carrying the trace of the message
-// currently being handled. It is built per send because the trace changes with every message.
+// client is the Ctx's view of the ether: its connection and app, carrying the trace and the deadline
+// of the message currently being handled. It is built per send because they change with every
+// message.
 func (c *Ctx) client() *Client {
-	return &Client{nc: c.NATS, app: c.App, defaults: sendOpts{trace: c.Trace}}
+	return &Client{nc: c.NATS, app: c.App, defaults: sendOpts{trace: c.Trace, notAfter: c.deadline}}
 }
 
 // Call is the trace-propagating request/reply from inside a handler: the downstream message
-// carries the trace of the message currently being handled. See Client.Call for the errors.
+// carries the trace of the message currently being handled. See Client.Call for the errors. With
+// WithWaitForTarget the wait also ends at the deadline of the message being handled.
 func (c *Ctx) Call(target, op string, payload any, timeout time.Duration, opts ...SendOption) (json.RawMessage, error) {
 	return c.client().Call(target, op, payload, timeout, opts...)
 }
