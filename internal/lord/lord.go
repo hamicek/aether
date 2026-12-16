@@ -196,6 +196,7 @@ func New(m *Manifest, eth *ether.Ether) (*Lord, error) {
 	for _, spec := range m.Thralls {
 		l.children = append(l.children, &child{
 			spec:         spec,
+			launcher:     m.Launcher,
 			natsURL:      eth.URL(),
 			app:          m.App,
 			caPath:       l.thrallCA,
@@ -223,6 +224,7 @@ func New(m *Manifest, eth *ether.Ether) (*Lord, error) {
 					Restart: "permanent",
 					Scope:   "singleton",
 				},
+				launcher:     m.Launcher,
 				natsURL:      eth.URL(),
 				app:          m.App,
 				caPath:       l.thrallCA,

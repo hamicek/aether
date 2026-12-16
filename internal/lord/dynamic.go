@@ -87,6 +87,7 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 			MailboxMaxBytes: spec.MailboxMaxBytes,
 			MaxDeliver:      spec.MaxDeliver,
 		},
+		launcher:     l.manifest.Launcher, // the deployment's, never the request's: no way around it
 		natsURL:      l.ether.URL(),
 		app:          l.manifest.App,
 		caPath:       l.thrallCA,

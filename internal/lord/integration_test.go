@@ -32,6 +32,10 @@ import (
 var soakDispatch func() bool
 
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == launcherArg {
+		runLauncher()
+		return
+	}
 	if os.Getenv("AETHER_PROBE") == "1" || (len(os.Args) > 1 && os.Args[1] == probeArg) {
 		runProbe()
 		return

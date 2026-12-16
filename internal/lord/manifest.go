@@ -29,6 +29,15 @@ type Manifest struct {
 	Liveness      Liveness      `toml:"liveness"`
 	Thralls       []ThrallSpec  `toml:"thrall"`
 	Edge          Edge          `toml:"edge"`
+	// Launcher is a program (with arguments) the lord puts in front of every process it starts:
+	// manifest thralls, children spawned at runtime and built-in edge servers alike. The lord runs
+	// `launcher... <argv of the thrall>` (`sh -c '<cmd>'` for a cmd thrall) and the launcher learns
+	// which thrall it starts from AETHER_NAME and AETHER_APP - to confine it, say, before it execs it.
+	// It is a policy of the deployment: a thrall cannot opt out of it, and a spawn request cannot
+	// name another. The launcher is expected to exec the thrall, so the PID the lord supervises is
+	// the thrall's; one that keeps running as the thrall's parent works too (the process group holds
+	// both), only the PID is then the launcher's. Empty = no launcher.
+	Launcher []string `toml:"launcher"`
 }
 
 // Observability configures the runtime's telemetry. An empty MetricsAddr keeps the
@@ -283,6 +292,16 @@ func (m *Manifest) validate() error {
 	// caught here at load rather than later when the embedded server is built.
 	if m.Nats.Leaf != nil && m.App == "" {
 		return fmt.Errorf("nats.leaf requires a top-level app (the leaf exports aether.<app>.>)")
+	}
+	// An empty launcher list is a typo for no launcher at best; refuse it rather than guess. A program
+	// that is not there would fail every start, so the load rejects it like a missing exec program.
+	if m.Launcher != nil {
+		if len(m.Launcher) == 0 || m.Launcher[0] == "" {
+			return errors.New("launcher must start with a program")
+		}
+		if _, err := exec.LookPath(m.Launcher[0]); err != nil {
+			return fmt.Errorf("launcher: %w", err)
+		}
 	}
 	switch m.OnGiveUp {
 	case GiveUpContinue, GiveUpExit:

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,10 @@ type child struct {
 	// and self-terminates if its lord is gone or was replaced.
 	lordKey   string
 	lordEpoch uint64
+
+	// launcher is the deployment's launcher argv put in front of the process (empty = none). The
+	// lord sets it for every child from the manifest; a spawn request cannot touch it.
+	launcher []string
 
 	// edgeSpecJSON is the JSON edge.Spec for a built-in edge server (cmd = "aether _edge"),
 	// injected as AETHER_EDGE_SPEC. Empty for an ordinary thrall.
@@ -141,27 +146,30 @@ func (c *child) mailboxEnv() []string {
 	return env
 }
 
-// processArgv is the argv of a thrall's process: its exec argv as given (no shell), or its shell
-// command run by `sh -c`. The manifest and the spawn request guarantee exactly one of them is set.
-func processArgv(spec ThrallSpec) []string {
-	if len(spec.Exec) > 0 {
-		return spec.Exec
+// processArgv is the argv of a thrall's process: the launcher, if any, followed by the thrall's
+// exec argv as given (no shell) or its shell command run by `sh -c`. The manifest and the spawn
+// request guarantee exactly one of exec and cmd is set.
+func processArgv(launcher []string, spec ThrallSpec) []string {
+	thrall := spec.Exec
+	if len(thrall) == 0 {
+		thrall = []string{"sh", "-c", spec.Cmd}
 	}
-	return []string{"sh", "-c", spec.Cmd}
+	return append(slices.Clone(launcher), thrall...)
 }
 
 // spawn starts a thrall as an OS process with an injected environment. `ctx` is
 // the process context (NOT the signal one) - children must not die on SIGINT before
 // the graceful drain completes; the final SIGKILL is driven by the lord via cancelling this ctx.
 func (c *child) spawn(ctx context.Context) (gen uint64, err error) {
-	argv := processArgv(c.spec)
+	argv := processArgv(c.launcher, c.spec)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = c.env()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
 	// Run the thrall in its own process group. The process the lord starts may not be the thrall
-	// itself: with a shell command it is `sh`, and the real thrall is its child. Killing only the
+	// itself: with a shell command it is `sh`, with a launcher that does not exec it the launcher,
+	// and the real thrall is their child. Killing only the
 	// direct child would orphan the thrall (and leave it holding the inherited stdout/stderr). We
 	// put the whole tree in one group and signal the group (negative pid) on cancel/drain, so no
 	// thrall survives its lord.

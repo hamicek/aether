@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -21,15 +23,40 @@ var awkwardArgs = []string{"two words", "$HOME", "'single'", `"double"`, "a;b", 
 
 func TestProcessArgvRunsExecAsGiven(t *testing.T) {
 	argv := append([]string{"/bin/thrall"}, awkwardArgs...)
-	if got := processArgv(ThrallSpec{Exec: argv}); !slices.Equal(got, argv) {
+	if got := processArgv(nil, ThrallSpec{Exec: argv}); !slices.Equal(got, argv) {
 		t.Fatalf("argv = %q, want %q", got, argv)
 	}
 }
 
 func TestProcessArgvRunsCmdThroughTheShell(t *testing.T) {
 	want := []string{"sh", "-c", "bun run ./counter.ts"}
-	if got := processArgv(ThrallSpec{Cmd: "bun run ./counter.ts"}); !slices.Equal(got, want) {
+	if got := processArgv(nil, ThrallSpec{Cmd: "bun run ./counter.ts"}); !slices.Equal(got, want) {
 		t.Fatalf("argv = %q, want %q", got, want)
+	}
+}
+
+func TestProcessArgvPutsTheLauncherFirst(t *testing.T) {
+	launcher := []string{"/bin/box", "--profile", "strict"}
+	cases := []struct {
+		name string
+		spec ThrallSpec
+		want []string
+	}{
+		{"exec", ThrallSpec{Exec: []string{"/bin/thrall", "two words"}}, []string{"/bin/box", "--profile", "strict", "/bin/thrall", "two words"}},
+		{"cmd", ThrallSpec{Cmd: "bun run ./counter.ts"}, []string{"/bin/box", "--profile", "strict", "sh", "-c", "bun run ./counter.ts"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := processArgv(launcher, tc.spec); !slices.Equal(got, tc.want) {
+				t.Fatalf("argv = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	// Building one child's argv must not write into the launcher another child shares.
+	first := processArgv(launcher[:1], ThrallSpec{Exec: []string{"/bin/a"}})
+	_ = processArgv(launcher[:1], ThrallSpec{Exec: []string{"/bin/b"}})
+	if !slices.Equal(first, []string{"/bin/box", "/bin/a"}) || launcher[1] != "--profile" {
+		t.Fatalf("argv built on a shared launcher changed it: first = %q, launcher = %q", first, launcher)
 	}
 }
 
@@ -192,5 +219,180 @@ func TestDynamicSpawnRefusesABadStart(t *testing.T) {
 				t.Fatalf("refused child %q is still under supervision", tc.spec.Name)
 			}
 		})
+	}
+}
+
+// launcherArg as the first argument turns the test binary into a launcher: it records which thrall
+// it was asked to start, and how, then execs the rest of its argv - the shape a real launcher has.
+const launcherArg = "--aether-launcher"
+
+// envLauncherLog names the file the test launcher appends its records to (one JSON line each).
+const envLauncherLog = "AETHER_TEST_LAUNCHER_LOG"
+
+// launch is what the test launcher saw when the lord started it.
+type launch struct {
+	Name string   `json:"name"`
+	App  string   `json:"app"`
+	Argv []string `json:"argv"` // the argv after the launcher's own, i.e. the thrall's
+	PID  int      `json:"pid"`
+}
+
+// runLauncher is the test launcher: record, then exec the thrall in place of itself.
+func runLauncher() {
+	argv := os.Args[2:]
+	rec, _ := json.Marshal(launch{Name: os.Getenv("AETHER_NAME"), App: os.Getenv("AETHER_APP"), Argv: argv, PID: os.Getpid()})
+	f, err := os.OpenFile(os.Getenv(envLauncherLog), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		os.Exit(3)
+	}
+	_, werr := f.Write(append(rec, '\n'))
+	if cerr := f.Close(); werr != nil || cerr != nil || len(argv) == 0 {
+		os.Exit(3)
+	}
+	prog, err := exec.LookPath(argv[0])
+	if err != nil {
+		os.Exit(3)
+	}
+	_ = syscall.Exec(prog, argv, os.Environ())
+	os.Exit(3) // Exec returns only on failure
+}
+
+// launcherExec is the launcher argv of the test launcher.
+func launcherExec(t *testing.T) []string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	return []string{exe, launcherArg}
+}
+
+// launchesOf reads the test launcher's records for the thrall named name.
+func launchesOf(t *testing.T, path, name string) []launch {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read launcher log: %v", err)
+	}
+	var out []launch
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var l launch
+		if err := json.Unmarshal([]byte(line), &l); err != nil {
+			t.Fatalf("launcher log line %q: %v", line, err)
+		}
+		if l.Name == name {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// TestManifestLauncher covers the launcher's load-time checks.
+func TestManifestLauncher(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cases := []struct {
+		name     string
+		launcher string
+		wantErr  string
+	}{
+		{name: "launcher", launcher: `launcher = [` + quoteTOML(exe) + `, "--profile", "strict"]`},
+		{name: "empty", launcher: `launcher = []`, wantErr: "launcher must start with a program"},
+		{name: "without a program", launcher: `launcher = ["", "--profile"]`, wantErr: "launcher must start with a program"},
+		{name: "missing program", launcher: `launcher = ["/no/such/launcher"]`, wantErr: "launcher: "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := LoadManifest(writeManifest(t, tc.launcher+"\n\n[[thrall]]\nname = \"w\"\ncmd = \"run\"\n"))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if want := []string{exe, "--profile", "strict"}; !slices.Equal(m.Launcher, want) {
+					t.Fatalf("launcher = %q, want %q", m.Launcher, want)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want one containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestLauncherStartsEveryThrall: with a launcher, the lord starts each thrall through it - one
+// given as exec and one given as cmd, and a child spawned at runtime too. The launcher learns the
+// thrall's name and app and gets its argv; once it execs the thrall, the PID the lord supervises
+// is the thrall's own, and stopping the lord leaves nothing of the group behind.
+func TestLauncherStartsEveryThrall(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "launches.jsonl")
+	t.Setenv(envLauncherLog, log)
+	eth := startEmbedded(t)
+	boxedArgv := probeExec(t, "two words")
+	l := startLord(t, eth, &Manifest{App: "demo", Strategy: "one_for_one", Launcher: launcherExec(t), Thralls: []ThrallSpec{
+		{Name: "boxed", Exec: boxedArgv, Restart: "permanent", Scope: "local"},
+		{Name: "shelled", Cmd: probeCmd(t), Restart: "permanent", Scope: "local"},
+	}})
+	nc := eth.Conn()
+	waitReady(t, eth, "boxed")
+	waitReady(t, eth, "shelled")
+
+	boxed := launchesOf(t, log, "boxed")
+	if len(boxed) != 1 || boxed[0].App != "demo" || !slices.Equal(boxed[0].Argv, boxedArgv) {
+		t.Fatalf("launches of boxed = %+v, want one in app demo with argv %q", boxed, boxedArgv)
+	}
+	if shelled := launchesOf(t, log, "shelled"); len(shelled) != 1 || !slices.Equal(shelled[0].Argv, []string{"sh", "-c", probeCmd(t)}) {
+		t.Fatalf("launches of shelled = %+v, want one with argv sh -c <cmd>", shelled)
+	}
+
+	// The launcher exec'd the thrall: the process the lord started, the one the launcher ran as and
+	// the thrall answering calls are one and the same.
+	pid := callInt(t, nc, "demo", "boxed", "pid")
+	if lordPID := l.childByName("boxed").pid(); pid != lordPID || pid != boxed[0].PID {
+		t.Fatalf("thrall pid %d, lord's child pid %d, launcher pid %d - want one process", pid, lordPID, boxed[0].PID)
+	}
+
+	if reply := spawnDynamic(t, nc, wire.SpawnSpec{Name: "dyn", Exec: probeExec(t)}); reply.Status != wire.StatusOK {
+		t.Fatalf("spawn reply status = %q, want ok (err=%+v)", reply.Status, reply.Error)
+	}
+	waitReady(t, eth, "dyn")
+	if dyn := launchesOf(t, log, "dyn"); len(dyn) != 1 || !slices.Equal(dyn[0].Argv, probeExec(t)) {
+		t.Fatalf("launches of dyn = %+v, want the runtime child to go through the launcher too", dyn)
+	}
+
+	l.Stop()
+	waitGroupGone(t, pid)
+}
+
+// TestLauncherFrontsEveryManifestChild: the launcher is the deployment's, so every child the lord
+// builds from the manifest carries it - each thrall and each built-in edge server.
+func TestLauncherFrontsEveryManifestChild(t *testing.T) {
+	eth := startEmbedded(t)
+	launcher := []string{"/bin/box", "--strict"}
+	m := &Manifest{
+		App:      "demo",
+		Launcher: launcher,
+		Thralls:  []ThrallSpec{{Name: "counter", Cmd: "run"}, {Name: "worker", Exec: []string{"/bin/worker"}}},
+		Edge: Edge{HTTP: []EdgeHTTPSpec{{Name: "api", Addr: ":18082", Routes: map[string]EdgeRoute{
+			"GET /value": {Thrall: "counter", Op: "value", Kind: "call"},
+		}}}},
+	}
+	m.applyDefaults()
+	l, err := New(m, eth)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if len(l.children) != 3 {
+		t.Fatalf("children = %d, want 2 thralls and 1 edge server", len(l.children))
+	}
+	for _, ch := range l.children {
+		if !slices.Equal(ch.launcher, launcher) {
+			t.Errorf("child %q launcher = %q, want %q", ch.spec.Name, ch.launcher, launcher)
+		}
 	}
 }
