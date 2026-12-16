@@ -119,7 +119,7 @@ func (s *procStatSampler) sample(ctx context.Context) (map[int]procAgg, error) {
 	err := errors.Join(errs...)
 	if !s.failing {
 		s.failing = true
-		s.log.Warn("thrall RSS/CPU sampling unavailable, the metrics stay empty until it recovers",
+		s.log.Warn("thrall RSS/CPU sampling unavailable, the metrics are not updated until it recovers",
 			slog.Any("error", err))
 	}
 	return nil, err
