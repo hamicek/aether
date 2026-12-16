@@ -1096,10 +1096,11 @@ Things the image already handles, and the knobs you may want:
   event logs across a container restart, set `store_dir` in the manifest and mount a volume there
   (e.g. `-v aether-data:/app/data` with `store_dir = "/app/data"`).
 - **Metrics.** On Linux the per-thrall RSS/CPU (`/metrics`, `aether ps`, the dashboard) is read
-  straight from `/proc`, so it needs no `ps` and works on a slimmed-down base (distroless/scratch)
-  too; `ps` is only the fallback when `/proc` cannot be read. The image keeps `procps` for
-  debugging (`docker exec <container> ps`), not for the metrics. If no source works, the lord logs a
-  warning once and skips the samples - supervision is not affected.
+  straight from `/proc`, so it needs no `ps` and works on a base image without `procps` too; `ps`
+  is only the fallback when `/proc` cannot be read. The image keeps `procps` for debugging
+  (`docker exec <container> ps`), not for the metrics. If no source works, the lord logs a warning
+  once and skips the samples - supervision is not affected. A thrall still starts through `sh -c`,
+  so the base image needs a shell.
 
 ### Multi-node
 

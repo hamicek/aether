@@ -22,10 +22,10 @@ RUN CGO_ENABLED=0 go build -o /out/aether       ./cmd/aether \
  && CGO_ENABLED=0 go build -o /out/counter-go   ./examples/counter
 
 # ---- runtime stage -------------------------------------------------------
-# debian-slim (not distroless/scratch) is the batteries-included default: `procps` gives `ps` for
-# debugging inside the container (the RSS/CPU metrics read /proc on Linux and do not need it), and
-# `tini` is a real PID 1 that reaps orphaned grandchildren. A distroless/scratch image is smaller
-# and keeps the metrics, but has no tools to debug with; see the README.
+# debian-slim (not distroless/scratch) is the batteries-included default: it has the `sh` every
+# thrall starts through, `procps` gives `ps` for debugging inside the container (the RSS/CPU metrics
+# read /proc on Linux and do not need it), and `tini` is a real PID 1 that reaps orphaned
+# grandchildren. A base without procps keeps the metrics; see the README.
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
