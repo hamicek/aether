@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
+	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -217,4 +221,53 @@ func TestProcStatSamplerQuietOnShutdown(t *testing.T) {
 	if second.calls != 0 || s.failing || buf.Len() != 0 {
 		t.Errorf("shutdown sample: fallback calls %d, failing %v, log %q; want none of them", second.calls, s.failing, buf.String())
 	}
+}
+
+// procStatsBurnerEnv turns a re-exec of this test binary into a CPU burner for the Linux /proc
+// test: the value is how many burners the process group should hold, so "2" starts one more
+// (inheriting the process group, like a thrall's interpreter under its sh leader) and both burn.
+const procStatsBurnerEnv = "AETHER_PROCSTATS_BURNER"
+
+// procStatsBurnerLifetime bounds a burner that its test failed to kill.
+const procStatsBurnerLifetime = 60 * time.Second
+
+// runProcStatsBurnerIfAsked is the seam TestMain calls: it reports false unless this process is a
+// burner re-exec, which then burns until killed (or its lifetime ends) and reports true.
+func runProcStatsBurnerIfAsked() bool {
+	v := os.Getenv(procStatsBurnerEnv)
+	if v == "" {
+		return false
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 1 {
+		if exe, err := os.Executable(); err == nil {
+			cmd := exec.Command(exe)
+			cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", procStatsBurnerEnv, n-1))
+			_ = cmd.Start() // best effort: the test counts the group's processes itself
+		}
+	}
+	burnCPU(procStatsBurnerLifetime)
+	return true
+}
+
+// burnCPU keeps a core busy with a large share of both kernel and user time (about two thirds and
+// one third), so a sample that dropped either stime or utime would fall well short: it reads
+// /dev/zero (the kernel clears the buffer) and then sums a sparse stride of it (user mode).
+func burnCPU(d time.Duration) {
+	const burnStride = 16
+	zero, err := os.Open("/dev/zero")
+	if err != nil {
+		return
+	}
+	defer zero.Close()
+	buf := make([]byte, 64<<10)
+	var sum byte
+	for deadline := time.Now().Add(d); time.Now().Before(deadline); {
+		if _, err := zero.Read(buf); err != nil {
+			return
+		}
+		for i := 0; i < len(buf); i += burnStride {
+			sum += buf[i]
+		}
+	}
+	_ = sum
 }
