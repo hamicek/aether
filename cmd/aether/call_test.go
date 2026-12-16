@@ -12,7 +12,7 @@ import (
 	"github.com/hamicek/aether/internal/wire"
 )
 
-// TestCallWaitsForTheTarget: with --wait the CLI calls a thrall that comes up on the bus a second
+// TestCallWaitsForTheTarget: with --wait the CLI calls a thrall that comes up on the bus two seconds
 // later, says once that it is waiting, and prints the reply; without it the same call fails at once
 // with no responders, as it always did.
 func TestCallWaitsForTheTarget(t *testing.T) {
@@ -32,7 +32,9 @@ func TestCallWaitsForTheTarget(t *testing.T) {
 		t.Fatalf("a call without --wait took %v to fail", run.elapsed)
 	}
 
-	comesUp := time.AfterFunc(time.Second, func() {
+	// Two seconds: the CLI process has to start and connect over TLS before it can find nobody
+	// there and say it waits, also on a slow CI runner.
+	comesUp := time.AfterFunc(2*time.Second, func() {
 		_, err := nc.Subscribe(wire.Call("demo", "worker"), func(m *nats.Msg) {
 			var req wire.Envelope
 			if json.Unmarshal(m.Data, &req) != nil {
