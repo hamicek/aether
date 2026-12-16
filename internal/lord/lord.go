@@ -69,6 +69,16 @@ type Lord struct {
 	httpSrv   *http.Server
 	sse       *sseHub // fans lifecycle events out to dashboard clients (nil = dashboard disabled)
 
+	// thrallCA and thrallNkeySeed are the bus credentials every child the lord spawns runs with:
+	// manifest thralls, built-in edges and children started at runtime alike. New resolves them
+	// once from ClientCredentials(RoleThrall), which picks the source by how the bus is secured
+	// ([nats.security] on a secured embedded bus, [nats.tls]/[nats.auth] on an external one).
+	// Every child takes them from here and never from the manifest's fields directly: the raw
+	// tls/auth fields are empty on a secured embedded bus, and a child built from them could not
+	// join it. Empty paths (an unsecured bus) inject nothing.
+	thrallCA       string
+	thrallNkeySeed string
+
 	exits chan exit // watchers -> supervisor loop; serializes restart decisions
 
 	// failed carries the reason the lord stopped supervising of its own accord (see Failed). It
@@ -151,8 +161,12 @@ func New(m *Manifest, eth *ether.Ether) (*Lord, error) {
 		misses = 3
 	}
 	hbInterval := time.Duration(intervalMs) * time.Millisecond
+	// Resolved once for every child the lord spawns; see thrallCA for why.
+	thrallCA, thrallNkeySeed := m.Nats.ClientCredentials(ether.RoleThrall)
 	l := &Lord{
 		manifest:           m,
+		thrallCA:           thrallCA,
+		thrallNkeySeed:     thrallNkeySeed,
 		ether:              eth,
 		reg:                reg,
 		locks:              locks,
@@ -179,17 +193,13 @@ func New(m *Manifest, eth *ether.Ether) (*Lord, error) {
 	// Project the allowlisted thrall metadata onto the per-thrall metric labels (a no-op when
 	// metadata_labels is empty). Set after construction so the closure can read l.manifest / children.
 	l.metrics.labelsFor = l.enrichedLabels
-	// Credentials the lord hands its children (thralls and built-in edges are all the thrall role).
-	// ClientCredentials picks the right source (secured embedded vs external); in the least-privilege
-	// tier this is the thrall identity, never the lord's. Empty paths (unsecured bus) inject nothing.
-	caPath, nkeySeed := m.Nats.ClientCredentials(ether.RoleThrall)
 	for _, spec := range m.Thralls {
 		l.children = append(l.children, &child{
 			spec:         spec,
 			natsURL:      eth.URL(),
 			app:          m.App,
-			caPath:       caPath,
-			nkeySeed:     nkeySeed,
+			caPath:       l.thrallCA,
+			nkeySeed:     l.thrallNkeySeed,
 			hbIntervalMs: intervalMs,
 		})
 	}
@@ -215,8 +225,8 @@ func New(m *Manifest, eth *ether.Ether) (*Lord, error) {
 				},
 				natsURL:      eth.URL(),
 				app:          m.App,
-				caPath:       caPath,
-				nkeySeed:     nkeySeed,
+				caPath:       l.thrallCA,
+				nkeySeed:     l.thrallNkeySeed,
 				hbIntervalMs: intervalMs,
 				edgeSpecJSON: string(specJSON),
 			})

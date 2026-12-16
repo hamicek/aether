@@ -20,9 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
-	"fmt"
 	"math/rand"
-	"net"
 	"os"
 	"os/exec"
 	"runtime"
@@ -848,48 +846,13 @@ func resolveSoakConfig(t *testing.T) soakConfig {
 	return cfg
 }
 
-// freeSoakPort reserves and releases a loopback TCP port, for a secured bus's concrete bind.
-func freeSoakPort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
-}
-
-// startEmbeddedSecured starts an embedded bus with the full [nats.security] least-privilege tier
-// (networked bind + server TLS + per-role nkeys), so the soak exercises the real secured server:
-// role permissions are checked on every message, and the options set can be rebuilt for rotation.
-// It returns the ether and the matching Config, which the caller also puts on the manifest so the
-// lord injects the thrall identity into thralls.
-func startEmbeddedSecured(t *testing.T) (*ether.Ether, ether.Config) {
-	t.Helper()
-	certFile, keyFile, caFile, lordSeed, thrallSeed, operatorSeed := natstest.RoleFiles(t)
-	cfg := ether.Config{
-		Mode:     "embedded",
-		StoreDir: t.TempDir(),
-		Security: &ether.Security{
-			Listen:  fmt.Sprintf("127.0.0.1:%d", freeSoakPort(t)),
-			TLSCert: certFile, TLSKey: keyFile, CA: caFile,
-			LordNkey: lordSeed, ThrallNkey: thrallSeed, OperatorNkey: operatorSeed,
-		},
-	}
-	eth, err := ether.Start(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("secured embedded ether: %v", err)
-	}
-	t.Cleanup(eth.Stop)
-	return eth, cfg
-}
-
 // soakBus starts the loopback or the secured embedded bus per cfg, returning the ether and the
 // [nats] config to place on the manifest (a zero Config for loopback, the security block when
 // secured). The load generator drives the bus over the lord's own connection either way.
 func soakBus(t *testing.T, cfg soakConfig) (*ether.Ether, ether.Config) {
 	if cfg.secured {
-		return startEmbeddedSecured(t)
+		eth, busCfg, _ := startEmbeddedSecured(t, tierLeastPrivilege)
+		return eth, busCfg
 	}
 	return startEmbedded(t), ether.Config{}
 }
