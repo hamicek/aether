@@ -82,8 +82,8 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 		},
 		natsURL:      l.ether.URL(),
 		app:          l.manifest.App,
-		caPath:       l.manifest.Nats.TLS.CA,
-		nkeySeed:     l.manifest.Nats.Auth.NkeySeed,
+		caPath:       l.thrallCA,
+		nkeySeed:     l.thrallNkeySeed,
 		hbIntervalMs: int(l.hbCheckEvery.Milliseconds()), // clamped interval the reaper uses
 		lordKey:      l.manifest.App,
 		lordEpoch:    l.lordEpoch, // same lord-liveness fencing as static children
