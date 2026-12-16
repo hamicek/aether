@@ -9,8 +9,9 @@ import type { NatsConnection, Subscription } from "nats";
 import { decode, encode, ErrorType, type Envelope, type HeartbeatMetrics, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv } from "./connection";
-import { useConnection, call, cast, castConfirmed, startChild, stopChild, orNewTrace } from "./client";
+import { useConnection, ctxCall, cast, castConfirmed, startChild, stopChild, orNewTrace } from "./client";
 import { newLogger, type Logger } from "./log";
+import { setMessageDeadline } from "./deadline";
 import { appendEvent } from "./rebuild";
 import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
@@ -159,6 +160,7 @@ export function createMachine<D>(
   ): Promise<void> => {
     ctx.trace = orNewTrace(ev.kind === "timeout" ? undefined : req?.trace);
     ctx.msgId = req?.id ?? "";
+    setMessageDeadline(ctx, ev.kind === "call" ? req?.deadline : undefined); // nobody waits for a cast or a timeout
     log.debug("fsm event", { state: current, op: ev.op, kind: ev.kind, trace: ctx.trace });
 
     if (ev.kind === "call" && ev.op === FSM_STATE_OP) {
@@ -261,7 +263,7 @@ export async function startFSM<D>(def: FSMDef<D>): Promise<void> {
     trace: "",
     msgId: "",
     singletonEpoch: fenceConfigFromEnv()?.epoch ?? 0,
-    call: (target, op, payload = {}, opts = {}) => call(target, op, payload, { ...opts, trace: opts.trace || ctx.trace }),
+    call: (target, op, payload = {}, opts = {}) => ctxCall(ctx, target, op, payload, opts),
     cast: (target, op, payload = {}, opts = {}) => cast(target, op, payload, { ...opts, trace: ctx.trace }),
     castConfirmed: (target, op, payload = {}, opts = {}) => castConfirmed(target, op, payload, { ...opts, trace: ctx.trace }),
     append: (event, opts) => appendEvent(nc, env.app, name, event, opts),

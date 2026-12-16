@@ -2,13 +2,13 @@ import { ErrorCode, type NatsConnection, type NatsError, type Subscription } fro
 import { decode, encode, ErrorType, type Envelope, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv, type Env } from "./connection";
-import { useConnection, startChild, stopChild, call, cast, castConfirmed, orNewTrace, type SpawnSpec, type CallOpts, type CastOpts, type CastConfirmedOpts } from "./client";
+import { useConnection, startChild, stopChild, ctxCall, cast, castConfirmed, orNewTrace, type SpawnSpec, type CallOpts, type CastOpts, type CastConfirmedOpts } from "./client";
 import { newLogger, type Logger } from "./log";
 import { appendEvent, type AppendOpts } from "./rebuild";
 import { heartbeatIntervalMs } from "./heartbeat";
 import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
 import { DedupCache, dedupKey } from "./dedup";
-import { deadlineSkewMs, expiredReply, expiresInMs, overdueMs } from "./deadline";
+import { deadlineSkewMs, expiredReply, expiresInMs, overdueMs, setMessageDeadline } from "./deadline";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
 import { readDurableCasts } from "./durable";
 
@@ -284,7 +284,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       trace,
       msgId,
       singletonEpoch,
-      call: (target, op, payload = {}, opts = {}) => call(target, op, payload, { ...opts, trace: opts.trace || c.trace }),
+      call: (target, op, payload = {}, opts = {}) => ctxCall(c, target, op, payload, opts),
       cast: (target, op, payload = {}, opts = {}) => cast(target, op, payload, { ...opts, trace: c.trace }),
       castConfirmed: (target, op, payload = {}, opts = {}) => castConfirmed(target, op, payload, { ...opts, trace: c.trace }),
       append: (event, opts) => appendEvent(nc, env.app, name, event, opts),
@@ -407,6 +407,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       mailbox.started();
       ctx.trace = orNewTrace(e.trace);
       ctx.msgId = e.id ?? "";
+      setMessageDeadline(ctx, e.deadline);
       log.debug("handling call", { op: e.op, trace: ctx.trace });
       try {
         const handler = def.handleCall?.[e.op ?? ""];
@@ -456,6 +457,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       const send = replier(e, respond);
       const served = calls.submit(e, slot, send, async () => {
         const reqCtx = newCtx(orNewTrace(e.trace), e.id ?? "");
+        setMessageDeadline(reqCtx, e.deadline);
         log.debug("handling call", { op: e.op, trace: reqCtx.trace });
         const handler = def.handleCall?.[e.op ?? ""];
         if (!handler) {
@@ -486,6 +488,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       mailbox.started();
       ctx.trace = orNewTrace(e.trace);
       ctx.msgId = e.id ?? "";
+      setMessageDeadline(ctx, undefined); // nobody waits for a cast
       log.debug("handling cast", { op: e.op, trace: ctx.trace });
       try {
         const handler = def.handleCast?.[e.op ?? ""];
