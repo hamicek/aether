@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/bits"
 	"os"
@@ -42,7 +43,7 @@ const (
 func parseProcPIDStat(data []byte) (procPIDStat, error) {
 	end := bytes.LastIndexByte(data, ')')
 	if end < 0 {
-		return procPIDStat{}, fmt.Errorf("no closing parenthesis after the command name")
+		return procPIDStat{}, errors.New("no closing parenthesis after the command name")
 	}
 	fields := strings.Fields(string(data[end+1:]))
 	if want := statFieldRSS - statFieldState + 1; len(fields) < want {
