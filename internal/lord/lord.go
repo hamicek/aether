@@ -219,7 +219,7 @@ func New(m *Manifest, eth *ether.Ether) (*Lord, error) {
 			l.children = append(l.children, &child{
 				spec: ThrallSpec{
 					Name:    espec.Name,
-					Cmd:     fmt.Sprintf("%q _edge", exe),
+					Exec:    []string{exe, "_edge"},
 					Restart: "permanent",
 					Scope:   "singleton",
 				},

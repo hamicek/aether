@@ -1,9 +1,11 @@
 package lord
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -117,12 +119,20 @@ type EdgeRoute struct {
 
 // ThrallSpec = a single child in the manifest.
 type ThrallSpec struct {
-	Name     string `toml:"name"`
-	Cmd      string `toml:"cmd"`
-	Restart  string `toml:"restart"`  // permanent | transient | temporary
-	Scope    string `toml:"scope"`    // local | singleton
-	Replicas int    `toml:"replicas"` // >1 -> queue group (a pool of workers)
-	Durable  bool   `toml:"durable"`  // true -> casts go through JetStream (survive a crash)
+	Name string `toml:"name"`
+	// Cmd is a shell command line: the lord runs it as `sh -c '<cmd>'`, so it may use environment
+	// variables, quoting and the rest of shell syntax. Exclusive with Exec.
+	Cmd string `toml:"cmd"`
+	// Exec is the thrall's argv - the program and its arguments, run directly without a shell, so
+	// they reach the program exactly as written (spaces, quotes and `$` included). For a host with no
+	// shell, or a thrall that must not depend on one. Exclusive with Cmd. The program is resolved like
+	// exec.LookPath does: an absolute path, a path relative to the lord's working directory, or a name
+	// on the lord's PATH.
+	Exec     []string `toml:"exec"`
+	Restart  string   `toml:"restart"`  // permanent | transient | temporary
+	Scope    string   `toml:"scope"`    // local | singleton
+	Replicas int      `toml:"replicas"` // >1 -> queue group (a pool of workers)
+	Durable  bool     `toml:"durable"`  // true -> casts go through JetStream (survive a crash)
 
 	// EventLog opts the thrall into an event-sourcing log: a separate RETENTION stream the
 	// thrall appends events to and replays in init to rebuild state. Independent of Durable.
@@ -313,6 +323,17 @@ func (m *Manifest) validate() error {
 		}
 		seen[t.Name] = "thrall"
 
+		if err := validateStart(t.Cmd, t.Exec); err != nil {
+			return fmt.Errorf("thrall %q: %w", t.Name, err)
+		}
+		// A program that is not there would only show up as a restart loop of failed starts, so the
+		// load rejects it where the operator wrote it.
+		if len(t.Exec) > 0 {
+			if _, err := exec.LookPath(t.Exec[0]); err != nil {
+				return fmt.Errorf("thrall %q: exec: %w", t.Name, err)
+			}
+		}
+
 		// event_log_use declares intent so a retention bound on a rebuild log is a config error,
 		// not a silent-corruption warning nobody reads.
 		switch t.EventLogUse {
@@ -374,6 +395,22 @@ func (m *Manifest) validate() error {
 				return fmt.Errorf("edge.http %q: route %q: kind must be call or cast, got %q", e.Name, key, r.Kind)
 			}
 		}
+	}
+	return nil
+}
+
+// validateStart checks how a thrall is started: by exactly one of a shell command (cmd) and an argv
+// (exec), and an argv that names its program. The same rule guards a manifest thrall and a child
+// spawned at runtime. It does not look the program up: a manifest is checked against the node at
+// load, a runtime child when its process starts.
+func validateStart(cmd string, argv []string) error {
+	switch {
+	case cmd != "" && len(argv) > 0:
+		return errors.New("cmd and exec are mutually exclusive")
+	case cmd == "" && len(argv) == 0:
+		return errors.New("cmd or exec is required")
+	case len(argv) > 0 && argv[0] == "":
+		return errors.New("exec must start with a program")
 	}
 	return nil
 }
