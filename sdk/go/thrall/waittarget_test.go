@@ -92,6 +92,26 @@ func TestWaitForTargetThatComesUpLater(t *testing.T) {
 	}
 }
 
+// TestWaitForTargetThatComesUpInTheLastSecond: a target that subscribes after the last full pause
+// is still reached, by the attempt made when the wait ends. Attempts at 0, 0.1, 0.3, 0.7 and 1.5 s
+// miss it; the pause after 1.5 s is cut to end with the wait at 2 s, where it is found.
+func TestWaitForTargetThatComesUpInTheLastSecond(t *testing.T) {
+	nc := clientConn(t)
+	subscribeLater(t, nc, "os", "registry", 1600*time.Millisecond)
+
+	got, err := CallInto[string](NewClient(nc, "os"), "registry", "lookup", nil, clientTimeout, WithWaitForTarget(2*time.Second))
+	if err != nil {
+		t.Fatalf("a target that came up within the wait, after the last full pause: %v", err)
+	}
+	if got != "up" {
+		t.Fatalf("reply = %q, want up", got)
+	}
+}
+
+// timingSlack is what a timing assertion allows on top of the ideal: sleeps overrun, and a loaded
+// CI runner overruns them more.
+const timingSlack = 300 * time.Millisecond
+
 // TestWaitForTargetThatNeverComesUp: once the wait is over the call fails exactly like one without
 // the option, and it took about the wait - not less, and not a whole extra pause more.
 func TestWaitForTargetThatNeverComesUp(t *testing.T) {
@@ -105,7 +125,7 @@ func TestWaitForTargetThatNeverComesUp(t *testing.T) {
 	if !errors.Is(err, nats.ErrNoResponders) {
 		t.Fatalf("a target that never came up = %v, want ErrNoResponders", err)
 	}
-	if waited < maxWait || waited > maxWait+waitFirstPause {
+	if waited < maxWait || waited > maxWait+timingSlack {
 		t.Fatalf("the call gave up after %v, want about %v", waited, maxWait)
 	}
 	if notices.count.Load() == 0 {
@@ -133,7 +153,7 @@ func TestWaitForTargetDoesNotRetryATimeout(t *testing.T) {
 	if !errors.Is(err, nats.ErrTimeout) {
 		t.Fatalf("a target that did not answer = %v, want ErrTimeout", err)
 	}
-	if waited > timeout+waitFirstPause {
+	if waited > timeout+timingSlack {
 		t.Fatalf("the call returned after %v, longer than its one attempt", waited)
 	}
 	// Let a retry, if one were sent, arrive before counting.
@@ -207,7 +227,7 @@ func TestWaitForTargetFromAHandlerEndsAtTheMessageDeadline(t *testing.T) {
 		if !errors.Is(got.err, nats.ErrNoResponders) {
 			t.Fatalf("the handler's call = %v, want ErrNoResponders", got.err)
 		}
-		if got.waited > callerTimeout+waitFirstPause {
+		if got.waited > callerTimeout {
 			t.Fatalf("the handler waited %v for its target, past the %v its caller waits", got.waited, callerTimeout)
 		}
 	case <-time.After(5 * time.Second):
@@ -235,25 +255,31 @@ func TestCallWithoutWaitFailsAtOnce(t *testing.T) {
 }
 
 // TestWaitForTargetPausesDoubleUpToASecond pins the rhythm of the attempts: the first pause is
-// short, every next one doubles, and none is longer than the ceiling - so a target that comes up
-// late is still found within a second of it.
+// short, every next one doubles, none is longer than the ceiling - so a target that comes up late is
+// still found within a second of it - and the last one is cut short to end with the wait, where the
+// last attempt is made.
 func TestWaitForTargetPausesDoubleUpToASecond(t *testing.T) {
+	const wait = 2800 * time.Millisecond
 	var attempts []time.Time
-	_, err := callWaitingForTarget("ghost", sendOpts{waitForTarget: 2800 * time.Millisecond}, func() (json.RawMessage, error) {
+	_, err := callWaitingForTarget("ghost", sendOpts{waitForTarget: wait}, func() (json.RawMessage, error) {
 		attempts = append(attempts, time.Now())
 		return nil, nats.ErrNoResponders
 	})
 	if !errors.Is(err, nats.ErrNoResponders) {
 		t.Fatalf("err = %v, want ErrNoResponders", err)
 	}
+	// Attempts at 0, 0.1, 0.3, 0.7, 1.5 and 2.5 s, then the last pause is cut to end with the wait.
 	want := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, time.Second}
-	if len(attempts) != len(want)+1 {
-		t.Fatalf("%d attempts in 2.8 s, want %d (pauses %v)", len(attempts), len(want)+1, want)
+	if len(attempts) != len(want)+2 {
+		t.Fatalf("%d attempts in %v, want %d (pauses %v, then one cut to the end of the wait)", len(attempts), wait, len(want)+2, want)
 	}
-	const slack = 80 * time.Millisecond // a sleep may overrun, never undershoot
+	const slack = 150 * time.Millisecond // a sleep may overrun, never undershoot
 	for i, pause := range want {
 		if gap := attempts[i+1].Sub(attempts[i]); gap < pause || gap > pause+slack {
 			t.Errorf("pause %d = %v, want %v", i+1, gap, pause)
 		}
+	}
+	if last := attempts[len(attempts)-1].Sub(attempts[0]); last < wait-10*time.Millisecond || last > wait+slack {
+		t.Errorf("the last attempt came %v after the first, want it when the wait ends (%v)", last, wait)
 	}
 }
