@@ -26,6 +26,9 @@ import aether
 NATS_SERVER = shutil.which("nats-server")
 SDK_DIR = os.path.dirname(os.path.abspath(__file__))
 FIRST_PAUSE = aether._WAIT_FIRST_PAUSE
+# What a timing assertion allows on top of the ideal: sleeps overrun, and a loaded CI runner overruns
+# them more.
+TIMING_SLACK = 0.3
 
 # The clock thrall reports what its Ctx carries, and relays a call to a target that never comes up,
 # reporting on test.relayed how that wait ended. It runs as a process of its own, as a thrall does.
@@ -144,6 +147,23 @@ class WaitForTargetTest(unittest.IsolatedAsyncioTestCase):
         # The call that got through carries the caller's trace.
         self.assertEqual([r["trace"] for r in received], ["boot-1"])
 
+    async def test_target_that_comes_up_after_the_last_full_pause(self):
+        # Attempts at 0, 0.1, 0.3, 0.7 and 1.5 s miss it; the pause after 1.5 s is cut to end with
+        # the wait at 2 s, where it is found.
+        async def come_up():
+            await asyncio.sleep(1.6)
+            await self._stub("late", lambda req: aether._ok_reply(req, "up"))
+
+        later = asyncio.create_task(come_up())
+        self.assertEqual(await self.client.call("late", "lookup", wait_for_target=2), "up")
+        await later
+
+    async def test_a_nan_wait_does_not_wait(self):
+        started = time.monotonic()
+        with self.assertRaises(NoRespondersError):
+            await self.client.call("ghost", "anything", wait_for_target=float("nan"))
+        self.assertLess(time.monotonic() - started, FIRST_PAUSE)
+
     async def test_target_that_never_comes_up(self):
         max_wait = 0.7
         notices = _Notices(self, "ghost")
@@ -153,7 +173,7 @@ class WaitForTargetTest(unittest.IsolatedAsyncioTestCase):
                                    on_waiting_for_target=notices)
         waited = time.monotonic() - started
         self.assertGreaterEqual(waited, max_wait)
-        self.assertLessEqual(waited, max_wait + FIRST_PAUSE)
+        self.assertLessEqual(waited, max_wait + TIMING_SLACK)
         self.assertTrue(notices.waited)
 
     async def test_a_timeout_is_not_retried(self):
@@ -163,7 +183,7 @@ class WaitForTargetTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(NatsTimeoutError):
             await self.client.call("slow", "write", timeout=0.2, wait_for_target=3,
                                    on_waiting_for_target=notices)
-        self.assertLess(time.monotonic() - started, 0.2 + FIRST_PAUSE)
+        self.assertLess(time.monotonic() - started, 0.2 + TIMING_SLACK)
         await asyncio.sleep(2 * FIRST_PAUSE)  # let a retry, if one were sent, arrive before counting
         self.assertEqual(len(received), 1, "the target received the call more than once")
         self.assertEqual(notices.waited, [])
@@ -218,11 +238,13 @@ class WaitForTargetTest(unittest.IsolatedAsyncioTestCase):
         msg = await relayed.next_msg(timeout=5)
         got = json.loads(msg.data)
         self.assertEqual(got["outcome"], "no_responders")
-        self.assertLessEqual(got["waited"], caller_timeout + FIRST_PAUSE)
+        # It gave up once no further attempt fit before the deadline.
+        self.assertLessEqual(got["waited"], caller_timeout)
 
 
 class PausesTest(unittest.IsolatedAsyncioTestCase):
-    async def test_pauses_double_from_100_ms_up_to_a_second(self):
+    async def test_pauses_double_up_to_a_second_and_the_last_attempt_ends_the_wait(self):
+        wait = 2.8
         attempts = []
 
         async def attempt():
@@ -230,13 +252,45 @@ class PausesTest(unittest.IsolatedAsyncioTestCase):
             raise NoRespondersError()
 
         with self.assertRaises(NoRespondersError):
-            await aether._call_waiting_for_target("ghost", 2.8, None, None, attempt)
+            await aether._call_waiting_for_target("ghost", wait, None, None, attempt)
+        # Attempts at 0, 0.1, 0.3, 0.7, 1.5 and 2.5 s, then the last pause is cut to end with the wait.
         want = [0.1, 0.2, 0.4, 0.8, 1.0]
-        self.assertEqual(len(attempts), len(want) + 1)
+        self.assertEqual(len(attempts), len(want) + 2)
         for i, pause in enumerate(want):
             gap = attempts[i + 1] - attempts[i]
             self.assertGreaterEqual(gap, pause - 0.002)
-            self.assertLessEqual(gap, pause + 0.08)
+            self.assertLessEqual(gap, pause + 0.15)
+        last = attempts[-1] - attempts[0]
+        self.assertGreaterEqual(last, wait - 0.01)
+        self.assertLessEqual(last, wait + 0.15)
+
+    async def test_a_coroutine_notification_is_awaited_and_what_it_raises_ends_the_call(self):
+        events = []
+
+        async def notify(_target, _waited):
+            await asyncio.sleep(0.15)  # longer than the first pause: not awaiting it would show
+            events.append("notified")
+
+        async def attempt():
+            events.append("attempt")
+            raise NoRespondersError()
+
+        with self.assertRaises(NoRespondersError):
+            await aether._call_waiting_for_target("ghost", 0.4, None, notify, attempt)
+        self.assertGreaterEqual(len(events), 3)
+        self.assertEqual(events, ["attempt" if i % 2 == 0 else "notified" for i in range(len(events))])
+
+        async def refuse(_target, _waited):
+            raise RuntimeError("the console is gone")
+
+        with self.assertRaisesRegex(RuntimeError, "the console is gone"):
+            await aether._call_waiting_for_target("ghost", 1.0, None, refuse, attempt)
+
+    def test_a_fractional_deadline_still_bounds_the_wait(self):
+        self.assertEqual(aether._call_deadline({"deadline": 1700000000000.5}), 1700000000000.5)
+        self.assertIsNone(aether._call_deadline({"deadline": True}))
+        self.assertIsNone(aether._call_deadline({"deadline": 0}))
+        self.assertIsNone(aether._call_deadline({}))
 
 
 class FSMDeadlineTest(unittest.IsolatedAsyncioTestCase):

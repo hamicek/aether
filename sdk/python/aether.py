@@ -490,11 +490,14 @@ def _deadline_after(now_ms: int, timeout: float) -> Optional[int]:
     return now_ms + int(round(timeout * 1000)) if timeout > 0 else None
 
 
-def _call_deadline(e: dict) -> Optional[int]:
+def _call_deadline(e: dict) -> Optional[float]:
     """The instant (Unix ms) the caller of a call stops waiting, as a handler's Ctx carries it: the
-    envelope's deadline, or None for a call without one (an older caller)."""
+    envelope's deadline, or None for a call without one (an older caller). Any positive number is
+    taken, as the TS and Go SDKs take it: an older TS caller could stamp a fractional deadline."""
     deadline = e.get("deadline")
-    return deadline if isinstance(deadline, int) and deadline > 0 else None
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+        return None
+    return deadline if deadline > 0 else None
 
 
 # Waiting for the target of a call to come up (Client.call(wait_for_target=...)). A lord starts its
@@ -508,30 +511,41 @@ _WAIT_FIRST_PAUSE = 0.1
 _WAIT_MAX_PAUSE = 1.0
 
 
-async def _call_waiting_for_target(target: str, wait: float, not_after_ms: Optional[int],
+async def _call_waiting_for_target(target: str, wait: float, not_after_ms: Optional[float],
                                    notify: Optional[Callable[[str, float], Any]],
                                    attempt: Callable[[], Awaitable[Any]]) -> Any:
-    """Run attempt until it does not fail for want of a target, or until the wait is over: `wait`
-    seconds from now, or the deadline of the message a handler is handling (not_after_ms),
-    whichever comes first. No attempt starts after that; the last NoRespondersError is raised
-    unchanged, as a call without the wait would have raised it."""
+    """Run attempt until it does not fail for want of a target, or until the wait is over. The wait
+    ends `wait` seconds from now, and the last attempt is made at that instant. From a handler it may
+    end earlier, at the deadline of the message being handled (not_after_ms); no attempt is made at
+    that instant, since the caller of the handler has given up by then, so the call gives up as soon
+    as the next attempt would not start before it. The last NoRespondersError is raised unchanged,
+    as a call without the wait would have raised it. notify is awaited before each pause (it may be
+    a coroutine function); what it raises ends the call."""
     start = time.monotonic()
     until = start + wait
+    attempt_at_end = True
     if not_after_ms is not None:
-        until = min(until, start + (not_after_ms / 1000 - time.time()))
+        handler_until = start + (not_after_ms / 1000 - time.time())
+        if handler_until < until:
+            until, attempt_at_end = handler_until, False
     pause = _WAIT_FIRST_PAUSE
+    final = False
     while True:
         try:
             return await attempt()
         except NoRespondersError:
+            if final:
+                raise
             left = until - time.monotonic()
             if left <= 0:
                 raise
+            if left <= pause:
+                if not attempt_at_end:
+                    raise  # the next attempt would not start before the handler's caller gives up
+                final = True  # the pause ends with the wait, and so does the attempt after it
             if notify is not None:
                 await _maybe(notify(target, time.monotonic() - start))
             await asyncio.sleep(min(pause, left))
-            if time.monotonic() >= until:
-                raise
             pause = min(2 * pause, _WAIT_MAX_PAUSE)
 
 
@@ -1802,19 +1816,22 @@ class Client:
 
         wait_for_target: how many seconds to wait for the target to come up on the bus. While the
         call fails because nobody is subscribed to the target (NoRespondersError), it is sent again
-        after a pause (0.1 s, doubling up to 1 s); once the wait is over it raises that error, as a
+        after a pause (0.1 s, doubling up to 1 s, the last one cut short so that the last attempt is
+        made when the wait ends); if that attempt finds no target either, it raises that error, as a
         call without it would have at once. Nothing else is retried - a timeout, an error reply
         from the target (a refusal, overloaded) or any other failure is raised as it happens - so a
         message the target has received is never sent again. Every attempt is a fresh call with
-        `timeout`; the wait is on top of it. None or 0 = no wait. From a handler (Ctx.call) the
-        wait also ends at the deadline of the message being handled; mind that the handler waits
-        inside the thrall's mailbox, which handles no other message meanwhile. Across a leaf node
+        `timeout`; the wait is on top of it. None, 0 (or NaN) = no wait. From a handler (Ctx.call)
+        the wait also ends at the deadline of the message being handled, when it comes first: the
+        call gives up as soon as no further attempt fits before it. Mind that the handler waits
+        inside the thrall's mailbox, which handles no other message meanwhile, and a drain waits
+        for it too. Across a leaf node
         and a hub a missing target may surface as a timeout rather than as no responders; such a
         call is then not retried (the safe direction).
 
         on_waiting_for_target(target, waited_seconds) is called (and awaited, if it is a coroutine
         function) each time such a call found no target and is about to pause - for an edge that
-        wants to tell its user the system is still coming up."""
+        wants to tell its user the system is still coming up. What it raises ends the call."""
         return await self._call(target, op, payload, timeout, idempotency_key, app, trace,
                                 wait_for_target, on_waiting_for_target, None)
 
@@ -1822,7 +1839,7 @@ class Client:
                     idempotency_key: str | None, app: str | None, trace: str | None,
                     wait_for_target: float | None,
                     on_waiting_for_target: Optional[Callable[[str, float], Any]],
-                    not_after_ms: Optional[int]) -> Any:
+                    not_after_ms: Optional[float]) -> Any:
         """call, with the wait for the target also ending at not_after_ms: the deadline of the
         message a handler is handling (Ctx.call)."""
         subject = _sub_call(app or self.app, target)
@@ -1844,7 +1861,7 @@ class Client:
                 raise CallError(reply.get("error"))
             return reply.get("payload")
 
-        if not wait_for_target or wait_for_target <= 0:
+        if wait_for_target is None or not wait_for_target > 0:  # NaN compares false: no wait
             return await attempt()
         return await _call_waiting_for_target(target, wait_for_target, not_after_ms,
                                               on_waiting_for_target, attempt)
@@ -1899,7 +1916,7 @@ class Ctx:
     # it: the deadline of a call, None for anything else (a cast, a timer, an event). The SDK sets
     # it before each handler runs, so it never outlives its message. It bounds how long ctx.call
     # may wait for a target to come up (wait_for_target). Mirrors the Go SDK's unexported field.
-    _deadline: Optional[int] = field(default=None, repr=False)
+    _deadline: Optional[float] = field(default=None, repr=False)
 
     def _client(self) -> Client:
         """This thrall's view of the ether: its connection and app, carrying the trace of the
