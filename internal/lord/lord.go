@@ -161,9 +161,7 @@ func New(m *Manifest, eth *ether.Ether) (*Lord, error) {
 		misses = 3
 	}
 	hbInterval := time.Duration(intervalMs) * time.Millisecond
-	// Every child the lord spawns runs as the thrall role (manifest thralls, built-in edges and
-	// children started at runtime); in the least-privilege tier this is the thrall identity, never
-	// the lord's.
+	// Resolved once for every child the lord spawns; see thrallCA for why.
 	thrallCA, thrallNkeySeed := m.Nats.ClientCredentials(ether.RoleThrall)
 	l := &Lord{
 		manifest:           m,

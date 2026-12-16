@@ -52,7 +52,9 @@ func TestLordInjectsSecurityCredentials(t *testing.T) {
 }
 
 // TestLordInjectsThrallRole proves that in the least-privilege tier the lord injects the THRALL
-// seed into a thrall - never the lord identity - so a thrall runs with thrall-scoped permissions.
+// seed - never the lord identity - into a thrall and into a built-in edge, which runs as a thrall
+// too, so both run with thrall-scoped permissions. The lord is only built, not started: an edge
+// is spawned as the running binary's _edge subcommand, which in a test is the test binary.
 func TestLordInjectsThrallRole(t *testing.T) {
 	eth := startEmbedded(t)
 	m := &Manifest{
@@ -63,22 +65,26 @@ func TestLordInjectsThrallRole(t *testing.T) {
 			LordNkey: "lord.nk", ThrallNkey: "thrall.nk", OperatorNkey: "operator.nk",
 		}},
 		Thralls: []ThrallSpec{{Name: "worker", Cmd: "true", Restart: "permanent", Scope: "local"}},
+		Edge: Edge{HTTP: []EdgeHTTPSpec{{Name: "api", Addr: "127.0.0.1:0", Routes: map[string]EdgeRoute{
+			"GET /value": {Thrall: "worker", Op: "value", Kind: "call"},
+		}}}},
 	}
 	l, err := New(m, eth)
 	if err != nil {
 		t.Fatalf("lord.New: %v", err)
 	}
-	var c *child
+	byName := map[string]*child{}
 	for _, ch := range l.children {
-		if ch.spec.Name == "worker" {
-			c = ch
+		byName[ch.spec.Name] = ch
+	}
+	for _, name := range []string{"worker", "api"} {
+		c := byName[name]
+		if c == nil {
+			t.Fatalf("%s child not found", name)
 		}
-	}
-	if c == nil {
-		t.Fatalf("worker child not found")
-	}
-	if c.nkeySeed != "thrall.nk" {
-		t.Fatalf("thrall got seed %q, want thrall.nk (never lord.nk)", c.nkeySeed)
+		if c.caPath != "ca.pem" || c.nkeySeed != "thrall.nk" {
+			t.Fatalf("%s got credentials (%q, %q), want (ca.pem, thrall.nk), never lord.nk", name, c.caPath, c.nkeySeed)
+		}
 	}
 }
 
@@ -89,6 +95,14 @@ func TestLordInjectsThrallRole(t *testing.T) {
 // itself is unsecured: only the manifest's [nats] block decides what the lord injects, and this
 // keeps the test about injection (TestDynamicChildJoinsSecuredBus covers a real secured server).
 func TestLordInjectsThrallCredentialsIntoRuntimeChild(t *testing.T) {
+	// A child inherits the lord's own environment, and the lord adds only the credentials it has.
+	// Clear any the developer's shell carries, or the unsecured case would record them.
+	for _, key := range []string{"AETHER_NATS_CA", "AETHER_NATS_NKEY_SEED"} {
+		t.Setenv(key, "") // restores the original value when the test ends
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatalf("unset %s: %v", key, err)
+		}
+	}
 	cases := []struct {
 		name     string
 		nats     ether.Config
