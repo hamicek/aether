@@ -82,13 +82,13 @@ func TestLordInjectsThrallRole(t *testing.T) {
 	}
 }
 
-// TestRuntimeChildGetsManifestThrallCredentials proves a child started at runtime (StartChild)
+// TestLordInjectsThrallCredentialsIntoRuntimeChild proves a child started at runtime (StartChild)
 // receives exactly the bus credentials a manifest thrall does, however the bus is secured. Both
 // children are shell commands that record the CA and seed paths found in their environment, so
 // the test checks what the spawned process actually got, not just the lord's bookkeeping. The bus
 // itself is unsecured: only the manifest's [nats] block decides what the lord injects, and this
 // keeps the test about injection (TestDynamicChildJoinsSecuredBus covers a real secured server).
-func TestRuntimeChildGetsManifestThrallCredentials(t *testing.T) {
+func TestLordInjectsThrallCredentialsIntoRuntimeChild(t *testing.T) {
 	cases := []struct {
 		name     string
 		nats     ether.Config
