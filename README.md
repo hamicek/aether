@@ -187,9 +187,12 @@ replaced by `?`, so a thrall cannot send escape sequences or forged rows to the 
 The reply payload of `call` and `describe --json` are machine output for tools like `jq` and are
 printed as they are.
 
-`aether call --wait <duration>` waits for a thrall that is not up yet - right after `aether up`,
-say - and says once on stderr that it is waiting; only "no responders" is retried (see
-[Calling a thrall](#calling-a-thrall-the-client)).
+`aether call --wait <duration>` waits for a thrall that is not up yet - while the lord is still
+starting it, say - and says once on stderr that it is waiting; only "no responders" is retried (see
+[Calling a thrall](#calling-a-thrall-the-client)). It waits for the thrall, not for the bus: the bus
+must already be reachable. In embedded mode that means `aether up` has started it and written
+`.aether-endpoint`, so a script that runs `aether up &` and calls at once has to wait for that file
+first; a stale `.aether-endpoint` left by an `aether up` that was killed points to a bus that is gone.
 
 ## A thrall in TS (example)
 
