@@ -30,8 +30,9 @@ FIRST_PAUSE = aether._WAIT_FIRST_PAUSE
 # them more.
 TIMING_SLACK = 0.3
 
-# The clock thrall reports what its Ctx carries, and relays a call to a target that never comes up,
-# reporting on test.relayed how that wait ended. It runs as a process of its own, as a thrall does.
+# The clock thrall reports what its Ctx carries, relays a call to a target that never comes up,
+# reporting on test.relayed how that wait ended, and fetches from the target named in the payload,
+# waiting for it. It runs as a process of its own, as a thrall does.
 # CONCURRENCY in its environment makes it a concurrent (web-style) thrall, with a Ctx per request.
 CLOCK_THRALL = """
 import json, os, time
@@ -51,6 +52,9 @@ async def relay(_p, s, ctx):
                            "waited": time.monotonic() - started}).encode())
     return outcome, s
 
+async def fetch(p, s, ctx):
+    return await ctx.call(p["target"], "lookup", wait_for_target=60), s
+
 aether.run(aether.ThrallDef(
     name=os.environ["AETHER_NAME"],
     init=lambda ctx: -1,
@@ -58,6 +62,7 @@ aether.run(aether.ThrallDef(
         "deadline": lambda _p, s, ctx: (ctx._deadline or 0, s),
         "cast_deadline": lambda _p, s, ctx: (s, s),
         "relay": relay,
+        "fetch": fetch,
     },
     handle_cast={"observe": lambda _p, _s, ctx: ctx._deadline or 0},
     _concurrency=int(os.environ.get("CONCURRENCY", "1")),
@@ -240,6 +245,23 @@ class WaitForTargetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(got["outcome"], "no_responders")
         # It gave up once no further attempt fit before the deadline.
         self.assertLessEqual(got["waited"], caller_timeout)
+
+    async def test_a_wait_from_a_handler_reaches_a_target_before_the_message_deadline(self):
+        # The deadline of the message being handled bounds the wait, it does not cancel it.
+        await self._start_clock("fetcher")
+
+        async def come_up():
+            await asyncio.sleep(0.3)
+            return await self._stub("booting", lambda req: aether._ok_reply(req, "up"))
+
+        later = asyncio.create_task(come_up())
+        try:
+            # The fetcher's caller waits 2 s: ample for the target that comes up after 300 ms.
+            got = await self.client.call("fetcher", "fetch", {"target": "booting"}, timeout=2)
+            self.assertEqual(got, "up")
+            self.assertEqual(len(await later), 1)
+        finally:
+            later.cancel()
 
 
 class PausesTest(unittest.IsolatedAsyncioTestCase):

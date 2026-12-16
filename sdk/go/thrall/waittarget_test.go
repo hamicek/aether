@@ -235,6 +235,34 @@ func TestWaitForTargetFromAHandlerEndsAtTheMessageDeadline(t *testing.T) {
 	}
 }
 
+// TestWaitForTargetFromAHandlerReachesATargetBeforeTheMessageDeadline: the deadline of the message
+// being handled bounds the wait, it does not cancel it. A target that comes up well before that
+// deadline is reached from the handler, as it would be from a client.
+func TestWaitForTargetFromAHandlerReachesATargetBeforeTheMessageDeadline(t *testing.T) {
+	eth := dispatchEther(t)
+	def := Def[int]{
+		Init: func(*Ctx) (int, error) { return 0, nil },
+		HandleCall: map[string]CallFn[int]{
+			"relay": func(_ json.RawMessage, s int, ctx *Ctx) (any, int, error) {
+				got, err := CallInto[string](ctx, "registry", "lookup", nil, clientTimeout, WithWaitForTarget(time.Minute))
+				return got, s, err
+			},
+		},
+	}
+	runThrall(t, eth, "os", "relay", func() error { return Start(def) })
+	seen := subscribeLater(t, eth.Conn(), "os", "registry", 300*time.Millisecond)
+
+	// The relay's caller waits 2 s: ample for the target that comes up after 300 ms.
+	got, err := CallInto[string](NewClient(eth.Conn(), "os"), "relay", "relay", nil, 2*time.Second)
+	if err != nil {
+		t.Fatalf("a handler waiting for a target that came up before its message's deadline: %v", err)
+	}
+	if got != "up" {
+		t.Fatalf("relayed reply = %q, want up", got)
+	}
+	nextRequest(t, seen)
+}
+
 // TestCallWithoutWaitFailsAtOnce: without the option a missing target is reported at once, as it
 // always was, and a notification alone does not make the call wait.
 func TestCallWithoutWaitFailsAtOnce(t *testing.T) {

@@ -707,7 +707,7 @@ func callCmd(argv []string) {
 	url := fs.String("url", "", "bus address")
 	app := fs.String("app", "", "app namespace (default from endpoint)")
 	timeout := fs.Duration("timeout", 2*time.Second, "timeout")
-	wait := fs.Duration("wait", 0, "how long to wait for the target to come up on the bus (0 = fail at once if it is not up)")
+	wait := fs.Duration("wait", 0, "how long to wait for the target to come up on the bus, which must already be reachable (0 = fail at once if the target is not up)")
 	ca, nkey := credFlags(fs)
 	_ = fs.Parse(argv)
 	rest := fs.Args()

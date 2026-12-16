@@ -188,8 +188,9 @@ test("without the option a missing target fails at once, and a notification alon
   expect(told.seen).toEqual([]);
 });
 
-// The clock thrall reports what its Ctx carries, and relays a call to a target that never comes up,
-// reporting on test.relayed how that wait ended. It runs as a process of its own, as a thrall does.
+// The clock thrall reports what its Ctx carries, relays a call to a target that never comes up,
+// reporting on test.relayed how that wait ended, and fetches from the target named in the payload,
+// waiting for it. It runs as a process of its own, as a thrall does.
 const clockThrall = `import { start } from ${JSON.stringify(sdk)};
 import { messageDeadline } from ${JSON.stringify(deadlineModule)};
 await start({
@@ -209,6 +210,7 @@ await start({
       ctx.nats.publish("test.relayed", new TextEncoder().encode(JSON.stringify({ code, waitedMs: Date.now() - started })));
       return [code, s];
     },
+    fetch: async (p, s, ctx) => [await ctx.call(p.target, "lookup", {}, { waitForTargetMs: 60000 }), s],
   },
   handleCast: { observe: (_p, _s, ctx) => messageDeadline(ctx) ?? 0 },
 });`;
@@ -253,6 +255,22 @@ test("a wait from a handler ends at the deadline of the message it handles", asy
     const got = JSON.parse(new TextDecoder().decode(msg.data)) as { code: string; waitedMs: number };
     expect(got.code).toBe(ErrorCode.NoResponders);
     expect(got.waitedMs).toBeLessThanOrEqual(callerTimeout); // it gave up once no attempt fit before the deadline
+  }
+}, 20_000);
+
+test("a wait from a handler reaches a target that comes up before the message's deadline", async () => {
+  if (!hasServer) return;
+  // The deadline of the message being handled bounds the wait, it does not cancel it.
+  const fetcher = await startClock("fetcher");
+  let target: ReturnType<typeof stub> | undefined;
+  const comesUp = setTimeout(() => (target = stub("os", "booting", ok)), 300);
+  try {
+    // The fetcher's caller waits 2 s: ample for the target that comes up after 300 ms.
+    expect(await fetcher.call<string>("fetcher", "fetch", { target: "booting" }, { timeoutMs: 2000 })).toBe("up");
+    expect(target!.received.length).toBe(1);
+  } finally {
+    clearTimeout(comesUp);
+    target?.stop();
   }
 }, 20_000);
 
