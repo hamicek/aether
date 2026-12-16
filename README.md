@@ -317,30 +317,33 @@ finishes late): pair it with an idempotency key where a duplicate write would hu
 
 **Waiting for the target.** The lord starts its thralls concurrently, so a thrall that calls
 another right after it starts may find nobody subscribed yet: the call fails at once with "no
-responders". Instead of a retry loop in every thrall, a call can be asked to wait for its target:
+responders". Instead of a retry loop in every thrall, a call can be asked to wait for its target -
+here a console (a client, outside any handler) that tells its user the system is still starting:
 
 ```go
-reg, err := thrall.CallInto[Registry](ctx, "registry", "list", nil, 2*time.Second,
+reg, err := thrall.CallInto[Registry](client, "registry", "list", nil, 2*time.Second,
     thrall.WithWaitForTarget(30*time.Second),
     thrall.OnWaitingForTarget(func(target string, waited time.Duration) { /* "still starting..." */ }))
 ```
 ```ts
-const reg = await ctx.call<Registry>("registry", "list", {}, { timeoutMs: 2000, waitForTargetMs: 30_000,
+const reg = await client.call<Registry>("registry", "list", {}, { timeoutMs: 2000, waitForTargetMs: 30_000,
   onWaitingForTarget: (target, waitedMs) => { /* "still starting..." */ } });
 ```
 ```python
-reg = await ctx.call("registry", "list", timeout=2.0, wait_for_target=30.0,
-                     on_waiting_for_target=lambda target, waited: ...)
+reg = await client.call("registry", "list", timeout=2.0, wait_for_target=30.0,
+                        on_waiting_for_target=lambda target, waited: ...)
 ```
 
 Only "no responders" is retried - it means nobody received the message, so nothing can run twice.
 A timeout, an error reply (a refusal, `overloaded`) or any other failure is returned as it
 happens, never retried. Every attempt is a fresh call with its own timeout; the wait is on top of
-it. The pause between attempts is 100 ms, doubling up to 1 s, and once the wait is over the call
-fails with the same "no responders" error as without the option. From a handler the wait also ends
-at the deadline of the message being handled. **A handler that waits blocks its thrall's mailbox**:
-the thrall handles no other message meanwhile, so keep the wait short there, or call from `init`
-or outside the handler. Across a leaf node and a hub a missing target may surface as a timeout
+it. The pause between attempts is 100 ms, doubling up to 1 s; the last one is cut short so the last
+attempt is made when the wait ends, and if that one finds no target either, the call fails with the
+same "no responders" error as without the option. The notification may be async (TS, Python); it
+is awaited, and what it throws ends the call. The same option works from a handler (`ctx`), where
+the wait also ends at the deadline of the message being handled. **A handler that waits blocks its
+thrall's mailbox**: the thrall handles no other message meanwhile, and a drain waits for it too, so
+keep the wait short there, or call from `init` or outside the handler. Across a leaf node and a hub a missing target may surface as a timeout
 rather than as "no responders"; such a call is not retried (the safe direction). A cast takes no
 such option: a publish never learns whether anybody received it. The C# client does not have it.
 

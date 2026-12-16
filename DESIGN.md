@@ -391,13 +391,18 @@ So a call can be asked to wait for its target: `WithWaitForTarget(maxWait)` /
 - **Each attempt is a whole call** with a fresh envelope (a new id and deadline, the same trace and
   idempotency key) and the call's own timeout; the wait for the target is separate and on top.
 - **The pause** starts at 100 ms and doubles up to 1 s: a target a moment from subscribing is
-  reached quickly, one that takes longer is not hammered. No attempt starts after the wait is over;
-  the call then fails with the last no responders error, so the caller's code does not change.
+  reached quickly, one that takes longer is not hammered. The last pause is cut short so that the
+  last attempt is made when the wait ends - a target that comes up in the final second is still
+  found. If that attempt finds no target either, the call fails with its no responders error, so
+  the caller's code does not change.
 - **From a handler** the wait also ends at the deadline of the message being handled (the SDK keeps
   it on the `Ctx`, internally, and clears it for a cast, a timer and an event): waiting for a target
-  after the caller of this handler has given up is pointless. The wait happens inside the thrall's
-  serialized mailbox, which **handles no other message meanwhile** - the price of waiting in a
-  handler rather than in `init` or outside it.
+  after the caller of this handler has given up is pointless, so the call gives up as soon as no
+  further attempt fits before that deadline. The wait happens inside the thrall's serialized
+  mailbox, which **handles no other message meanwhile**, and a drain waits for the handler like for
+  any other - the price of waiting in a handler rather than in `init` or outside it.
+- **The notification** (`OnWaitingForTarget` and its mirrors) runs before each pause. In TS and
+  Python it may be async and is awaited; what it throws (in Go: a panic) ends the call.
 
 Limits: across a leaf node and a hub a missing subscriber may not be reported as no responders but
 end as a timeout; such a call is then not retried, which is the safe direction. A cast cannot wait:
