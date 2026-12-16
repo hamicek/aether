@@ -82,8 +82,9 @@ The elegance is real, but it is elegance of the *mechanism*, not the *semantics*
 
 **Containerizing it.** The single-binary runtime drops cleanly into a container: build the `aether`
 binary plus the Go thrall binaries, run `aether up -f <manifest>`. Two process-model details carry
-over from above. The lord waits only on its *direct* children, but a thrall runs as `sh -c '<cmd>'`
-in its own process group (§12b, §13b), so an orphaned grandchild reparents to PID 1 - the image
+over from above. The lord waits only on its *direct* children, but a thrall runs in its own process
+group, under `sh -c '<cmd>'` unless it is given as an `exec` argv (§9, §12b, §13b), so an orphaned
+grandchild reparents to PID 1 - the image
 needs a real init (`tini`, or `docker run --init`) to reap it. And because the lord handles
 SIGINT/SIGTERM, `docker stop` triggers the same graceful drain as Ctrl-C. Distribution stays one
 lord per container/node over a shared external NATS (a lord does not spawn into other containers);
@@ -113,8 +114,9 @@ a compose example.
      +-----------+   +-----------+   +------------+
 ```
 
-The lord spawns thralls as OS processes and injects the env `AETHER_NATS_URL`, `AETHER_APP`,
-`AETHER_NAME`. Through the SDK a thrall connects, subscribes to its subjects, and starts beating a
+The lord spawns thralls as OS processes (a `cmd` through `sh -c`, an `exec` argv directly, either
+behind the deployment's `launcher` if it has one - §9) and injects the env `AETHER_NATS_URL`,
+`AETHER_APP`, `AETHER_NAME`. Through the SDK a thrall connects, subscribes to its subjects, and starts beating a
 heartbeat.
 
 **The key principle for future scaling: the SDK never talks to the lord directly - only to the ether
@@ -573,6 +575,7 @@ app = "demo"
 strategy = "one_for_one"                 # one_for_one | one_for_all | rest_for_one
 restart_intensity = { max = 3, within_ms = 5000 }
 # on_give_up = "exit"                    # continue (default) | exit - see "When the lord gives up"
+# launcher = ["/usr/local/bin/sandbox"] # in front of every process the lord starts - see "How a thrall starts"
 
 [nats]
 mode = "embedded"                        # embedded | external
@@ -594,7 +597,8 @@ mode = "embedded"                        # embedded | external
 
 [[thrall]]
 name = "counter"
-cmd  = "bun run ./counter.ts"
+cmd  = "bun run ./counter.ts"            # a shell command, run as sh -c '<cmd>' ...
+# exec = ["bun", "run", "./counter.ts"]  # ... or an argv run directly, no shell (exactly one of the two)
 restart = "permanent"                    # permanent | transient | temporary
 scope   = "local"                        # local | singleton  (see §12)
 
@@ -617,6 +621,21 @@ durable = true                           # casts captured in a JetStream stream 
 # mailbox_max_bytes = 67108864           # bytes those messages may add up to (64 MiB)
 # max_deliver       = 5                  # handler starts a durable cast gets before it is given up as poison
 ```
+
+**How a thrall starts.** `cmd` is a shell command line, run as `sh -c '<cmd>'` - it may use
+environment variables and quoting, which is why existing deployments (pharos puts
+`$AETHER_INGRESS_URL` in it) keep it. `exec = ["prog", "arg", ...]` is the thrall's argv, run
+directly with no shell: the arguments reach the program as written, and a host with no `sh` (a
+minimal image, an OS whose PID 1 runs the lord with no shell at all) can run it. Exactly one of
+the two is set; the load rejects both, neither, an `exec` without a program and a program
+`exec.LookPath` cannot find. A top-level `launcher = ["prog", "arg", ...]` puts a program of the
+deployment in front of **every** process the lord starts - manifest thralls, replicas, children
+spawned at runtime and built-in edge servers: the lord runs `launcher... <argv of the thrall>`
+(`sh -c '<cmd>'` for a `cmd` thrall). The launcher learns the thrall from `AETHER_NAME` /
+`AETHER_APP` (to confine it by name, say) and is expected to `exec` it, so the PID, the process
+group and what the lord signals and measures stay the thrall's. It is a deployment policy: a thrall
+has no override and a spawn request carries no launcher field, so starting a child is no way out of
+the confinement. A missing launcher program fails the load.
 
 The three mailbox keys are per thrall and also travel in a spawn request (`ctx.StartChild`). A
 negative value fails the manifest; `0` or an absent key leaves the value to the thrall's
@@ -955,7 +974,9 @@ application identity or roles.**
   of lords racing a shared lock across a cluster; cross-node single-instance is a deployment concern
   solved by leaf-node isolation (§11b). The manifest has `scope = "local" | "singleton"`.
 - **DynamicSupervisor** - starting and stopping thralls at runtime, not only from the manifest, via
-  `ctx.StartChild(spec)` / `ctx.StopChild(name)` (Go SDK). Needed for "a driver per connection", a
+  `ctx.StartChild(spec)` / `ctx.StopChild(name)` (Go SDK; TS and Python mirror it). The spec names
+  the process like a manifest thrall does - a `cmd` or an `exec` argv, exactly one (§9) - and the
+  deployment's `launcher`, if any, fronts it as it fronts every thrall. Needed for "a driver per connection", a
   worker per request, or a workflow instance. The SDK sends a `ctl` request to the lord's inbound
   control channel (`aether._lord.ctl`); the lord spawns the OS process and supervises it exactly like
   a manifest child - restart per policy, registry status, lifecycle events. **Model:** a dynamic child
@@ -1540,9 +1561,9 @@ process group. The source is picked by the OS, with no setting: on Linux the lor
 no `ps` needed - a distroless image or an initramfs without busybox has none), falling back to
 `ps` when `/proc` cannot be read; elsewhere (macOS) it runs one `ps`. When every source fails the
 tick is skipped and the lord logs one warning for the whole outage (and one line when sampling
-recovers), so a host without them is visible, not silently empty. This matters because a thrall runs as `sh -c '<cmd>'` in its own process group, so its real
-footprint is the sum over the group (the `sh` leader plus the interpreter grandchild), not the
-leader PID; CPU is a delta over the sample interval, not a lifetime average. Like the durable
+recovers), so a host without them is visible, not silently empty. This matters because a thrall runs in its own process group, often not as its leader -
+under `sh -c '<cmd>'`, or a launcher that does not exec it - so its real footprint is the sum over
+the group (the `sh` leader plus the interpreter grandchild, say), not the leader PID; CPU is a delta over the sample interval, not a lifetime average. Like the durable
 backlog these are lord-observed (the SDK carries nothing extra), so they work uniformly across
 languages and the two NATS modes.
 
@@ -1969,7 +1990,7 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   re-placement on node failure, capacity-aware scheduling and scaling an instance count across nodes
   are **not** aether's job: they are scheduling *policy*, the deployer / orchestrator's domain, not a
   thin mechanism over NATS. aether stays one lord per node supervising local OS processes (§11b), and
-  it does not distribute code - `ctx.StartChild` runs a `cmd` that must already exist on the node
+  it does not distribute code - `ctx.StartChild` runs a `cmd` or `exec` that must already exist on the node
   (§12), so placement without code distribution would be half a feature anyway. Making the lord hold
   fleet topology would also make it a second source of truth, which §12/AE-030 rejected even for a
   single node. An external placement authority composes only aether's **existing** public surfaces:
