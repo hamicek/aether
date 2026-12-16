@@ -345,7 +345,10 @@ function remainingMs(deadline: number): number {
 // the subset of a manifest thrall relevant to a dynamic child (always local, single).
 export interface SpawnSpec {
   name: string;
-  cmd: string;
+  // Exactly one of cmd and exec: cmd is a shell command line (run as `sh -c '<cmd>'`), exec an argv
+  // run directly, without a shell, so its arguments reach the program as written.
+  cmd?: string;
+  exec?: string[];
   restart?: string; // permanent | transient | temporary (default permanent)
   durable?: boolean; // true -> casts go through JetStream
   eventLog?: boolean; // true -> provision an event-sourcing log (Append/Rebuild)
@@ -378,6 +381,7 @@ export async function startChild(nc: NatsConnection, spec: SpawnSpec, opts: Call
   const payload = {
     name: spec.name,
     cmd: spec.cmd,
+    exec: spec.exec,
     restart: spec.restart,
     durable: spec.durable,
     event_log: spec.eventLog,

@@ -56,6 +56,18 @@ test("startChild carries the mailbox limits in their wire names, and only when s
   expect(sent[1]!.payload).toEqual({ name: "worker-2", cmd: "./w" });
 });
 
+test("startChild sends an argv as exec, without a cmd", async () => {
+  const sent: Envelope[] = [];
+  const nc = fakeLord(
+    (r) => ({ v: 1, id: r.id, kind: "reply", status: "ok", payload: { name: (r.payload as { name: string }).name } }),
+    (_, r) => sent.push(r),
+  );
+
+  await startChild(nc, { name: "worker-1", exec: ["/bin/worker", "two words", "$HOME"] });
+
+  expect(sent[0]!.payload).toEqual({ name: "worker-1", exec: ["/bin/worker", "two words", "$HOME"] });
+});
+
 test("stopChild sends a stop ctl with the name", async () => {
   let op = "";
   let name = "";

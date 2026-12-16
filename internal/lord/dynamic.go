@@ -2,6 +2,7 @@ package lord
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -55,8 +56,13 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 	if l.stopping() {
 		return "", fmt.Errorf("lord is draining")
 	}
-	if spec.Name == "" || spec.Cmd == "" {
-		return "", fmt.Errorf("name and cmd are required")
+	if spec.Name == "" {
+		return "", errors.New("name is required")
+	}
+	// The program of an exec argv is not looked up here: a missing one fails the process start
+	// below, which refuses the spawn just the same.
+	if err := validateStart(spec.Cmd, spec.Exec); err != nil {
+		return "", err
 	}
 	if err := validateMailboxLimits(spec.MailboxMax, spec.MailboxMaxBytes, spec.MaxDeliver); err != nil {
 		return "", err
@@ -69,6 +75,7 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 		spec: ThrallSpec{
 			Name:     spec.Name,
 			Cmd:      spec.Cmd,
+			Exec:     spec.Exec,
 			Restart:  restart,
 			Scope:    "local",
 			Durable:  spec.Durable,

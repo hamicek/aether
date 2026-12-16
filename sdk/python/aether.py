@@ -1746,7 +1746,10 @@ class SpawnSpec:
     # Request to spawn a child at runtime. Mirrors internal/wire.SpawnSpec: the subset of
     # a manifest thrall relevant to a dynamic child (always local scope, single instance).
     name: str
-    cmd: str
+    # Exactly one of cmd and exec: cmd is a shell command line (run as `sh -c '<cmd>'`), exec an argv
+    # run directly, without a shell, so its arguments reach the program as written.
+    cmd: str = ""
+    exec: list[str] = field(default_factory=list)
     restart: str = ""  # permanent | transient | temporary (default permanent)
     durable: bool = False  # true -> casts go through JetStream
     event_log: bool = False  # true -> provision an event-sourcing log (append/rebuild)
@@ -1756,7 +1759,11 @@ class SpawnSpec:
 
     def _payload(self) -> dict:
         # Omit empty optional fields for wire parity with the Go/TS json (omitempty).
-        p: dict = {"name": self.name, "cmd": self.cmd}
+        p: dict = {"name": self.name}
+        if self.cmd:
+            p["cmd"] = self.cmd
+        if self.exec:
+            p["exec"] = list(self.exec)
         if self.restart:
             p["restart"] = self.restart
         if self.durable:

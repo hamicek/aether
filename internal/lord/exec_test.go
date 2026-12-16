@@ -145,3 +145,52 @@ func waitGroupGone(t *testing.T, pid int) {
 		return errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH)
 	})
 }
+
+// TestDynamicChildStartsFromExec: a child started at runtime from an argv comes up and gets its
+// arguments untouched, like a manifest thrall.
+func TestDynamicChildStartsFromExec(t *testing.T) {
+	eth := startEmbedded(t)
+	startLord(t, eth, manifest(t, "demo", "one_for_one", spec("static", "permanent", "local")))
+	nc := eth.Conn()
+	waitReady(t, eth, "static")
+
+	reply := spawnDynamic(t, nc, wire.SpawnSpec{Name: "dyn", Exec: probeExec(t, awkwardArgs...)})
+	if reply.Status != wire.StatusOK {
+		t.Fatalf("spawn reply status = %q, want ok (err=%+v)", reply.Status, reply.Error)
+	}
+	waitReady(t, eth, "dyn")
+	if args, want := callStrings(t, nc, "demo", "dyn", "args"), append([]string{probeArg}, awkwardArgs...); !slices.Equal(args, want) {
+		t.Fatalf("the child got arguments %q, want %q", args, want)
+	}
+}
+
+// TestDynamicSpawnRefusesABadStart: a spawn request must say how the child starts in exactly one
+// way, and one whose program is not there is refused rather than left to a restart loop.
+func TestDynamicSpawnRefusesABadStart(t *testing.T) {
+	eth := startEmbedded(t)
+	l := startLord(t, eth, manifest(t, "demo", "one_for_one", spec("static", "permanent", "local")))
+	nc := eth.Conn()
+	waitReady(t, eth, "static")
+
+	cases := []struct {
+		name    string
+		spec    wire.SpawnSpec
+		wantErr string
+	}{
+		{"cmd and exec", wire.SpawnSpec{Name: "both", Cmd: probeCmd(t), Exec: probeExec(t)}, "cmd and exec are mutually exclusive"},
+		{"neither", wire.SpawnSpec{Name: "neither"}, "cmd or exec is required"},
+		{"exec without a program", wire.SpawnSpec{Name: "noprog", Exec: []string{"", "x"}}, "exec must start with a program"},
+		{"missing program", wire.SpawnSpec{Name: "missing", Exec: []string{"/no/such/thrall-program"}}, "start: "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := spawnDynamic(t, nc, tc.spec)
+			if reply.Status != wire.StatusError || reply.Error == nil || !strings.Contains(reply.Error.Message, tc.wantErr) {
+				t.Fatalf("spawn reply = %q %+v, want an error containing %q", reply.Status, reply.Error, tc.wantErr)
+			}
+			if l.childByName(tc.spec.Name) != nil {
+				t.Fatalf("refused child %q is still under supervision", tc.spec.Name)
+			}
+		})
+	}
+}
