@@ -92,15 +92,25 @@ type procStatSource struct {
 // once as info), so a host without any usable source does not flood the log every poll. It is
 // owned by the poll goroutine, so it needs no locking.
 type procStatSampler struct {
-	sources []procStatSource
-	log     *slog.Logger
-	failing bool // the last sample failed on every source and that was already logged
+	sources    []procStatSource
+	log        *slog.Logger
+	failing    bool   // the last sample failed on every source and that was already logged
+	lastSource string // the source of the last successful sample, "" before the first
+}
+
+// procStatSample is one successful sample.
+type procStatSample struct {
+	groups map[int]procAgg // per-process-group aggregates
+	// sourceChanged reports a sample taken from another source than the previous successful one
+	// (or the first sample). CPU times of two sources are not comparable - on Linux ps floors them
+	// to whole seconds, /proc does not - so a CPU delta must not span the change.
+	sourceChanged bool
 }
 
 // sample returns the aggregates from the first working source, or the joined errors of all of
 // them. A canceled context (the lord shutting down) is returned as is, without logging or touching
 // the failing state: it says nothing about the sources.
-func (s *procStatSampler) sample(ctx context.Context) (map[int]procAgg, error) {
+func (s *procStatSampler) sample(ctx context.Context) (procStatSample, error) {
 	var errs []error
 	for _, src := range s.sources {
 		agg, err := src.sample(ctx)
@@ -109,10 +119,12 @@ func (s *procStatSampler) sample(ctx context.Context) (map[int]procAgg, error) {
 				s.failing = false
 				s.log.Info("thrall RSS/CPU sampling recovered", slog.String("source", src.name))
 			}
-			return agg, nil
+			changed := src.name != s.lastSource
+			s.lastSource = src.name
+			return procStatSample{groups: agg, sourceChanged: changed}, nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return procStatSample{}, ctxErr
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", src.name, err))
 	}
@@ -122,7 +134,7 @@ func (s *procStatSampler) sample(ctx context.Context) (map[int]procAgg, error) {
 		s.log.Warn("thrall RSS/CPU sampling unavailable, the metrics are not updated until it recovers",
 			slog.Any("error", err))
 	}
-	return nil, err
+	return procStatSample{}, err
 }
 
 // procStatsSampleTimeout bounds a single ps invocation. ps is not expected to hang, but a wedged one
@@ -187,10 +199,16 @@ func (l *Lord) pollProcStats() {
 // thrall for the delta; entries for thralls no longer live are dropped, so a restarted thrall
 // (fresh process, reset counter) starts clean instead of producing a bogus delta.
 func (l *Lord) pollProcStatsOnce(sampler *procStatSampler, prev map[string]cpuSample, now time.Time) {
-	agg, err := sampler.sample(l.appCtx)
+	sample, err := sampler.sample(l.appCtx)
 	if err != nil {
 		return // no source this tick (the sampler warned) - skip, never disturb supervision
 	}
+	if sample.sourceChanged {
+		// A CPU delta across two sources would be bogus (a floored ps value against an exact /proc
+		// one reads as a burst), so every thrall starts a fresh baseline, as a restarted one does.
+		clear(prev)
+	}
+	agg := sample.groups
 
 	type childSnap struct {
 		name string

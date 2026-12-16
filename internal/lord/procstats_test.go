@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -135,12 +136,12 @@ func TestProcStatSamplerFirstSourceWins(t *testing.T) {
 	second := &fakeProcStatSource{name: "second", agg: map[int]procAgg{2: {RSSBytes: 20}}}
 	s, buf := newTestSampler(first, second)
 
-	agg, err := s.sample(context.Background())
+	smp, err := s.sample(context.Background())
 	if err != nil {
 		t.Fatalf("sample: %v", err)
 	}
-	if agg[1].RSSBytes != 10 || second.calls != 0 {
-		t.Errorf("got %v with %d fallback calls, want the first source's sample and no fallback", agg, second.calls)
+	if smp.groups[1].RSSBytes != 10 || second.calls != 0 {
+		t.Errorf("got %v with %d fallback calls, want the first source's sample and no fallback", smp.groups, second.calls)
 	}
 	if buf.Len() != 0 {
 		t.Errorf("a healthy sample logged %q, want nothing", buf.String())
@@ -154,12 +155,12 @@ func TestProcStatSamplerFallsBack(t *testing.T) {
 	second := &fakeProcStatSource{name: "second", agg: map[int]procAgg{2: {RSSBytes: 20}}}
 	s, buf := newTestSampler(first, second)
 
-	agg, err := s.sample(context.Background())
+	smp, err := s.sample(context.Background())
 	if err != nil {
 		t.Fatalf("sample: %v", err)
 	}
-	if agg[2].RSSBytes != 20 {
-		t.Errorf("got %v, want the fallback's sample", agg)
+	if smp.groups[2].RSSBytes != 20 {
+		t.Errorf("got %v, want the fallback's sample", smp.groups)
 	}
 	if buf.Len() != 0 {
 		t.Errorf("a fallback sample logged %q, want nothing", buf.String())
@@ -270,4 +271,46 @@ func burnCPU(d time.Duration) {
 		}
 	}
 	_ = sum
+}
+
+// TestPollProcStatsRestartsCPUBaselineOnSourceChange: the CPU % is a delta between two samples, and
+// on Linux ps floors CPU time to whole seconds while /proc does not. A delta across a fallback and
+// back (ps 10 s, then /proc 10.7 s) would report a burst that never happened, so a change of source
+// starts a fresh baseline (0 %, as for a restarted thrall) and the next delta is real again.
+func TestPollProcStatsRestartsCPUBaselineOnSourceChange(t *testing.T) {
+	const pgid = 4242
+	worker := &child{spec: ThrallSpec{Name: "worker"}, cmd: &exec.Cmd{Process: &os.Process{Pid: pgid}}}
+	worker.live.Store(true)
+	l := &Lord{appCtx: context.Background(), log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		metrics: newLordMetrics(), children: []*child{worker}}
+
+	procfs := &fakeProcStatSource{name: "/proc"}
+	ps := &fakeProcStatSource{name: "ps"}
+	sampler := &procStatSampler{sources: []procStatSource{procfs.source(), ps.source()}, log: l.log}
+	prev := map[string]cpuSample{}
+	start := time.Now()
+	poll := func(tick int, viaProcFS bool, cpuSeconds float64) float64 {
+		procfs.err, ps.agg = nil, nil
+		groups := map[int]procAgg{pgid: {RSSBytes: 1 << 20, CPUSeconds: cpuSeconds}}
+		if viaProcFS {
+			procfs.agg = groups
+		} else {
+			procfs.err, ps.agg = errors.New("transient"), groups
+		}
+		l.pollProcStatsOnce(sampler, prev, start.Add(time.Duration(tick)*2*time.Second))
+		return l.metrics.snapshot()["worker"].CPUPercent
+	}
+
+	if got := poll(0, true, 9.9); got != 0 {
+		t.Errorf("first sample: CPU %v %%, want 0 (no baseline yet)", got)
+	}
+	if got := poll(1, false, 10); got != 0 {
+		t.Errorf("after falling back to ps: CPU %v %%, want 0 (fresh baseline)", got)
+	}
+	if got := poll(2, true, 10.7); got != 0 {
+		t.Errorf("back on /proc: CPU %v %%, want 0 (fresh baseline), not a delta against the floored ps value", got)
+	}
+	if got := poll(3, true, 11.7); math.Abs(got-50) > 0.01 {
+		t.Errorf("next /proc sample: CPU %v %%, want 50 (1 CPU second over 2 s)", got)
+	}
 }
