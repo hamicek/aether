@@ -375,8 +375,9 @@ func run[S any](def Def[S], how dispatch) error {
 	// onCall is what an admitted call goes to: the serialized handling above, or - for a concurrent
 	// web thrall - a pool that runs up to concurrency handlers at once over the state Init returned.
 	// That state is captured here, before any message is read, and never reassigned, so the handlers
-	// share it without the mailbox lock. Idempotency dedup belongs to the serialized handling and is not consulted here
-	// (StartWeb never asks for it). Either way onCall owns the letter and sees that it is done.
+	// share it without the mailbox lock. Idempotency dedup belongs to the serialized handling and is
+	// not consulted here (StartWeb never asks for it). Either way onCall owns the letter and sees
+	// that it is done.
 	onCall := processCall
 	if concurrency > serialized {
 		shared := state

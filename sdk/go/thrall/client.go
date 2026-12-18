@@ -274,9 +274,10 @@ func (c *Ctx) client() *Client {
 	return &Client{nc: c.NATS, app: c.App, defaults: sendOpts{trace: c.Trace, notAfter: c.deadline}}
 }
 
-// Call is the trace-propagating request/reply from inside a handler: the downstream message
-// carries the trace of the message currently being handled. See Client.Call for the errors. With
-// WithWaitForTarget the wait also ends at the deadline of the message being handled.
+// Call is the trace-propagating request/reply: through a handler's Ctx the downstream message carries
+// the trace of the message being handled, and with WithWaitForTarget the wait also ends at that
+// message's deadline. Through the Ctx from Init it has a fresh trace and the wait its full length.
+// See Client.Call for the errors.
 func (c *Ctx) Call(target, op string, payload any, timeout time.Duration, opts ...SendOption) (json.RawMessage, error) {
 	return c.client().Call(target, op, payload, timeout, opts...)
 }

@@ -64,8 +64,8 @@ type WebHandler[S any] func(req HTTPRequest, state S, ctx *Ctx) (resp HTTPRespon
 //     embedded files and clients need nothing.
 //   - State that must change one request at a time belongs in an ordinary thrall that the handler
 //     calls: its mailbox is the lock, and that is what a GenServer is for.
-//   - ctx is this request's own (its Trace and MsgID are the request's); do not keep it or share
-//     it with another request.
+//   - ctx is this request's own (its Trace and MsgID are the request's); do not share it with
+//     another request, and keep it only for work that is part of this one (see Ctx).
 //   - Requests are independent: nothing orders one against another, not even two from one client.
 type WebServer[S any] func(req HTTPRequest, shared S, ctx *Ctx) (HTTPResponse, error)
 

@@ -100,8 +100,8 @@ export type WebHandler<S> = (
 //     that read is a lost update waiting to happen.
 //   - State that must change one request at a time belongs in an ordinary thrall that the handler
 //     calls: its mailbox is the lock, and that is what a GenServer is for.
-//   - ctx is this request's own (its trace and msgId are the request's); do not keep it or share
-//     it with another request.
+//   - ctx is this request's own (its trace and msgId are the request's); do not share it with
+//     another request, and keep it only for work that is part of this one (see Ctx).
 //   - Requests are independent: nothing orders one against another, not even two from one client.
 export type WebServer<S> = (req: HTTPRequest, shared: S, ctx: Ctx) => Promise<HTTPResponse> | HTTPResponse;
 

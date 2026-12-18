@@ -1907,6 +1907,8 @@ class Ctx:
     # that init starts: it belongs to no message, so a call or cast through it mints a fresh trace and
     # a wait for a target (wait_for_target) lasts as long as it was asked to. Set its fields (say, a
     # log with more fields) only within init: what init leaves in them is what every handler gets.
+    # That goes for a method init wraps, too, but the original belongs to the Ctx from init: what the
+    # wrapper sends through it has a fresh trace, not the message's.
     #
     # A handler gets a Ctx of its own for the one message it handles, and no later message changes
     # it. Work that the handler leaves running may keep it to carry on the message's trace, but a wait
@@ -1921,11 +1923,12 @@ class Ctx:
     # lord injected - handlers should log through it.
     log: Any = None
     # trace is the correlation id of the message being handled, empty on the Ctx from init;
-    # ctx.call/ctx.cast propagate it to downstream messages so one operation can be followed across processes.
+    # ctx.call/ctx.cast propagate it to downstream messages so one operation can be followed across
+    # processes.
     trace: str = ""
     # msg_id is the id of the message being handled (the envelope's id), empty on the Ctx from init.
-    # Unlike trace (which spans a whole operation), it is unique per message, so a handler can pass it as
-    # append's dedup_key to make a redelivered command idempotent - see the command-key pattern.
+    # Unlike trace (which spans a whole operation), it is unique per message, so a handler can pass
+    # it as append's dedup_key to make a redelivered command idempotent - see the command-key pattern.
     msg_id: str = ""
     # singleton_epoch is this thrall's fencing epoch when it is a singleton (0 otherwise), constant
     # for the process lifetime. Singleton fencing only bounds liveness overlap, not write access;
@@ -1958,10 +1961,11 @@ class Ctx:
                    idempotency_key: str | None = None, app: str | None = None,
                    trace: str | None = None, wait_for_target: float | None = None,
                    on_waiting_for_target: Optional[Callable[[str, float], Any]] = None) -> Any:
-        """Trace-propagating request/reply to another thrall (GenServer.call): the downstream
-        message carries the trace of the message currently being handled (or trace, when given).
-        app addresses a thrall in another app. With wait_for_target the wait also ends at the
-        deadline of the message being handled. See Client.call for what it returns and raises."""
+        """Trace-propagating request/reply to another thrall (GenServer.call): through a handler's Ctx
+        the downstream message carries the trace of the message being handled (or trace, when given),
+        and with wait_for_target the wait also ends at that message's deadline. Through the Ctx from
+        init it has a fresh trace and the wait its full length. app addresses a thrall in another app.
+        See Client.call for what it returns and raises."""
         return await self._client()._call(target, op, payload, timeout, idempotency_key, app, trace,
                                           wait_for_target, on_waiting_for_target, self._deadline)
 
@@ -2522,8 +2526,8 @@ WebHandler = Callable[["HTTPRequest", Any, "Ctx"], Any]
 #     an await and then a write based on that read is a lost update waiting to happen.
 #   - State that must change one request at a time belongs in an ordinary thrall that the handler
 #     calls: its mailbox is the lock, and that is what a GenServer is for.
-#   - ctx is this request's own (its trace and msg_id are the request's); do not keep it or share
-#     it with another request.
+#   - ctx is this request's own (its trace and msg_id are the request's); do not share it with
+#     another request, and keep it only for work that is part of this one (see Ctx).
 #   - Requests are independent: nothing orders one against another, not even two from one client.
 #   - A handler that blocks the event loop (time.sleep, a synchronous client) still stops every
 #     other request: concurrency is between awaits, not between threads.

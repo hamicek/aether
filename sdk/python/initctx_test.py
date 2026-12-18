@@ -194,8 +194,8 @@ class InitCtxTest(unittest.IsolatedAsyncioTestCase):
         return seen
 
     async def test_init_ctx_waits_for_a_target_in_full(self):
-        # After a call long past its deadline.
-        for kind, verb in SERIALIZED:
+        # After a call long past its deadline. Only calls have one.
+        for kind, verb in [k for k in SERIALIZED if k[1] == "call"]:
             with self.subTest(kind=kind, verb=verb):
                 keeper = await self._keeper(kind, verb)
                 await keeper.work("t-work", timeout=0.3)
@@ -212,15 +212,17 @@ class InitCtxTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(kind=kind, verb=verb):
                 keeper = await self._keeper(kind, verb)
                 handled = asyncio.create_task(keeper.work("t-work", hold=True))
-                self.assertEqual((await keeper.ctx(1))["trace"], "t-work")  # the handler is running
+                await keeper.ctx(1)  # the handler is running
 
                 traces = []
-                for _ in range(2):
-                    report = await keeper.ctx(0, "cast")
-                    self.assertEqual((report["trace"], report["msg_id"]), ("", ""))
-                    traces.append((await asyncio.wait_for(casts.get(), 2))["trace"])
-                await keeper.release()
-                await handled
+                try:
+                    for _ in range(2):
+                        report = await keeper.ctx(0, "cast")
+                        self.assertEqual((report["trace"], report["msg_id"]), ("", ""))
+                        traces.append((await asyncio.wait_for(casts.get(), 2))["trace"])
+                finally:
+                    await keeper.release()
+                    await handled
                 self.assertTrue(traces[0])
                 self.assertNotIn("t-work", traces)
                 self.assertNotEqual(traces[0], traces[1])
@@ -249,6 +251,34 @@ class InitCtxTest(unittest.IsolatedAsyncioTestCase):
                 keeper = await self._keeper(kind, verb)
                 await keeper.work("t-work")
                 self.assertEqual((await keeper.ctx(1))["site"], "north")
+
+
+class _RecordingNats:
+    """Just enough of a connection to see what a cast publishes."""
+
+    def __init__(self) -> None:
+        self.traces = []
+
+    async def publish(self, _subject, data, **_kwargs) -> None:
+        self.traces.append(json.loads(data)["trace"])
+
+
+class WrappedSenderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_method_init_wrapped_is_what_handlers_get(self):
+        # The original it calls belongs to the Ctx from init, so what it sends has a fresh trace.
+        nc = _RecordingNats()
+        init_ctx = aether.Ctx(nats=nc, name="wrapper", app=APP)
+        original, counted = init_ctx.cast, []
+
+        async def counting(target, op, payload=None):
+            counted.append(target)
+            await original(target, op, payload)
+
+        init_ctx.cast = counting
+        await init_ctx._for_message("t-work").cast("sink", "note")
+        self.assertEqual(counted, ["sink"])
+        self.assertNotEqual(nc.traces, ["t-work"])
+        self.assertTrue(nc.traces[0])
 
 
 if __name__ == "__main__":

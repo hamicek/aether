@@ -389,7 +389,9 @@ handlers of one event share one. So the two kinds of `Ctx` have different lives.
 is the thrall's and belongs to no message: a background task may keep it for the thrall's whole life
 and use it while handlers run, and what it sends starts a fresh trace each time. A handler's belongs
 to its message for good: work the handler leaves running keeps that trace, and that deadline. What a
-handler sets on its `Ctx` does not reach the next message; that is what the state is for.
+handler sets on its `Ctx` does not reach the next message; that is what the state is for. In TS and
+Python `init` can also put a wrapper in place of `ctx.call` or `ctx.cast`, and every handler gets it;
+the function it wraps belongs to the `Ctx` from `init`, so what it sends has a fresh trace.
 
 For the rare code that works at the envelope level - a test double standing in for a thrall, a
 bridge to another transport - the Go SDK re-exports the wire contract from `internal/wire`

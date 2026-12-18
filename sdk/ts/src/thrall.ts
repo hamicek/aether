@@ -163,6 +163,8 @@ export async function exitEscalated(
 // a promise that init starts: it belongs to no message, so a call or cast through it mints a fresh
 // trace and a wait for a target (waitForTargetMs) lasts as long as it was asked to. Set its fields
 // (say, a log with more fields) only within init: what init leaves in them is what every handler gets.
+// That goes for a function init wraps, too, but the original belongs to the Ctx from init: what the
+// wrapper sends through it has a fresh trace, not the message's.
 //
 // A handler gets a Ctx of its own for the one message it handles, and no later message changes it.
 // Work that the handler leaves running may keep it to carry on the message's trace, but a wait for a
@@ -177,11 +179,12 @@ export interface Ctx {
   // lord injected - handlers should log through it.
   log: Logger;
   // trace is the correlation id of the message being handled, empty on the Ctx from init;
-  // ctx.call/ctx.cast propagate it to downstream messages so one operation can be followed across processes.
+  // ctx.call/ctx.cast propagate it to downstream messages so one operation can be followed across
+  // processes.
   trace: string;
   // msgId is the id of the message being handled (the envelope's id), empty on the Ctx from init.
-  // Unlike trace (which spans a whole operation), it is unique per message, so a handler can pass it as the
-  // append dedup key to make a redelivered command idempotent - see the command-key pattern.
+  // Unlike trace (which spans a whole operation), it is unique per message, so a handler can pass it
+  // as the append dedup key to make a redelivered command idempotent - see the command-key pattern.
   msgId: string;
   // singletonEpoch is this thrall's fencing epoch when it is a singleton (0 otherwise), constant
   // for the process lifetime. Singleton fencing only bounds liveness overlap, not write access; for
@@ -429,8 +432,8 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
 
   // onCall is what a received call goes to: the mailbox above, or - for a concurrent web thrall -
   // a pool that runs up to concurrency handlers at once over the state init returned. That state
-  // is captured here and never reassigned, so the handlers share it. Idempotency dedup belongs to the mailbox and is not
-  // consulted here (startWeb never asks for it).
+  // is captured here and never reassigned, so the handlers share it. Idempotency dedup belongs to
+  // the mailbox and is not consulted here (startWeb never asks for it).
   let onCall = mailboxCall;
   let pool: CallPool | undefined;
   if (concurrency > SERIALIZED) {

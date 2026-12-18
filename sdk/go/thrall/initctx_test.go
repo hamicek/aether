@@ -10,6 +10,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -89,16 +90,19 @@ func (k ctxKeeper) run(t *testing.T, onWork func(*Ctx)) keeperRun {
 // work sends one "work" message with the given trace. A call is given timeout to be answered.
 func (r keeperRun) work(trace string, timeout time.Duration) {
 	r.t.Helper()
-	client := NewClient(r.eth.Conn(), "ae")
-	var err error
-	if r.keeper.verb == wire.KindCall {
-		_, err = client.Call("keeper", "work", nil, timeout, WithTrace(trace))
-	} else {
-		err = client.Cast("keeper", "work", nil, WithTrace(trace))
-	}
-	if err != nil {
+	if err := r.send(trace, timeout); err != nil {
 		r.t.Fatalf("send work: %v", err)
 	}
+}
+
+// send is work for a goroutine, which may not end the test.
+func (r keeperRun) send(trace string, timeout time.Duration) error {
+	client := NewClient(r.eth.Conn(), "ae")
+	if r.keeper.verb == wire.KindCall {
+		_, err := client.Call("keeper", "work", nil, timeout, WithTrace(trace))
+		return err
+	}
+	return client.Cast("keeper", "work", nil, WithTrace(trace))
 }
 
 // next takes one value from a channel a handler or a stub fills.
@@ -136,9 +140,12 @@ func castsTo(t *testing.T, nc *nats.Conn, app, name string) <-chan Envelope {
 }
 
 // TestInitCtxWaitsForATargetInFull: a call the thrall has handled, long past its deadline, does not
-// shorten a wait for a target through the Ctx from Init.
+// shorten a wait for a target through the Ctx from Init. Only calls have a deadline.
 func TestInitCtxWaitsForATargetInFull(t *testing.T) {
 	for _, k := range ctxKeepers() {
+		if k.verb != wire.KindCall {
+			continue
+		}
 		t.Run(k.kind, func(t *testing.T) {
 			handled := make(chan struct{}, 1)
 			r := k.run(t, func(*Ctx) { handled <- struct{}{} })
@@ -168,10 +175,12 @@ func TestInitCtxCarriesNoMessage(t *testing.T) {
 		t.Run(k.kind, func(t *testing.T) {
 			handling, carryOn := make(chan struct{}, 1), make(chan struct{})
 			r := k.run(t, func(*Ctx) { handling <- struct{}{}; <-carryOn })
+			release := sync.OnceFunc(func() { close(carryOn) })
+			defer release() // a failed test must not leave the handler, and so the drain, hanging
 			casts := castsTo(t, r.eth.Conn(), "ae", "sink")
 
-			sent := make(chan struct{})
-			go func() { defer close(sent); r.work("t-work", clientTimeout) }()
+			sent := make(chan error, 1)
+			go func() { sent <- r.send("t-work", clientTimeout) }()
 			next(t, handling, "the handler to start")
 
 			if c := r.initCtx; c.Trace != "" || c.MsgID != "" || !c.deadline.IsZero() {
@@ -184,8 +193,10 @@ func TestInitCtxCarriesNoMessage(t *testing.T) {
 				}
 				traces = append(traces, next(t, casts, "the cast").Trace)
 			}
-			close(carryOn)
-			<-sent
+			release()
+			if err := <-sent; err != nil {
+				t.Errorf("send work: %v", err)
+			}
 			if traces[0] == "" || traces[0] == "t-work" || traces[1] == "t-work" || traces[0] == traces[1] {
 				t.Errorf("casts through the Ctx from Init carry traces %q, want a fresh one each", traces)
 			}
