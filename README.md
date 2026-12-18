@@ -541,6 +541,8 @@ itself, the operating system refuses to (`exec format error`). The load finds th
 it, so this shows when the thrall starts - `aether up` then stops whatever it had already started
 and exits with status 1.
 
+Runnable demo: `examples/counter/aether-exec.toml` with `launcher.sh`.
+
 **Compatibility.** Upgrade the lord before a manifest uses these keys. An older lord skips `launcher`
 and `exec` silently: the thralls **run without the launcher**, and a thrall that has only `exec` exits at
 once and is given up on. It refuses a spawn request with `exec` as `name and cmd are required`. This
@@ -1170,6 +1172,7 @@ thrall name comes from the manifest):
 - `aether-singleton.toml` - singleton scope: one instance within the app, via a KV-CAS lock (external NATS)
 - `aether-one-for-all.toml` - the one_for_all supervision strategy
 - `aether-rest-for-one.toml` - the rest_for_one supervision strategy
+- `aether-exec.toml` - a thrall started without a shell (`exec`) behind a small launcher script (`launcher.sh`)
 - `aether-secure-external.toml` - external cluster over TLS with nkey auth
 - `aether-docker.toml` - Go-only, embedded NATS; the manifest the Docker image runs by default
 - `aether-docker-external.toml` - Go-only against an external NATS (the `docker-compose.yml` demo)
