@@ -9,11 +9,10 @@ import type { NatsConnection, Subscription } from "nats";
 import { decode, encode, ErrorType, type Envelope, type HeartbeatMetrics, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv } from "./connection";
-import { useConnection, ctxCall, cast, castConfirmed, startChild, stopChild, orNewTrace } from "./client";
+import { useConnection } from "./client";
+import { messageCtx, newCtx } from "./ctx";
 import { newLogger, type Logger } from "./log";
-import { setMessageDeadline } from "./deadline";
-import { appendEvent } from "./rebuild";
-import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
+import { startFencingIfSingleton, startLordLivenessFencing } from "./fencing";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
 import { readDurableCasts } from "./durable";
 import {
@@ -101,7 +100,7 @@ export interface Machine<D> {
 // the limits from the environment.
 export function createMachine<D>(
   def: FSMDef<D>,
-  ctx: Ctx,
+  initCtx: Ctx,
   initialData: D,
   log: Logger,
   mailbox: Mailbox = new Mailbox(mailboxLimitsFromEnv(), log),
@@ -158,9 +157,11 @@ export function createMachine<D>(
     req: Envelope | undefined,
     respond: ((reply: Envelope) => void) | undefined,
   ): Promise<void> => {
-    ctx.trace = orNewTrace(ev.kind === "timeout" ? undefined : req?.trace);
-    ctx.msgId = req?.id ?? "";
-    setMessageDeadline(ctx, ev.kind === "call" ? req?.deadline : undefined); // nobody waits for a cast or a timeout
+    const ctx = messageCtx(initCtx, {
+      trace: ev.kind === "timeout" ? undefined : req?.trace,
+      msgId: req?.id,
+      deadline: ev.kind === "call" ? req?.deadline : undefined, // nobody waits for a cast or a timeout
+    });
     log.debug("fsm event", { state: current, op: ev.op, kind: ev.kind, trace: ctx.trace });
 
     if (ev.kind === "call" && ev.op === FSM_STATE_OP) {
@@ -255,21 +256,7 @@ export async function startFSM<D>(def: FSMDef<D>): Promise<void> {
   const nc: NatsConnection = await open(env);
   useConnection(nc);
   const log = newLogger({ component: "thrall", app: env.app, name });
-  const ctx: Ctx = {
-    nats: nc,
-    name,
-    app: env.app,
-    log,
-    trace: "",
-    msgId: "",
-    singletonEpoch: fenceConfigFromEnv()?.epoch ?? 0,
-    call: (target, op, payload = {}, opts = {}) => ctxCall(ctx, target, op, payload, opts),
-    cast: (target, op, payload = {}, opts = {}) => cast(target, op, payload, { ...opts, trace: ctx.trace }),
-    castConfirmed: (target, op, payload = {}, opts = {}) => castConfirmed(target, op, payload, { ...opts, trace: ctx.trace }),
-    append: (event, opts) => appendEvent(nc, env.app, name, event, opts),
-    startChild: (spec, opts) => startChild(nc, spec, opts),
-    stopChild: (childName, opts) => stopChild(nc, childName, opts),
-  };
+  const ctx = newCtx(nc, env.app, name, log);
 
   const mailbox = new Mailbox(mailboxLimitsFromEnv(), log);
   const machine = createMachine(def, ctx, await def.init(ctx), log, mailbox);

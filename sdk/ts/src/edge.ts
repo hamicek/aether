@@ -12,10 +12,10 @@ import type { NatsConnection } from "nats";
 import { decode } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv } from "./connection";
-import { useConnection, ctxCall, cast, castConfirmed, startChild, stopChild } from "./client";
+import { useConnection } from "./client";
+import { newCtx } from "./ctx";
 import { newLogger } from "./log";
-import { appendEvent } from "./rebuild";
-import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
+import { startFencingIfSingleton, startLordLivenessFencing } from "./fencing";
 import { startHeartbeat, type Ctx } from "./thrall";
 
 // EdgeDef defines an edge thrall: a run-loop that owns the socket and an optional graceful-stop hook.
@@ -58,21 +58,7 @@ export async function startEdge(def: EdgeDef): Promise<void> {
   const nc: NatsConnection = await open(env);
   useConnection(nc);
   const log = newLogger({ component: "thrall", app: env.app, name });
-  const ctx: Ctx = {
-    nats: nc,
-    name,
-    app: env.app,
-    log,
-    trace: "",
-    msgId: "", // the edge is an HTTP ingress, not a command handler; no per-message id is threaded
-    singletonEpoch: fenceConfigFromEnv()?.epoch ?? 0,
-    call: (target, op, payload = {}, opts = {}) => ctxCall(ctx, target, op, payload, opts),
-    cast: (target, op, payload = {}, opts = {}) => cast(target, op, payload, { ...opts, trace: ctx.trace }),
-    castConfirmed: (target, op, payload = {}, opts = {}) => castConfirmed(target, op, payload, { ...opts, trace: ctx.trace }),
-    append: (event, opts) => appendEvent(nc, env.app, name, event, opts),
-    startChild: (spec, opts) => startChild(nc, spec, opts),
-    stopChild: (childName, opts) => stopChild(nc, childName, opts),
-  };
+  const ctx = newCtx(nc, env.app, name, log);
 
   if (def.init) await def.init(ctx);
 

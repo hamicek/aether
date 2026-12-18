@@ -2,13 +2,14 @@ import { ErrorCode, type NatsConnection, type NatsError, type Subscription } fro
 import { decode, encode, ErrorType, type Envelope, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv, type Env } from "./connection";
-import { useConnection, startChild, stopChild, ctxCall, cast, castConfirmed, orNewTrace, type SpawnSpec, type CallOpts, type CastOpts, type CastConfirmedOpts } from "./client";
+import { useConnection, type SpawnSpec, type CallOpts, type CastOpts, type CastConfirmedOpts } from "./client";
+import { messageCtx, newCtx } from "./ctx";
 import { newLogger, type Logger } from "./log";
-import { appendEvent, type AppendOpts } from "./rebuild";
+import type { AppendOpts } from "./rebuild";
 import { heartbeatIntervalMs } from "./heartbeat";
-import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
+import { startFencingIfSingleton, startLordLivenessFencing } from "./fencing";
 import { DedupCache, dedupKey } from "./dedup";
-import { deadlineSkewMs, expiredReply, expiresInMs, overdueMs, setMessageDeadline } from "./deadline";
+import { deadlineSkewMs, expiredReply, expiresInMs, overdueMs } from "./deadline";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
 import { readDurableCasts } from "./durable";
 
@@ -158,9 +159,15 @@ export async function exitEscalated(
   }
 }
 
-// trace and msgId describe the message being handled, so a Ctx is only valid for the handler
-// invocation it was passed to: do not keep it for later. A serialized thrall reuses one Ctx for
-// every message; a concurrent web thrall (WebDef.serve) hands each request its own.
+// The Ctx passed to init is the thrall's own and may be kept for its whole life, e.g. for a timer or
+// a promise that init starts: it belongs to no message, so a call or cast through it mints a fresh
+// trace and a wait for a target (waitForTargetMs) lasts as long as it was asked to. Set its fields
+// (say, a log with more fields) only within init: what init leaves in them is what every handler gets.
+//
+// A handler gets a Ctx of its own for the one message it handles, and no later message changes it.
+// Work that the handler leaves running may keep it to carry on the message's trace, but a wait for a
+// target through it still ends at that message's deadline. Work that does not belong to the message
+// uses the Ctx from init, or a Client.
 export interface Ctx {
   // WE DO NOT HIDE NATS BEHIND THE THRALL - full access to JetStream, KV, its own subjects.
   nats: NatsConnection;
@@ -169,11 +176,11 @@ export interface Ctx {
   // Structured logger pre-tagged with app and name, configured from the logging env the
   // lord injected - handlers should log through it.
   log: Logger;
-  // trace is the correlation id of the message currently being handled; ctx.call/ctx.cast
-  // propagate it to downstream messages so one operation can be followed across processes.
+  // trace is the correlation id of the message being handled, empty on the Ctx from init;
+  // ctx.call/ctx.cast propagate it to downstream messages so one operation can be followed across processes.
   trace: string;
-  // msgId is the id of the message currently being handled (the envelope's id). Unlike trace
-  // (which spans a whole operation), it is unique per message, so a handler can pass it as the
+  // msgId is the id of the message being handled (the envelope's id), empty on the Ctx from init.
+  // Unlike trace (which spans a whole operation), it is unique per message, so a handler can pass it as the
   // append dedup key to make a redelivered command idempotent - see the command-key pattern.
   msgId: string;
   // singletonEpoch is this thrall's fencing epoch when it is a singleton (0 otherwise), constant
@@ -272,28 +279,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   const nc = await open(env);
   useConnection(nc); // so this thrall can call()/cast() other thralls
   const log = newLogger({ component: "thrall", app: env.app, name });
-  const singletonEpoch = fenceConfigFromEnv()?.epoch ?? 0;
-  // newCtx builds a Ctx whose call/cast carry its own trace. The mailbox has one and rewrites its
-  // trace and msgId per message; a concurrent web thrall builds one per request.
-  const newCtx = (trace: string, msgId: string): Ctx => {
-    const c: Ctx = {
-      nats: nc,
-      name,
-      app: env.app,
-      log,
-      trace,
-      msgId,
-      singletonEpoch,
-      call: (target, op, payload = {}, opts = {}) => ctxCall(c, target, op, payload, opts),
-      cast: (target, op, payload = {}, opts = {}) => cast(target, op, payload, { ...opts, trace: c.trace }),
-      castConfirmed: (target, op, payload = {}, opts = {}) => castConfirmed(target, op, payload, { ...opts, trace: c.trace }),
-      append: (event, opts) => appendEvent(nc, env.app, name, event, opts),
-      startChild: (spec, opts) => startChild(nc, spec, opts),
-      stopChild: (childName, opts) => stopChild(nc, childName, opts),
-    };
-    return c;
-  };
-  const ctx = newCtx("", "");
+  const ctx = newCtx(nc, env.app, name, log);
 
   let state: S = await def.init(ctx);
 
@@ -405,10 +391,8 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     return mailbox.enqueue(async () => {
       if (gate.drop(e, slot, send)) return;
       mailbox.started();
-      ctx.trace = orNewTrace(e.trace);
-      ctx.msgId = e.id ?? "";
-      setMessageDeadline(ctx, e.deadline);
-      log.debug("handling call", { op: e.op, trace: ctx.trace });
+      const callCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id, deadline: e.deadline });
+      log.debug("handling call", { op: e.op, trace: callCtx.trace });
       try {
         const handler = def.handleCall?.[e.op ?? ""];
         if (!handler) {
@@ -428,11 +412,11 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
         // must not be answered (or counted) as if it were.
         let reply: unknown;
         try {
-          const [result, next] = await handler(e.payload, state, ctx);
+          const [result, next] = await handler(e.payload, state, callCtx);
           reply = result;
           state = next;
         } catch (err) {
-          await answerFailedCall(e, ctx.trace, err, send);
+          await answerFailedCall(e, callCtx.trace, err, send);
           return;
         }
         if (dkey) dedup!.put(dkey, reply); // cache only a successful reply
@@ -445,8 +429,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
 
   // onCall is what a received call goes to: the mailbox above, or - for a concurrent web thrall -
   // a pool that runs up to concurrency handlers at once over the state init returned. That state
-  // is captured here and never reassigned, so the handlers share it; each gets its own Ctx, since
-  // trace and msgId differ per request. Idempotency dedup belongs to the mailbox and is not
+  // is captured here and never reassigned, so the handlers share it. Idempotency dedup belongs to the mailbox and is not
   // consulted here (startWeb never asks for it).
   let onCall = mailboxCall;
   let pool: CallPool | undefined;
@@ -456,8 +439,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     onCall = (e, respond, slot) => {
       const send = replier(e, respond);
       const served = calls.submit(e, slot, send, async () => {
-        const reqCtx = newCtx(orNewTrace(e.trace), e.id ?? "");
-        setMessageDeadline(reqCtx, e.deadline);
+        const reqCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id, deadline: e.deadline });
         log.debug("handling call", { op: e.op, trace: reqCtx.trace });
         const handler = def.handleCall?.[e.op ?? ""];
         if (!handler) {
@@ -486,10 +468,8 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   const onCast = (e: Envelope, slot: Slot, ackDurable?: () => Promise<void>): Promise<void> => {
     return mailbox.enqueue(async () => {
       mailbox.started();
-      ctx.trace = orNewTrace(e.trace);
-      ctx.msgId = e.id ?? "";
-      setMessageDeadline(ctx, undefined); // nobody waits for a cast
-      log.debug("handling cast", { op: e.op, trace: ctx.trace });
+      const castCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id }); // no deadline: nobody waits for a cast
+      log.debug("handling cast", { op: e.op, trace: castCtx.trace });
       try {
         const handler = def.handleCast?.[e.op ?? ""];
         if (!handler) return;
@@ -499,7 +479,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
           if (seen) return; // already processed; a durable cast is acked by the durable reader
         }
         try {
-          state = await handler(e.payload, state, ctx);
+          state = await handler(e.payload, state, castCtx);
           if (dkey) dedup!.put(dkey, undefined); // mark processed only after success
         } catch (err) {
           const esc = asEscalate(err);
