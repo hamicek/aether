@@ -1746,16 +1746,22 @@ class SpawnSpec:
     # Request to spawn a child at runtime. Mirrors internal/wire.SpawnSpec: the subset of
     # a manifest thrall relevant to a dynamic child (always local scope, single instance).
     name: str
-    # Exactly one of cmd and exec: cmd is a shell command line (run as `sh -c '<cmd>'`), exec an argv
-    # run directly, without a shell, so its arguments reach the program as written.
+    # Exactly one of cmd and exec (below): cmd is a shell command line, run as `sh -c '<cmd>'`.
     cmd: str = ""
-    exec: list[str] = field(default_factory=list)
     restart: str = ""  # permanent | transient | temporary (default permanent)
     durable: bool = False  # true -> casts go through JetStream
     event_log: bool = False  # true -> provision an event-sourcing log (append/rebuild)
     mailbox_max: int = 0  # mailbox limit in messages (0 = DEFAULT_MAILBOX_MAX)
     mailbox_max_bytes: int = 0  # mailbox limit in bytes (0 = DEFAULT_MAILBOX_MAX_BYTES)
     max_deliver: int = 0  # handler starts a durable cast gets before it is poison (0 = DEFAULT_MAX_DELIVER)
+    # The other way to start: an argv run directly, without a shell, so its arguments reach the program
+    # as written. Last, so that the fields before it keep their positions for positional callers.
+    exec: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # A string is a sequence too: it would go out as an argv of single characters.
+        if isinstance(self.exec, (str, bytes)):
+            raise TypeError("SpawnSpec.exec must be a list of arguments, not a string; use cmd for a shell command line")
 
     def _payload(self) -> dict:
         # Omit empty optional fields for wire parity with the Go/TS json (omitempty).
