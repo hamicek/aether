@@ -634,7 +634,12 @@ deployment in front of **every** process the lord starts - manifest thralls, rep
 spawned at runtime and built-in edge servers: the lord runs `launcher... <argv of the thrall>`
 (`sh -c '<cmd>'` for a `cmd` thrall). The launcher learns the thrall from `AETHER_NAME` /
 `AETHER_APP` (to confine it by name, say) and is expected to `exec` it, so the PID, the process
-group and what the lord signals and measures stay the thrall's. It is a deployment policy: a thrall
+group and what the lord signals and measures stay the thrall's. A launcher that has to outlive the
+start may instead stay the thrall's parent, **in the same process group and session**: the lord
+drains, kills and measures by the group it put the launcher in, so a launcher that moves the thrall
+out of it (`setsid`, `setpgid`, an option like `bwrap --new-session`) leaves a thrall that a stop does
+not reach and the metrics do not see. Such a launcher should wait for the thrall and exit with its
+status, since its exit is what the lord takes for the thrall's. The launcher is a deployment policy: a thrall
 has no override and a spawn request carries no launcher field, so starting a child is no way out of
 the confinement. **The launcher must end its own option parsing** where its arguments end, normally
 with a closing `--` in the manifest (`launcher = ["sandbox", "--profiles", "/etc/sandbox", "--"]`):

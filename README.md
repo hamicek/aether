@@ -527,10 +527,13 @@ The launcher also **finds the thrall's program**: the lord looks up only the lau
 Give absolute paths. A program missing there is refused neither by the manifest load nor by a spawn
 request; the launcher fails to run it, and the thrall goes through the ordinary restarts to a give-up.
 
-It should `exec` the thrall, so the PID the lord supervises, signals and measures is the thrall's own;
-one that keeps running as the thrall's parent works too (drain and stop act on the whole process
-group, and RSS/CPU are summed over it), only the PID shown is then the launcher's. A missing
-launcher program fails the manifest load. Without `exec` and `launcher` nothing changes: `cmd`
+It should `exec` the thrall, so the PID the lord supervises, signals and measures is the thrall's own.
+One that keeps running as the thrall's parent, waits for it and exits with its status works too, only
+the PID shown is then the launcher's - **provided the thrall stays in the launcher's process group and
+session**. Stopping acts on the whole group and RSS/CPU are summed over it, so a launcher must not
+move the thrall out (`setsid`, `bwrap --new-session`): the lord could then neither stop nor measure it.
+
+A missing launcher program fails the manifest load. Without `exec` and `launcher` nothing changes: `cmd`
 manifests run as they always did. Details: [DESIGN.md §9](./DESIGN.md).
 
 Unlike `cmd`, `exec` and `launcher` do not run a script that has no `#!` line: a shell runs such a file

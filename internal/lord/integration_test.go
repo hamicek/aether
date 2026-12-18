@@ -36,6 +36,10 @@ func TestMain(m *testing.M) {
 		runLauncher()
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == parentLauncherArg {
+		runParentLauncher()
+		return
+	}
 	if os.Getenv("AETHER_PROBE") == "1" || (len(os.Args) > 1 && os.Args[1] == probeArg) {
 		runProbe()
 		return

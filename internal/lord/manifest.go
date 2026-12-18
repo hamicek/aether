@@ -33,14 +33,19 @@ type Manifest struct {
 	// manifest thralls, children spawned at runtime and built-in edge servers alike. The lord runs
 	// `launcher... <argv of the thrall>` (`sh -c '<cmd>'` for a cmd thrall) and the launcher learns
 	// which thrall it starts from AETHER_NAME and AETHER_APP - to confine it, say, before it execs it.
-	// The name of a child spawned at runtime is chosen by whoever asked for it, so a launcher that
-	// picks a profile by name must tell such a child apart by AETHER_DYNAMIC (wire.EnvDynamic).
 	// It is a policy of the deployment: a thrall cannot opt out of it, and a spawn request cannot
-	// name another. Whatever follows the launcher's own arguments is the thrall's argv, part of which a
-	// thrall may choose (the exec of a child it spawns), so a launcher that takes options has to end
-	// their parsing there: close its argv with "--". The launcher is expected to exec the thrall, so the PID the lord supervises is
-	// the thrall's; one that keeps running as the thrall's parent works too (the process group holds
-	// both), only the PID is then the launcher's. Empty = no launcher.
+	// name another. Empty = no launcher.
+	//
+	// What the launcher has to keep to:
+	//   - It execs the thrall, so the PID the lord supervises is the thrall's, or it stays the thrall's
+	//     parent in the same process group and session (no setsid), waits for it and exits with its
+	//     status; only the PID is then the launcher's. The lord stops and measures the process group it
+	//     put the launcher in, so a thrall moved out of the group is out of its reach.
+	//   - It ends its own option parsing where its arguments end (close the argv with "--"). What follows
+	//     is the thrall's argv, and a thrall chooses the exec of a child it spawns.
+	//   - If it picks a profile by AETHER_NAME, it keeps a separate, stricter set for runtime children,
+	//     which carry AETHER_DYNAMIC=1 (wire.EnvDynamic): their name is chosen by whoever asked for them.
+	//   - It resolves the program of an exec itself; the lord does not look it up.
 	Launcher []string `toml:"launcher"`
 }
 

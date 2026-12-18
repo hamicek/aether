@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -156,6 +157,7 @@ func TestThrallStartsFromExecWithoutAShell(t *testing.T) {
 	}
 
 	pid := callInt(t, nc, "demo", "bare", "pid")
+	requireGroupLeader(t, pid)
 	l.Stop()
 	waitGroupGone(t, pid)
 }
@@ -181,8 +183,17 @@ func callStrings(t *testing.T, nc *nats.Conn, app, name, op string) []string {
 	return out
 }
 
+// requireGroupLeader checks that pid leads a process group of its own. Call it while the process runs,
+// before waitGroupGone: a group that never existed would look the same as one that is gone.
+func requireGroupLeader(t *testing.T, pid int) {
+	t.Helper()
+	if pgid, err := syscall.Getpgid(pid); err != nil || pgid != pid {
+		t.Fatalf("process group of %d = %d (%v), want the process to lead its own", pid, pgid, err)
+	}
+}
+
 // waitGroupGone waits until no process is left in the process group led by pid - the group the lord
-// put the thrall in.
+// put the thrall in (see requireGroupLeader).
 func waitGroupGone(t *testing.T, pid int) {
 	t.Helper()
 	waitFor(t, 10*time.Second, "the thrall's process group to be gone", func() bool {
@@ -276,6 +287,18 @@ type launch struct {
 	Dynamic string   `json:"dynamic"` // AETHER_DYNAMIC as the launcher found it
 	Argv    []string `json:"argv"`    // the argv after the launcher's own, i.e. the thrall's
 	PID     int      `json:"pid"`
+}
+
+// parentLauncherArg turns the test binary into the other kind of launcher, one that stays the thrall's
+// parent: it starts the thrall as its child, in its own process group, waits and exits with its status.
+const parentLauncherArg = "--aether-parent-launcher"
+
+func runParentLauncher() {
+	thrall := exec.Command(os.Args[2], os.Args[3:]...)
+	thrall.Stdout, thrall.Stderr = os.Stdout, os.Stderr
+	if err := thrall.Run(); err != nil {
+		os.Exit(1)
+	}
 }
 
 // runLauncher is the test launcher: record, then exec the thrall in place of itself.
@@ -407,8 +430,45 @@ func TestLauncherStartsEveryThrall(t *testing.T) {
 		t.Fatalf("launches of dyn = %+v, want the runtime child to go through the launcher too, marked dynamic", dyn)
 	}
 
+	requireGroupLeader(t, pid)
 	l.Stop()
 	waitGroupGone(t, pid)
+}
+
+// TestLauncherMayStayTheParent: a launcher that does not exec the thrall but waits for it as its parent
+// is supervised as a whole, because both are in the group the lord made. Stopping the lord leaves
+// neither behind, whether the thrall answers the drain or has to be killed.
+func TestLauncherMayStayTheParent(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	eth := startEmbedded(t)
+	l := startLord(t, eth, &Manifest{App: "demo", Strategy: "one_for_one", Launcher: []string{exe, parentLauncherArg}, Thralls: []ThrallSpec{
+		{Name: "polite", Exec: probeExec(t), Restart: "permanent", Scope: "local"},
+		// Not a thrall at all: it never hears the drain, so the lord has to signal the group.
+		{Name: "deaf", Exec: []string{"sleep", "60"}, Restart: "permanent", Scope: "local"},
+	}})
+	waitReady(t, eth, "polite")
+
+	polite, deaf := l.childByName("polite").pid(), l.childByName("deaf").pid()
+	requireGroupLeader(t, polite)
+	requireGroupLeader(t, deaf)
+	thrallPID := callInt(t, eth.Conn(), "demo", "polite", "pid")
+	if thrallPID == polite {
+		t.Fatal("the launcher exec'd the thrall, so the test proves nothing about one that stays its parent")
+	}
+	if pgid, err := syscall.Getpgid(thrallPID); err != nil || pgid != polite {
+		t.Fatalf("process group of the thrall = %d (%v), want the launcher's %d", pgid, err, polite)
+	}
+	// The deaf one is only worth testing once its launcher has started it.
+	waitFor(t, 5*time.Second, "the launcher to start the deaf program", func() bool {
+		return exec.Command("pgrep", "-g", strconv.Itoa(deaf), "sleep").Run() == nil
+	})
+
+	l.Stop()
+	waitGroupGone(t, polite)
+	waitGroupGone(t, deaf)
 }
 
 // TestLauncherFrontsEveryManifestChild: the launcher is the deployment's, so every child the lord
