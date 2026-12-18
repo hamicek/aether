@@ -1641,8 +1641,10 @@ during the replay costs at most that one wait. If the consumer still has events 
 gone, or reading fails, `Rebuild` returns an error (`ErrReplayIncomplete` /
 `ReplayIncompleteError` / `ReplayIncomplete`) rather than the partial state: a projection silently
 built from part of the log contradicts "the log is truth", while a failed `init` restarts the
-thrall under supervision. The replay consumer is ephemeral with a 30 s inactivity threshold, so a
-fold that spends longer than the server's default 5 s on one fetched batch does not lose it.
+thrall under supervision. The replay consumer is ephemeral, and the server deletes it when nobody has
+asked it for events for longer than its inactivity threshold. While the replay folds a batch nobody
+does, so the threshold is not the server's default 5 s but 30 s in Go and Python, for batches of 256,
+and 5 minutes in TypeScript, for batches of 512.
 
 An event can also get lost between the server and the replay, when the connection breaks while a batch
 is on its way. The replay consumer of the TypeScript and Python SDKs expects no acks, so the server never

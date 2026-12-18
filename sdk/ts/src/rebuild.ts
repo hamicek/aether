@@ -4,7 +4,7 @@
 // (provisioned opt-in by the lord), independent of the WorkQueue durable mailbox. At-least-once
 // + replay -> the fold must be idempotent.
 
-import { type NatsConnection, type ConsumerInfo, JSONCodec, AckPolicy, DeliverPolicy } from "nats";
+import { type NatsConnection, type ConsumerInfo, JSONCodec, AckPolicy, DeliverPolicy, nanos } from "nats";
 import { jetstreamManagerOf, jetstreamOf } from "./connection";
 import { checkReplay } from "./identity";
 import { Puller, type StreamMessage } from "./pull";
@@ -19,9 +19,13 @@ const jc = JSONCodec();
 // (connection stalled, events lost on the way).
 const REPLAY_IDLE_TIMEOUT_MS = 5_000;
 
-// How many events the replay asks for at once. The more, the fewer round trips; but the server deletes
-// the replay consumer when folding one batch takes longer than its inactive threshold.
+// How many events the replay asks for at once. The more, the fewer round trips.
 const REPLAY_BATCH = 512;
+
+// How long the server keeps the ephemeral replay consumer while no request of the replay waits for
+// events, that is while a batch is being folded. A consumer deleted during the replay would fail it, so
+// this leaves half a second for each event of a batch.
+const REPLAY_INACTIVE_THRESHOLD_MS = 5 * 60_000;
 
 // AppendOpts configures a single append.
 //
@@ -133,7 +137,7 @@ export async function replayEventLog<S>(
   const ci = await jsm.consumers.add(stream, {
     ack_policy: AckPolicy.None,
     deliver_policy: DeliverPolicy.All,
-    inactive_threshold: 30_000_000_000, // 30s in ns; the ephemeral consumer self-cleans
+    inactive_threshold: nanos(REPLAY_INACTIVE_THRESHOLD_MS),
   });
   // The log emptied between the stream info and the consumer (purged or deleted meanwhile).
   if (replayDrained(ci, 0)) return initial;

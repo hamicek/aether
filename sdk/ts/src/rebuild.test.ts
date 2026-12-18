@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { connect as dial, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, Events, type NatsConnection, RetentionPolicy, StorageType } from "nats";
+import { connect, Events, millis, type NatsConnection, RetentionPolicy, StorageType } from "nats";
 import { subjects } from "./subjects";
 import { rebuild, appendEvent, replayEventLog, DuplicateAppendError, ReplayIncompleteError } from "./rebuild";
 import type { Ctx } from "./thrall";
@@ -441,6 +441,20 @@ test.skipIf(!hasServer)(
   },
   15_000,
 );
+
+// The server deletes a consumer from which nobody asks for events, and nobody does while a batch of 512
+// is being folded.
+test.skipIf(!hasServer)("rebuild keeps its consumer while a slow fold works through a batch", async () => {
+  await provision("slowfold");
+  await appendNumbered("slowfold", 1);
+  let threshold = 0;
+  await rebuild(ctxFor("slowfold"), 0, async () => {
+    const [consumer] = await (await nc!.jetstreamManager()).consumers.list(subjects.eventLogStream(app, "slowfold")).next();
+    threshold = millis(consumer!.config.inactive_threshold!);
+    return 0;
+  });
+  expect(threshold / 512).toBeGreaterThan(500);
+});
 
 test.skipIf(!hasServer)("rebuild that misses events in the middle of the log says how many", async () => {
   await provision("missmid");
