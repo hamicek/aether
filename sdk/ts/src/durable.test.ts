@@ -397,6 +397,33 @@ test("a cast larger than the byte limit is still taken and handled", async () =>
   expect(handled).toEqual([0, 1, 2]);
 });
 
+// A batch of 128 such casts is more than the server's max_pending. While the handlers keep the process
+// from reading, the server would disconnect it, and the casts on the way would come again only after
+// the AckWait, behind later ones.
+test("large casts arrive once and in order while the handlers hold the process up", async () => {
+  if (!hasServer) return;
+  const name = "megabytes";
+  await provisionCast(name);
+  const total = 150;
+  await publishLargeCasts(name, 0, total, 900_000);
+
+  const mailbox = new Mailbox(roomy, quiet);
+  const handled: number[] = [];
+  const reader = await startReader(
+    name,
+    mailbox,
+    serialCasts(mailbox, (n) => {
+      Bun.sleepSync(10);
+      handled.push(n);
+    }),
+  );
+  await until(() => handled.length >= total, 10_000);
+  await reader.stop();
+  expect(handled).toEqual(Array.from({ length: total }, (_, i) => i));
+  const info = await consumerInfo(name);
+  expect(info.delivered.consumer_seq).toBe(total); // delivered once each
+}, 20_000);
+
 test("with no room for another cast the reader waits for a release instead of asking again", async () => {
   if (!hasServer) return;
   const name = "noroom";
@@ -424,7 +451,7 @@ test("with no room for another cast the reader waits for a release instead of as
       handled.push(n);
     }),
   );
-  await until(() => mailbox.snapshot().mailbox_depth === 128);
+  await until(() => mailbox.snapshot().mailbox_depth === 100);
   await Bun.sleep(100); // the first batch is in and the reader has found no room
   const askedWhileHeld = asked;
   await Bun.sleep(300); // a reader that polled would ask again and again by now

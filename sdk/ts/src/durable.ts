@@ -14,6 +14,7 @@ import { subjects } from "./subjects";
 import { maxDeliverFromEnv, openDeliveryLedger } from "./deliveries";
 import type { Logger } from "./log";
 import type { Mailbox, Slot } from "./mailbox";
+import { fetchLimit } from "./pull";
 
 // Durable consumer config (mirrors the Go/Python SDKs). ack_wait bounds how long a delivered but
 // unacknowledged cast may sit before the server redelivers it; max_ack_pending caps the casts
@@ -44,6 +45,7 @@ export type DurableCastHandler = (e: Envelope, slot: Slot, ackDurable: () => Pro
 //   - Casts are taken only into the room the mailbox has: a fetch asks for min(128, room), where
 //     room counts the free places and, once the reader knows how large its casts run (the largest
 //     of its previous batch), no more of that size than fit in the free bytes (see Mailbox.room).
+//     It also asks for no more than the server can send at once (see fetchLimit).
 //     With no room the loop waits for the mailbox to change. Every cast holds its place from the
 //     moment it is taken, so mailbox_depth and the bytes count the whole batch, and a backlog of
 //     large casts leaves the byte limit to the calls that arrive while it drains.
@@ -102,7 +104,7 @@ export async function consumeDurableCast(
       }
       let batchLargest = 0;
       try {
-        fetching = await consumer.fetch({ max_messages: batchSize, expires: durableFetchExpiresMs });
+        fetching = await consumer.fetch({ ...fetchLimit(nc, batchSize), expires: durableFetchExpiresMs });
         if (stopping()) break; // stopped while the fetch was being set up, before it could be cut short
         for await (const msg of fetching) {
           if (stopping()) break; // arrived after the stop: left unacknowledged for redelivery
