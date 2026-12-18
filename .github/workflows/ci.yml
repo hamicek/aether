@@ -22,6 +22,13 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./...
+      # A thrall must not read the bus key of another, which an OS user for each of them ensures. Only
+      # root can start processes as other users, so this test skips above and runs here. The binary goes
+      # where those users can reach it.
+      - name: Identities with an OS user per thrall
+        run: |
+          go test -c -o /tmp/lord.test ./internal/lord
+          cd /tmp && sudo AETHER_IDENTITY_LAUNCHER=require ./lord.test -test.v -test.run '^TestIdentityBehindALauncher$'
 
   # The same refusal and the same deadline drop with every pairing of the Go, TypeScript and Python
   # SDKs on the two sides of a call. The test lives in the Go suite (it runs the Go peer in-process
