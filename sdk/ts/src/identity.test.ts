@@ -5,10 +5,12 @@ import { join } from "path";
 import { connect, ErrorCode, nkeys, RetentionPolicy, StorageType, type Msg, type NatsConnection, type Subscription } from "nats";
 import { Client, sendConfirmedCast, startChild, stopChild } from "./client";
 import { open, type Env } from "./connection";
+import { newCtx } from "./ctx";
 import { decode, encode, type Envelope } from "./envelope";
 import { ENV_NKEY, ENV_RIGHTS, identified, mayAnswer, NotAllowedError, openMessage, parseFrom, takeIdentity, unknownCaller } from "./identity";
 import { newLogger } from "./log";
 import { Mailbox, mailboxReceiver } from "./mailbox";
+import { rebuild } from "./rebuild";
 import { request } from "./request";
 import { subjects } from "./subjects";
 
@@ -152,6 +154,8 @@ test("what the manifest does not allow fails at once and reaches nobody", async 
   await expect(sendConfirmedCast(conn, app, "memory", "store", {}, {})).rejects.toBeInstanceOf(NotAllowedError);
   await expect(startChild(conn, { name: "kid", cmd: "true" })).rejects.toBeInstanceOf(NotAllowedError);
   await expect(stopChild(conn, "kid")).rejects.toBeInstanceOf(NotAllowedError);
+  const ctx = newCtx(conn, app, "strict", newLogger({ component: "test" }));
+  await expect(rebuild(ctx, 0, (_event, n) => n)).rejects.toBeInstanceOf(NotAllowedError);
 
   expect(Date.now() - started).toBeLessThan(1000);
   await conn.flush();
