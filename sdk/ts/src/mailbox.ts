@@ -32,7 +32,7 @@ import {
   type Envelope,
   type HeartbeatMetrics,
 } from "./envelope";
-import { ForeignMessageError, mayAnswer, openMessage, ownerOf, parseFrom, type Identity, type Opened } from "./identity";
+import { ForeignMessageError, mayAnswer, openMessage, ownerOf, parseFrom, type Addressed, type Identity, type Opened } from "./identity";
 import type { Logger } from "./log";
 
 // MailboxLimits bound a mailbox: at most max messages and maxBytes bytes of message data.
@@ -307,11 +307,11 @@ export function mailboxReceiver(
   log: Logger,
   identitiesOn: boolean = false,
 ): (msg: MailboxMsg) => void {
-  const verbOf = (subject: string) => (identitiesOn ? parseFrom(subject)?.verb : subject.slice(subject.lastIndexOf(".") + 1));
   return (msg) => {
-    const verb = verbOf(msg.subject);
+    const from = identitiesOn ? parseFrom(msg.subject) : undefined;
+    const verb = identitiesOn ? from?.verb : msg.subject.slice(msg.subject.lastIndexOf(".") + 1);
     if (verb !== "call" && verb !== "cast") return;
-    if (identitiesOn && !mayAnswer(msg)) {
+    if (identitiesOn && !mayAnswer(from, msg.reply)) {
       log.warn("message dropped: it wants its reply elsewhere than in an inbox of its sender", { subject: msg.subject });
       return;
     }
@@ -323,11 +323,11 @@ export function mailboxReceiver(
         return;
       }
       mailbox.refuse();
-      const refused = openOrWarn(identitiesOn, msg, log);
+      const refused = openOrWarn(identitiesOn, from, msg, log);
       if (refused) msg.respond(encode(overloadedReply(refused.e, mailbox.max, mailbox.maxBytes)));
       return;
     }
-    const opened = openOrWarn(identitiesOn, msg, log);
+    const opened = openOrWarn(identitiesOn, from, msg, log);
     if (!opened) {
       mailbox.release(slot);
       return;
@@ -339,11 +339,12 @@ export function mailboxReceiver(
   };
 }
 
-function openOrWarn(identitiesOn: boolean, msg: MailboxMsg, log: Logger): Opened | undefined {
+function openOrWarn(identitiesOn: boolean, from: Addressed | undefined, msg: MailboxMsg, log: Logger): Opened | undefined {
   try {
-    return openMessage(identitiesOn, msg.subject, msg.data);
+    return openMessage(identitiesOn, from, msg.data);
   } catch (err) {
-    log.warn(err instanceof ForeignMessageError ? "message dropped: it is not what its subject says" : "ignoring a message that is not an envelope", { subject: msg.subject, bytes: msg.data.length, err: String(err) });
+    const why = err instanceof ForeignMessageError ? "message dropped: it is not what its subject says" : "ignoring a message that is not an envelope";
+    log.warn(why, { subject: msg.subject, bytes: msg.data.length, err: String(err) });
     return undefined;
   }
 }

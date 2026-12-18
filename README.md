@@ -72,7 +72,7 @@ Everything below is implemented and exercised for real (see the manifests in `ex
 | **Spawn** | ✅ | The lord starts thralls as OS processes, injects the `AETHER_*` env, watches their exit code |
 | **Polyglot SDK** | ✅ | **TS/Bun**, **Python**, **Go** - the same wire contract, indistinguishable to the lord. A thin **C#** client (consume + cast + durable mailbox) for data-processing thralls - see `sdk/csharp` and `examples/csharp-consumer` |
 | **Messaging** | ✅ | `call` (sync request/reply), `cast` (fire-and-forget), a serialized mailbox |
-| **Thrall identities** | ✅ | opt-in for the whole app -> each thrall has a key of its own, may call only what the manifest lists, and a handler knows for certain who is calling (`ctx.Caller()`). Embedded bus, Go SDK - see [Thrall identities](#thrall-identities) |
+| **Thrall identities** | ✅ | opt-in for the whole app -> each thrall has a key of its own, may call only what the manifest lists, and a handler knows for certain who is calling (`ctx.Caller()`). Embedded bus; Go, TypeScript and Python - see [Thrall identities](#thrall-identities) |
 | **Bounded mailbox** | ✅ | every thrall's mailbox is bounded by a count and bytes (default 10,000 messages, 64 MiB, per thrall in the manifest): a call to a full mailbox is refused at once with the retryable `overloaded` error (503 at the ingress), a cast is dropped and counted; visible in `ps`, `describe`, metrics, fleet health and the dashboard. Go + TS + Python - see [Overload](#overload-bounded-mailbox) |
 | **Client** | ✅ | calling a thrall needs only a NATS connection: `thrall.NewClient` / `new Client` / `aether.Client` work outside a handler, address a thrall in another app, carry a trace and an idempotency key; Go adds the typed `CallInto[T]`. Go + TS + Python - see [Calling a thrall](#calling-a-thrall-the-client) |
 | **Typed refusals** | ✅ | `Refuse(code, message)` from a handler -> the caller gets a typed error with a stable machine code, told apart from a failure by type, not by message text; a refusal is not the thrall's last error. Go + TS + Python - see [Refusing a request](#refusing-a-request) |
@@ -1465,16 +1465,19 @@ and lets each do only what its manifest entry says:
   answers whoever calls it. A `[[edge.http]]` server may call what its routes lead to.
 - **Who is calling.** The caller's name is part of the subject, which the server checks against the
   key. A handler reads it from `ctx.Caller()`: `Is("runner")`, `Name`, `Operator`, or `String()` for a
-  log. `from` in the envelope stays what the sender claims; never decide by it. An idempotency key
+  log. In TypeScript it is `ctx.caller` with `is("runner")`, `name`, `operator` and `String(ctx.caller)`,
+  in Python `ctx.caller` with `is_("runner")`, `name`, `operator` and `str(ctx.caller)`. `from` in the envelope stays what the sender claims; never decide by it. An idempotency key
   belongs to its caller: two callers with the same key do not get each other's reply, and a confirmed
   cast of one does not swallow that of the other.
 - **Who is answering.** Every request waits in an inbox of its own whose name nobody can guess, so only
   the thrall that was called can answer. This holds for `ctx.Call` and the thrall client; a request of
-  your own through `ctx.NATS.Request` does not have it.
+  your own on the connection (`ctx.NATS.Request`, `ctx.nats.request`) does not have it.
 - **Refusals are immediate.** A call outside `calls`, `StartChild` without `spawn` and `Rebuild` of a log
-  without `event_log_use = "rebuild"` return `thrall.ErrNotAllowed` at once. What goes past the SDK the
+  without `event_log_use = "rebuild"` return `thrall.ErrNotAllowed` at once (`NotAllowedError` is thrown
+  in TypeScript and raised in Python). What goes past the SDK the
   server drops, and reports on the connection.
-- **Runtime children** get a key too. `SpawnSpec` carries `Calls`, `Grants` and `EventLogUse`; the calls
+- **Runtime children** get a key too. `SpawnSpec` carries `Calls`, `Grants` and `EventLogUse` (`calls`,
+  `grants` and `eventLogUse` in TypeScript, `event_log_use` in Python); the calls
   and grants cannot exceed those of the parent, except that the child may call its parent. Once a child is
   stopped or gone, its key opens nothing and every connection made with it is closed.
 - **The operator CLI** has an identity of its own, `_operator`. `aether up` keeps its key in
@@ -1502,11 +1505,19 @@ What this does not give you:
 - **Keys travel in the environment.** A process of the same OS user can read another's environment, so
   thralls that must not trust each other need an OS user each, which a
   [launcher](#starting-a-thrall-without-a-shell) can give them. The SDK removes the key from its own
-  environment, so programs a thrall starts do not inherit it.
-- **The Go SDK only, for now.** The server refuses a TypeScript, Python or C# thrall on a bus with
-  identities. They are also for the default embedded bus only: not with `mode = "external"`,
-  `[nats.leaf]` or `[nats.security]`.
+  environment, so programs a thrall starts do not inherit it. **On Bun start programs with
+  `env: process.env`**: without it `Bun.spawn` hands down the environment the thrall itself was started
+  with, the key included, and so do `spawnSync` and `execSync` in its older versions.
+- **No streams for a browser.** A thrall may subscribe to its own subjects only, so an `SSEStream` on a
+  bus with identities delivers nothing.
+- **Not in C#, and only on the local bus.** The server refuses a C# thrall on a bus with identities.
+  They work on the default embedded bus only: not with `mode = "external"`, `[nats.leaf]` or
+  `[nats.security]`.
 - **Names are stricter**: letters, digits, `_` and `-` in the names of the app and the thralls.
+
+A Python thrall needs the `nkeys` package to sign in: `pip install 'nats-py[nkeys]'`. Go and TypeScript
+need nothing more. In TypeScript, JetStream is opened without its account check, which no thrall has a
+right to: `ctx.nats.jetstream({ checkAPI: false })`.
 
 Turning identities on or off changes the subject a durable mailbox listens on. The lord replaces an
 empty mailbox on its own. One that still holds casts it keeps and refuses to start, because they would

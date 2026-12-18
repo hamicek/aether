@@ -9,7 +9,7 @@
 import { AckPolicy, DeliverPolicy, millis, nanos, type Consumer, type ConsumerMessages, type JsMsg, type NatsConnection } from "nats";
 import { jetstreamManagerOf, jetstreamOf } from "./connection";
 import type { Envelope } from "./envelope";
-import { ForeignMessageError, openMessage, ownerOf, receiveOn, type Opened } from "./identity";
+import { ForeignMessageError, openMessage, ownerOf, parseFrom, receiveOn, type Opened } from "./identity";
 import { subjects } from "./subjects";
 import { maxDeliverFromEnv, openDeliveryLedger } from "./deliveries";
 import type { Logger } from "./log";
@@ -133,7 +133,7 @@ export async function consumeDurableCast(
   const handle = async ({ msg, slot }: TakenCast): Promise<void> => {
     let opened: Opened;
     try {
-      opened = openMessage(identified, msg.subject, msg.data);
+      opened = openMessage(identified, parseFrom(msg.subject), msg.data);
     } catch (err) {
       // Not an envelope, or not what its subject says: no handler can ever take it, so it is
       // acknowledged rather than redelivered.

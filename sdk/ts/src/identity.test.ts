@@ -6,7 +6,7 @@ import { connect, ErrorCode, nkeys, RetentionPolicy, StorageType, type Msg, type
 import { Client, sendConfirmedCast, startChild, stopChild } from "./client";
 import { open, type Env } from "./connection";
 import { decode, encode, type Envelope } from "./envelope";
-import { ENV_NKEY, ENV_RIGHTS, identified, mayAnswer, NotAllowedError, openMessage, takeIdentity, unknownCaller } from "./identity";
+import { ENV_NKEY, ENV_RIGHTS, identified, mayAnswer, NotAllowedError, openMessage, parseFrom, takeIdentity, unknownCaller } from "./identity";
 import { newLogger } from "./log";
 import { Mailbox, mailboxReceiver } from "./mailbox";
 import { request } from "./request";
@@ -263,24 +263,25 @@ test("a request fails as nc.request does: nobody there, nobody answers, the conn
 test("a message stands by its subject", () => {
   const subject = "aether.app.me.call.runner.find";
   const good = { v: 1, kind: "call", op: "find" };
-  expect(String(openMessage(true, subject, json(good)).caller)).toBe("runner");
-  expect(openMessage(true, "aether.app.me.cast._operator.=", json({ v: 1, kind: "cast" })).caller.operator).toBe(true);
+  expect(String(openMessage(true, parseFrom(subject), json(good)).caller)).toBe("runner");
+  expect(openMessage(true, parseFrom("aether.app.me.cast._operator.="), json({ v: 1, kind: "cast" })).caller.operator).toBe(true);
 
   for (const e of [{ ...good, kind: "cast" }, { ...good, op: "drop" }, { ...good, op: undefined }, { ...good, op: 5 }, { ...good, op: ["find"] }, {}, null, [], 1, "find"]) {
-    expect(() => openMessage(true, subject, json(e))).toThrow();
+    expect(() => openMessage(true, parseFrom(subject), json(e))).toThrow();
   }
-  expect(() => openMessage(true, subject, new TextEncoder().encode("{"))).toThrow();
-  expect(() => openMessage(true, "aether.app.me.call", json(good))).toThrow();
+  expect(() => openMessage(true, parseFrom(subject), new TextEncoder().encode("{"))).toThrow();
+  expect(() => openMessage(true, parseFrom("aether.app.me.call"), json(good))).toThrow();
   // with identities off nothing is checked and nobody is known
-  expect(openMessage(false, subject, json({ ...good, op: "drop" })).caller).toBe(unknownCaller);
+  expect(openMessage(false, undefined, json({ ...good, op: "drop" })).caller).toBe(unknownCaller);
 });
 
 test("a message may want its reply only in an inbox of its sender", () => {
-  const subject = "aether.app.me.call.runner.find";
-  expect(mayAnswer({ subject })).toBe(true);
-  expect(mayAnswer({ subject, reply: "_INBOX.id.runner.x" })).toBe(true);
+  const from = parseFrom("aether.app.me.call.runner.find");
+  expect(mayAnswer(from, undefined)).toBe(true);
+  expect(mayAnswer(from, "_INBOX.id.runner.x")).toBe(true);
+  expect(mayAnswer(undefined, "_INBOX.id.runner.x")).toBe(false);
   for (const reply of ["_INBOX.id.memory.x", "_INBOX.id.runner2.x", "_INBOX.x", "aether.app.memory.call.me.drop", "$JS.API.STREAM.DELETE.x"]) {
-    expect([reply, mayAnswer({ subject, reply })]).toEqual([reply, false]);
+    expect([reply, mayAnswer(from, reply)]).toEqual([reply, false]);
   }
 });
 

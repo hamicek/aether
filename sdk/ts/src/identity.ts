@@ -280,15 +280,14 @@ export class ForeignMessageError extends Error {
   }
 }
 
-// openMessage reads the envelope of a message that came on subject. It throws for a message no handler
-// may see: one that is not an envelope, and with identities on one that does not stand by its subject.
+// openMessage reads the envelope of a message; from is what its subject says about it (parseFrom), which
+// only counts with identities on. It throws for a message no handler may see: one that is not an envelope, and with identities on one that does not stand by its subject.
 // The subject is what the server checked, so the kind and the operation of the envelope must be the ones
 // it names; otherwise a thrall allowed one operation could run another through it, and an answer of the
 // server's that someone had delivered here could pass for a message of theirs.
-export function openMessage(identitiesOn: boolean, subject: string, data: Uint8Array): Opened {
+export function openMessage(identitiesOn: boolean, from: Addressed | undefined, data: Uint8Array): Opened {
   const e = decode(data);
   if (!identitiesOn) return { e, caller: unknownCaller };
-  const from = parseFrom(subject);
   const { kind, op: given } = (e ?? {}) as { kind?: unknown; op?: unknown };
   const op = given ?? "";
   if (!from || kind !== from.verb || typeof op !== "string" || opToken(op) !== from.op) {
@@ -300,8 +299,6 @@ export function openMessage(identitiesOn: boolean, subject: string, data: Uint8A
 // mayAnswer reports whether a message's reply goes to an inbox of whoever sent it. The server checks only
 // that this thrall may publish where it answers, so without this a caller could have the answer sent on
 // as a call of this thrall's, or to somebody who waits for another answer.
-export function mayAnswer(msg: { subject: string; reply?: string }): boolean {
-  if (!msg.reply) return true;
-  const from = parseFrom(msg.subject);
-  return from !== undefined && isInboxOf(from.caller, msg.reply);
+export function mayAnswer(from: Addressed | undefined, reply: string | undefined): boolean {
+  return !reply || (from !== undefined && isInboxOf(from.caller, reply));
 }
