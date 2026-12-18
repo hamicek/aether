@@ -69,7 +69,7 @@ func rolePermissions(role Role) *natsserver.Permissions {
 		// client, outside the creator's publish permissions, so a stream of the operator's own could
 		// forward its messages into any runtime KV bucket (a rollup header wipes the bucket) or onto
 		// LordCtl, around every publish deny below. A stream created ahead of the lord under the name
-		// of a future mailbox or event log would also be adopted by the lord as it finds it.
+		// of a future mailbox or event log would also keep the lord from starting the thrall.
 		"$JS.API.STREAM.CREATE.*",
 		"$JS.API.STREAM.RESTORE.*",
 		"$JS.API.STREAM.TEMPLATE.CREATE.*",

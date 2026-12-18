@@ -841,7 +841,15 @@ independent of the application host. Full model: [DESIGN.md §13](./DESIGN.md).
 
 The lord creates the mailbox stream without size or age limits on purpose: a limit could only
 discard stored casts or refuse new ones. Bound the total with the NATS account's JetStream limits
-instead ([DESIGN.md §13d](./DESIGN.md)). How a slow handler and a cast that keeps crashing the
+instead ([DESIGN.md §13d](./DESIGN.md)).
+
+If a stream with the name of the mailbox or of the [event log](#event-sourced-rebuild) is already
+there, the lord takes it over only when it would treat messages the same way as one of its own. A stream
+on another subject, with another retention policy, or one that republishes messages stops the start, and
+the error says what is wrong. Correct the stream or delete it together with its messages; the lord never
+does either. Limits, replicas, placement and compression are yours to set ([DESIGN.md §13](./DESIGN.md)).
+
+How a slow handler and a cast that keeps crashing the
 thrall are handled: [Overload](#overload-bounded-mailbox).
 
 ### Confirmed cast
@@ -892,7 +900,7 @@ event_log_use = "rebuild"       # or "audit"; declares what the log is for - see
 > `event_log_use`: `"rebuild"` + a bound is a **config error** (`aether up` fails, telling you to
 > drop the bound or switch to `"audit"`); `"audit"` + a bound is fine and silent; leaving it unset
 > keeps the old behaviour - a bound just logs a startup warning. Leave the log unbounded if you
-> rebuild from it.
+> rebuild from it. The same holds for a size or per-subject limit set on the stream itself.
 
 A thrall `Append`s domain events as it handles messages, and `Rebuild`s its state from the log
 in `init` (works for both the GenServer and the FSM behaviour, since both have an `init`):
