@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -403,6 +404,41 @@ func TestRebuildHandsOverEventsWithAStatus(t *testing.T) {
 				t.Errorf("the replay took %v", took)
 			}
 		})
+	}
+}
+
+// An event that the server sent but the replay never got leaves a gap in what is delivered. The events
+// behind it must not pass for the whole log.
+func TestRebuildNoticesLostEvents(t *testing.T) {
+	ctx := embeddedCtx(t, "es", "lost")
+	js, err := ctx.NATS.JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	const total, lost = replayBatch + 44, 10
+	for i := range total {
+		if _, err := js.Publish(wire.EventLog(ctx.App, ctx.Name), []byte(strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stream := wire.EventLogStream(ctx.App, ctx.Name)
+	folded := 0
+	_, err = Rebuild(ctx, 0, func(_ json.RawMessage, state int) (int, error) {
+		if folded++; folded == 1 {
+			// The first batch is here; somebody else takes the events that come next.
+			for name := range js.ConsumerNames(stream) {
+				if msgs, _, err := fetchWithin(openPuller(t, ctx.NATS, stream, name), 5*time.Second, lost); err != nil || len(msgs) != lost {
+					t.Errorf("took %d events, %v", len(msgs), err)
+				}
+			}
+		}
+		return state + 1, nil
+	})
+	if !errors.Is(err, ErrReplayIncomplete) || !strings.Contains(fmt.Sprint(err), "10 delivered events did not arrive") {
+		t.Errorf("replayed %d of %d events: %v, want %v", folded, total, err, ErrReplayIncomplete)
+	}
+	if folded != replayBatch {
+		t.Errorf("folded %d events, want the %d before the gap", folded, replayBatch)
 	}
 }
 

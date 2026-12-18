@@ -34,7 +34,7 @@ const (
 	// replayBatch is how many events Rebuild fetches from the replay consumer at once.
 	replayBatch = 256
 	// replayFetchWait bounds how long Rebuild waits for the next batch before it checks whether
-	// the log has anything left to deliver.
+	// the log has anything left to deliver. The fetch gives up a little sooner (see puller.fetch).
 	replayFetchWait = 5 * time.Second
 	// replayInactiveThreshold is how long the server keeps the ephemeral replay consumer without
 	// an outstanding fetch. The server default (5 s) is shorter than a slow fold may need for a
@@ -190,6 +190,11 @@ func rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, stat
 			meta, err := m.Metadata()
 			if err != nil {
 				return state, replayIncomplete(seq, last, fmt.Errorf("event metadata: %w", err))
+			}
+			// The consumer numbers what it delivers. An event that got lost on the way, as when the
+			// connection broke, comes again only after its ack wait, behind the events that follow it.
+			if meta.Sequence.Consumer != delivered+1 {
+				return state, replayIncomplete(seq, last, fmt.Errorf("%d delivered events did not arrive", meta.Sequence.Consumer-delivered-1))
 			}
 			state, err = fold(m.Data, state)
 			if err != nil {
