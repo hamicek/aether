@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -68,16 +69,24 @@ type child struct {
 }
 
 // env builds the environment injected into a thrall process: the bus address and identity,
-// the durable flag, the (paths to) TLS/nkey material for a secured bus, the lord's logging
+// the runtime-child mark, the durable flag, the (paths to) TLS/nkey material for a secured bus, the lord's logging
 // configuration so the thrall logs in the same format and level, and the mailbox limits the
 // manifest sets. Secrets stay in files - only their paths are passed, never the key material
 // itself.
 func (c *child) env() []string {
-	env := append(os.Environ(),
+	// The mark of a runtime child is the lord's word about this process, so one the lord itself
+	// inherited (it may run under another lord) is dropped rather than passed on.
+	inherited := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.HasPrefix(kv, wire.EnvDynamic+"=")
+	})
+	env := append(inherited,
 		"AETHER_NATS_URL="+c.natsURL,
 		"AETHER_APP="+c.app,
 		"AETHER_NAME="+c.spec.Name,
 	)
+	if c.dynamic {
+		env = append(env, wire.EnvDynamic+"=1")
+	}
 	if c.spec.Durable {
 		env = append(env, "AETHER_DURABLE=1")
 	}

@@ -233,16 +233,18 @@ const envLauncherLog = "AETHER_TEST_LAUNCHER_LOG"
 
 // launch is what the test launcher saw when the lord started it.
 type launch struct {
-	Name string   `json:"name"`
-	App  string   `json:"app"`
-	Argv []string `json:"argv"` // the argv after the launcher's own, i.e. the thrall's
-	PID  int      `json:"pid"`
+	Name    string   `json:"name"`
+	App     string   `json:"app"`
+	Dynamic string   `json:"dynamic"` // AETHER_DYNAMIC as the launcher found it
+	Argv    []string `json:"argv"`    // the argv after the launcher's own, i.e. the thrall's
+	PID     int      `json:"pid"`
 }
 
 // runLauncher is the test launcher: record, then exec the thrall in place of itself.
 func runLauncher() {
 	argv := os.Args[2:]
-	rec, _ := json.Marshal(launch{Name: os.Getenv("AETHER_NAME"), App: os.Getenv("AETHER_APP"), Argv: argv, PID: os.Getpid()})
+	rec, _ := json.Marshal(launch{Name: os.Getenv("AETHER_NAME"), App: os.Getenv("AETHER_APP"),
+		Dynamic: os.Getenv(wire.EnvDynamic), Argv: argv, PID: os.Getpid()})
 	f, err := os.OpenFile(os.Getenv(envLauncherLog), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		os.Exit(3)
@@ -345,8 +347,8 @@ func TestLauncherStartsEveryThrall(t *testing.T) {
 	waitReady(t, eth, "shelled")
 
 	boxed := launchesOf(t, log, "boxed")
-	if len(boxed) != 1 || boxed[0].App != "demo" || !slices.Equal(boxed[0].Argv, boxedArgv) {
-		t.Fatalf("launches of boxed = %+v, want one in app demo with argv %q", boxed, boxedArgv)
+	if len(boxed) != 1 || boxed[0].App != "demo" || boxed[0].Dynamic != "" || !slices.Equal(boxed[0].Argv, boxedArgv) {
+		t.Fatalf("launches of boxed = %+v, want one in app demo, not marked dynamic, with argv %q", boxed, boxedArgv)
 	}
 	if shelled := launchesOf(t, log, "shelled"); len(shelled) != 1 || !slices.Equal(shelled[0].Argv, []string{"sh", "-c", probeCmd(t)}) {
 		t.Fatalf("launches of shelled = %+v, want one with argv sh -c <cmd>", shelled)
@@ -363,8 +365,8 @@ func TestLauncherStartsEveryThrall(t *testing.T) {
 		t.Fatalf("spawn reply status = %q, want ok (err=%+v)", reply.Status, reply.Error)
 	}
 	waitReady(t, eth, "dyn")
-	if dyn := launchesOf(t, log, "dyn"); len(dyn) != 1 || !slices.Equal(dyn[0].Argv, probeExec(t)) {
-		t.Fatalf("launches of dyn = %+v, want the runtime child to go through the launcher too", dyn)
+	if dyn := launchesOf(t, log, "dyn"); len(dyn) != 1 || dyn[0].Dynamic != "1" || !slices.Equal(dyn[0].Argv, probeExec(t)) {
+		t.Fatalf("launches of dyn = %+v, want the runtime child to go through the launcher too, marked dynamic", dyn)
 	}
 
 	l.Stop()

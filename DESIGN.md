@@ -116,7 +116,7 @@ a compose example.
 
 The lord spawns thralls as OS processes (a `cmd` through `sh -c`, an `exec` argv directly, either
 behind the deployment's `launcher` if it has one - §9) and injects the env `AETHER_NATS_URL`,
-`AETHER_APP`, `AETHER_NAME`. Through the SDK a thrall connects, subscribes to its subjects, and starts beating a
+`AETHER_APP`, `AETHER_NAME`, plus `AETHER_DYNAMIC=1` for a child spawned at runtime. Through the SDK a thrall connects, subscribes to its subjects, and starts beating a
 heartbeat.
 
 **The key principle for future scaling: the SDK never talks to the lord directly - only to the ether
@@ -640,6 +640,10 @@ with a closing `--` in the manifest (`launcher = ["sandbox", "--profiles", "/etc
 the argv that follows is partly chosen by thralls (the `exec` of a child they spawn), and many option
 parsers accept options anywhere on the line, the last one winning. The lord refuses an `exec` whose
 program starts with `-`, but it cannot tell the launcher which of the later arguments are not its own.
+**A launcher that picks a profile by name must keep a separate, stricter set for runtime children**:
+their name is chosen by the thrall that asks for them, and any name the manifest does not use is
+accepted. The lord marks such a child with `AETHER_DYNAMIC=1`; a manifest thrall or an edge server
+never carries the variable, not even when the lord's own environment does.
 A missing launcher program fails the load. A script needs its `#!` line to be run
 from `exec` or as the launcher: the shell behind `cmd` falls back to interpreting a file without one,
 the operating system refuses it (`ENOEXEC`). The load only looks the program up, so such a script fails

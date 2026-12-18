@@ -33,6 +33,8 @@ type Manifest struct {
 	// manifest thralls, children spawned at runtime and built-in edge servers alike. The lord runs
 	// `launcher... <argv of the thrall>` (`sh -c '<cmd>'` for a cmd thrall) and the launcher learns
 	// which thrall it starts from AETHER_NAME and AETHER_APP - to confine it, say, before it execs it.
+	// The name of a child spawned at runtime is chosen by whoever asked for it, so a launcher that
+	// picks a profile by name must tell such a child apart by AETHER_DYNAMIC (wire.EnvDynamic).
 	// It is a policy of the deployment: a thrall cannot opt out of it, and a spawn request cannot
 	// name another. Whatever follows the launcher's own arguments is the thrall's argv, part of which a
 	// thrall may choose (the exec of a child it spawns), so a launcher that takes options has to end

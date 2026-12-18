@@ -7,6 +7,11 @@ const (
 	OpStop  = "stop"
 )
 
+// EnvDynamic is set to "1" in the environment of a child started at runtime (OpSpawn), and absent
+// from every process the lord starts from its manifest. A launcher needs it: a runtime child's
+// AETHER_NAME is chosen by whoever asked for the child, so it is no proof of which thrall this is.
+const EnvDynamic = "AETHER_DYNAMIC"
+
 // SpawnSpec is the request payload to start a child at runtime - the subset of a
 // manifest thrall relevant to a dynamic child. A dynamic child is always local scope
 // and single instance; Replicas and Scope are not part of the runtime API.

@@ -515,6 +515,12 @@ above): what follows is the thrall's argv, and a thrall chooses the `exec` of th
 The lord refuses an `exec` whose program starts with `-`; options further on are the launcher's to
 leave alone.
 
+**The name of a child started at runtime is chosen by the thrall that asks for it** (the lord refuses
+only the names the manifest uses), so it proves nothing. The lord marks such a child with
+`AETHER_DYNAMIC=1` in its environment, which manifest thralls and edge servers never carry. A launcher
+that picks a profile by `AETHER_NAME` must use a separate, stricter set of profiles when it sees the
+mark, or a confined thrall could start a child under the name of a better profile.
+
 It should `exec` the thrall, so the PID the lord supervises, signals and measures is the thrall's own;
 one that keeps running as the thrall's parent works too (drain and stop act on the whole process
 group, and RSS/CPU are summed over it), only the PID shown is then the launcher's. A missing
