@@ -3,6 +3,7 @@ package identity
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/nats-io/nats.go"
@@ -15,17 +16,9 @@ import (
 // returns a connection as its SDK would open it. Nothing here talks to a server.
 func startedAs(t *testing.T, rights string) *nats.Conn {
 	t.Helper()
-	kp, err := nkeys.CreateUser()
-	if err != nil {
-		t.Fatal(err)
-	}
-	seed, err := kp.Seed()
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv("AETHER_APP", "app")
 	t.Setenv("AETHER_NAME", "me")
-	t.Setenv(wire.EnvNkey, string(seed))
+	t.Setenv(wire.EnvNkey, newSeed(t))
 	t.Setenv(wire.EnvRights, rights)
 	t.Cleanup(func() { own.Store(nil) })
 	opts, err := FromEnv()
@@ -108,15 +101,29 @@ func TestFromEnvTakesTheKeyOut(t *testing.T) {
 }
 
 func TestFromEnvRefusesWhatItCannotRead(t *testing.T) {
-	for what, env := range map[string][2]string{
-		"a broken key":  {"SUnot-a-seed", `{"calls":[]}`},
-		"no rights":     {"SUnot-a-seed", ""},
-		"a broken rule": {"SUnot-a-seed", `{"calls":["a b"]}`},
+	const rights = `{"calls":[]}`
+	for _, c := range []struct{ what, seed, rights, want string }{
+		{"a broken key", "SUnot-a-seed", rights, "nkey seed"},
+		{"no rights", newSeed(t), "", wire.EnvRights},
+		{"a broken rule", newSeed(t), `{"calls":["a b"]}`, "does not name a thrall"},
 	} {
-		t.Setenv(wire.EnvNkey, env[0])
-		t.Setenv(wire.EnvRights, env[1])
-		if _, err := FromEnv(); err == nil {
-			t.Errorf("%s passed", what)
+		t.Setenv(wire.EnvNkey, c.seed)
+		t.Setenv(wire.EnvRights, c.rights)
+		if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", c.what, err, c.want)
 		}
 	}
+}
+
+func newSeed(t *testing.T) string {
+	t.Helper()
+	kp, err := nkeys.CreateUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, err := kp.Seed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(seed)
 }
