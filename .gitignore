@@ -2,6 +2,7 @@
 /bin/
 *.test
 .aether-endpoint
+.aether-operator.nk
 # stray binaries from `go build ./examples/<name>` without -o (named after the dir)
 /scada-spike
 /session-scada

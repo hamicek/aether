@@ -6,6 +6,7 @@ bin/
 **/dist
 *.log
 .aether-endpoint
+.aether-operator.nk
 **/.aether-store
 **/data
 # Editor / OS cruft
