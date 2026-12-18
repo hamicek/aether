@@ -285,15 +285,14 @@ test.skipIf(!hasServer)("rebuild of a log whose every message was purged returns
   expect(got).toBe("initial");
 });
 
-// 300 events are more than one pull (256), so the replay still needs the consumer after the
+// 600 events are more than one batch (512), so the replay still needs the consumer after the
 // first event; the fold deletes it there, and the replay must fail rather than return the
-// events folded so far as the whole log. Servers that do not report the deleted consumer to
-// consume() leave it to the idle watchdog, so the test uses a short idle timeout.
+// events folded so far as the whole log.
 test.skipIf(!hasServer)(
   "rebuild whose replay consumer is deleted mid-replay rejects with ReplayIncompleteError",
   async () => {
     await provision("lost");
-    for (let n = 1; n <= 300; n++) {
+    for (let n = 1; n <= 600; n++) {
       await appendEvent(nc!, app, "lost", { n });
     }
     const stream = subjects.eventLogStream(app, "lost");
@@ -318,18 +317,17 @@ test.skipIf(!hasServer)(
     );
     expect(err).toBeInstanceOf(ReplayIncompleteError);
     const incomplete = err as ReplayIncompleteError;
-    expect(incomplete.lastSeq).toBe(300);
-    expect(incomplete.replayedSeq).toBeLessThan(300);
+    expect(incomplete.lastSeq).toBe(600);
+    expect(incomplete.replayedSeq).toBeLessThan(600);
   },
   10_000,
 );
 
-// The watchdog: delivery stops without the client being told (here the server process is
+// Delivery stops without the client being told (here the server process is
 // frozen with SIGSTOP once the first event is folded, on a server of its own so the other tests
-// are unaffected). consume() alone would wait forever; the replay must give up after the idle
-// timeout. The timeout is the internal replayEventLog parameter, to keep the test short. The
-// log is several pulls long: consume() pulls ahead of the fold, and a log it could receive
-// whole before the server freezes would end complete instead of stalling.
+// are unaffected). The replay must give up after the idle timeout, which is the internal
+// replayEventLog parameter, to keep the test short. The log is several batches long: one that
+// arrived whole before the server freezes would end complete instead of stalling.
 test.skipIf(!hasServer)(
   "rebuild whose delivery stalls rejects with ReplayIncompleteError after the idle timeout",
   async () => {
@@ -380,11 +378,10 @@ test.skipIf(!hasServer)(
   10_000,
 );
 
-// The log is purged from inside the fold, on the first event of a log larger than one pull. The
+// The log is purged from inside the fold, on the first event of a log larger than one batch. The
 // events already delivered still count the purged ones as pending, so the replay waits for more;
 // after the idle timeout the replay consumer has nothing left to deliver, so the replay is
-// complete with what was delivered before the purge. How many events that is depends on how far
-// consume() had pulled ahead, so the test checks the result is exactly what was folded.
+// complete with the batch that was delivered before the purge.
 test.skipIf(!hasServer)(
   "rebuild of a log purged during the replay resolves with the events delivered before the purge",
   async () => {
@@ -447,22 +444,22 @@ test.skipIf(!hasServer)(
 
 test.skipIf(!hasServer)("rebuild that misses events in the middle of the log says how many", async () => {
   await provision("missmid");
-  await appendNumbered("missmid", 500);
+  await appendNumbered("missmid", 600);
   const folded: number[] = [];
   const replay = rebuild(ctxFor("missmid"), 0, async (event) => {
     if (folded.length === 0) await takeFromReplay("missmid", 7);
     return folded.push(eventNumber(event));
   });
   await expect(replay).rejects.toBeInstanceOf(ReplayIncompleteError);
-  await expect(replay).rejects.toMatchObject({ replayedSeq: folded.length, lastSeq: 500 });
+  await expect(replay).rejects.toMatchObject({ replayedSeq: 512, lastSeq: 600 });
   await expect(replay).rejects.toThrow(": 7 delivered events did not arrive");
-  expect(folded).toEqual(oneTo(folded.length));
+  expect(folded).toEqual(oneTo(512));
 });
 
 // No later event tells of the loss here; the replay learns of it from the consumer.
 test.skipIf(!hasServer)("rebuild that misses the end of the log says how many events", async () => {
   await provision("missend");
-  await appendNumbered("missend", 110); // consume() asks for 100 at first
+  await appendNumbered("missend", 522); // a batch of 512, and 10 more
   let folded = 0;
   const replay = replayEventLog(
     ctxFor("missend"),
@@ -474,10 +471,10 @@ test.skipIf(!hasServer)("rebuild that misses the end of the log says how many ev
     300,
   );
   await expect(replay).rejects.toThrow("with 0 events still to deliver and 10 that did not arrive");
-  expect(folded).toBe(100);
+  expect(folded).toBe(512);
 });
 
-// Asked for 256 events at once, the server would have more to send than its max_pending while the
+// Asked for 512 events at once, the server would have more to send than its max_pending while the
 // first fold holds the client up, and would disconnect it.
 test.skipIf(!hasServer)(
   "rebuild of a log with large events folds all of them over one connection",
@@ -502,18 +499,30 @@ test.skipIf(!hasServer)(
   30_000,
 );
 
+// Events of any size up to the server's limit have to get through, whatever the order in which they fill
+// up a batch: when the next one does not fit into what is left of it, it must come in another.
 test.skipIf(!hasServer)(
-  "rebuild folds events as large as the server takes, also when only one fits into a request",
+  "rebuild folds events of any size up to the largest the server takes",
   async () => {
-    const maxPayload = 12 * 1024 * 1024; // more than a replay asks for of smaller events
+    const MiB = 1024 * 1024;
+    const maxPayload = 12 * MiB; // more than a replay asks for of smaller events
     const own = await startServer(`max_payload: ${maxPayload}`);
     const conn = await connect({ servers: own.url });
+    const envelope = JSON.stringify({ n: 10, pad: "" }).length;
+    const logs: Record<string, number[]> = {
+      largest: Array.from({ length: 9 }, () => maxPayload - envelope),
+      five: Array.from({ length: 12 }, () => 5 * MiB),
+      three: Array.from({ length: 20 }, () => 3 * MiB),
+      mixed: Array.from({ length: 24 }, (_, i) => [6 * MiB, 10, 3 * MiB, 11 * MiB][i % 4]!),
+    };
     try {
-      await provision("largest", conn);
-      const envelope = JSON.stringify({ n: 1, pad: "" }).length;
-      await appendNumbered("largest", 9, maxPayload - envelope, conn);
-      const folded = await rebuild(ctxFor("largest", conn), [] as number[], (event, acc) => [...acc, eventNumber(event)]);
-      expect(folded).toEqual(oneTo(9));
+      for (const [name, sizes] of Object.entries(logs)) {
+        await provision(name, conn);
+        for (const [i, size] of sizes.entries()) await appendEvent(conn, app, name, { n: i + 1, pad: "x".repeat(size) });
+        const folded = await replayEventLog(ctxFor(name, conn), [] as number[], (event, acc) => [...acc, eventNumber(event)], 1_000);
+        expect(folded).toEqual(oneTo(sizes.length));
+        await (await conn.jetstreamManager()).streams.delete(subjects.eventLogStream(app, name));
+      }
     } finally {
       await conn.close();
       await stopServer(own);
@@ -521,3 +530,17 @@ test.skipIf(!hasServer)(
   },
   30_000,
 );
+
+test.skipIf(!hasServer)("rebuild over a connection that closes for good rejects at once", async () => {
+  await provision("closed");
+  await appendNumbered("closed", 600);
+  const conn = await connect({ servers: [...servers][0].url });
+  const start = Date.now();
+  let folded = 0;
+  const replay = rebuild(ctxFor("closed", conn), 0, async () => {
+    if (folded === 0) await conn.close();
+    return ++folded;
+  });
+  await expect(replay).rejects.toBeInstanceOf(ReplayIncompleteError);
+  expect(Date.now() - start).toBeLessThan(2_000);
+});

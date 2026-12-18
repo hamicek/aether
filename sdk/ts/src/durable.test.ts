@@ -451,7 +451,7 @@ test("with no room for another cast the reader waits for a release instead of as
       handled.push(n);
     }),
   );
-  await until(() => mailbox.snapshot().mailbox_depth === 100);
+  await until(() => mailbox.snapshot().mailbox_depth === 128);
   await Bun.sleep(100); // the first batch is in and the reader has found no room
   const askedWhileHeld = asked;
   await Bun.sleep(300); // a reader that polled would ask again and again by now

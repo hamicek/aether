@@ -19,7 +19,7 @@
 // created, it is off (one warning at startup), and when the KV fails on a cast, the handler runs
 // without a count (one warning per episode of failures).
 
-import { StorageType, type JsMsg, type KV, type NatsConnection } from "nats";
+import { StorageType, type DeliveryInfo, type KV, type NatsConnection } from "nats";
 import { jetstreamOf } from "./connection";
 import { DEFAULT_MAX_DELIVER, ENV_MAX_DELIVER } from "./envelope";
 import { positiveInt } from "./mailbox";
@@ -94,7 +94,7 @@ export class DeliveryLedger {
 
   // begin decides about a cast whose turn has come, before its handler runs (see Attempt). It never
   // rejects: whatever the ledger cannot read or write, it lets run.
-  async begin(msg: Pick<JsMsg, "info">): Promise<Attempt> {
+  async begin(msg: { info: Pick<DeliveryInfo, "deliveryCount" | "streamSequence"> }): Promise<Attempt> {
     const { deliveryCount, streamSequence } = msg.info;
     if (this.kv === undefined || deliveryCount <= 1) return uncounted;
     const kv = this.kv;

@@ -6,7 +6,7 @@
 // they hold no place in the mailbox and cannot be reported as in progress, so a slow handler let
 // the casts behind it outlive their AckWait and be delivered a second time.
 
-import { AckPolicy, DeliverPolicy, millis, nanos, type Consumer, type ConsumerMessages, type JsMsg, type NatsConnection } from "nats";
+import { AckPolicy, DeliverPolicy, millis, nanos, type Consumer, type NatsConnection } from "nats";
 import { jetstreamManagerOf, jetstreamOf } from "./connection";
 import type { Envelope } from "./envelope";
 import { ForeignMessageError, openMessage, ownerOf, parseFrom, receiveOn, type Opened } from "./identity";
@@ -14,7 +14,7 @@ import { subjects } from "./subjects";
 import { maxDeliverFromEnv, openDeliveryLedger } from "./deliveries";
 import type { Logger } from "./log";
 import type { Mailbox, Slot } from "./mailbox";
-import { fetchLimit } from "./pull";
+import { Puller, type StreamMessage } from "./pull";
 
 // Durable consumer config (mirrors the Go/Python SDKs). ack_wait bounds how long a delivered but
 // unacknowledged cast may sit before the server redelivers it; max_ack_pending caps the casts
@@ -26,9 +26,9 @@ const durableMaxAckPending = 512;
 
 // One fetch asks for at most this many casts, and never for more than the mailbox has room for.
 const durableBatchSize = 128;
-// How long one fetch stays open. Each cast is handed over the moment it arrives, so this adds no
-// latency: it only spaces the pull requests of an idle thrall, and closing the mailbox cuts it short.
-const durableFetchExpiresMs = 5_000;
+// How long one fetch waits for the first cast. It ends as soon as there is one, so this adds no latency:
+// it only spaces the pull requests of an idle thrall, and closing the mailbox cuts it short.
+const durableFetchTimeoutMs = 5_000;
 // The pause after a failed fetch before the next one, so a missing consumer does not spin.
 const durableRetryMs = 1_000;
 
@@ -45,7 +45,7 @@ export type DurableCastHandler = (e: Envelope, slot: Slot, ackDurable: () => Pro
 //   - Casts are taken only into the room the mailbox has: a fetch asks for min(128, room), where
 //     room counts the free places and, once the reader knows how large its casts run (the largest
 //     of its previous batch), no more of that size than fit in the free bytes (see Mailbox.room).
-//     It also asks for no more than the server can send at once (see fetchLimit).
+//     It also asks for no more bytes than the server can send at once (see pull.ts).
 //     With no room the loop waits for the mailbox to change. Every cast holds its place from the
 //     moment it is taken, so mailbox_depth and the bytes count the whole batch, and a backlog of
 //     large casts leaves the byte limit to the calls that arrive while it drains.
@@ -81,12 +81,11 @@ export async function consumeDurableCast(
   const identified = ownerOf(nc) !== undefined;
   const stopping = () => mailbox.closed || nc.isClosed();
 
-  // A fetch in progress is cut short the moment the loop is to stop, so an idle durable thrall
-  // drains at once instead of waiting out the fetch.
-  let fetching: ConsumerMessages | undefined;
-  const stopFetching = () => fetching?.stop();
-  void mailbox.whenClosed().then(stopFetching);
-  void nc.closed().then(stopFetching);
+  // Closing the puller cuts a fetch in progress short the moment the loop is to stop, so an idle
+  // durable thrall drains at once instead of waiting out the fetch.
+  const casts = new Puller(nc, subjects.stream(app, name), name);
+  void mailbox.whenClosed().then(() => casts.close());
+  void nc.closed().then(() => casts.close());
 
   // take runs ahead of the handlers: it fetches into the mailbox's room while they work through
   // what it has taken, so the next batch is on its way before the last one is done. The size of a
@@ -102,24 +101,17 @@ export async function consumeDurableCast(
         await mailbox.whenReleased();
         continue;
       }
-      let batchLargest = 0;
       try {
-        fetching = await consumer.fetch({ ...fetchLimit(nc, batchSize), expires: durableFetchExpiresMs });
-        if (stopping()) break; // stopped while the fetch was being set up, before it could be cut short
-        for await (const msg of fetching) {
-          if (stopping()) break; // arrived after the stop: left unacknowledged for redelivery
-          batchLargest = Math.max(batchLargest, msg.data.length);
-          taken.take(msg);
-        }
+        const batch = await casts.fetch(batchSize, durableFetchTimeoutMs);
+        if (stopping()) break; // what arrived by then is left unacknowledged for redelivery
+        for (const msg of batch) taken.take(msg);
+        // A batch that brought nothing tells nothing new.
+        if (batch.length > 0) largest = Math.max(...batch.map((msg) => msg.data.length));
       } catch (err) {
         if (stopping()) break;
         log.warn("fetching durable casts failed; retrying", { err: String(err) });
         await Promise.race([pause(durableRetryMs), mailbox.whenClosed(), nc.closed()]);
-      } finally {
-        fetching?.stop();
-        fetching = undefined;
       }
-      if (batchLargest > 0) largest = batchLargest; // a batch that brought nothing tells nothing new
     }
     taken.close();
   };
@@ -157,7 +149,7 @@ export async function consumeDurableCast(
       // exits right after it.
       await onCast(e, slot, async () => {
         await attempt.end();
-        await msg.ackAck();
+        await msg.ackSync();
       });
     } catch (err) {
       // onCast answers its handler's failures itself; this one happened outside the handler.
@@ -170,7 +162,7 @@ export async function consumeDurableCast(
   // giveUp ends a poison cast unhandled: terminated (on a WorkQueue stream, removed), its ledger key
   // deleted, counted and logged. Should the termination itself fail (the connection is gone), the
   // key stays, so the cast is given up at once when it comes back.
-  const giveUp = async (msg: JsMsg, e: Envelope, slot: Slot, starts: number, end: () => Promise<void>): Promise<void> => {
+  const giveUp = async (msg: StreamMessage, e: Envelope, slot: Slot, starts: number, end: () => Promise<void>): Promise<void> => {
     try {
       msg.term();
     } catch (err) {
@@ -192,7 +184,7 @@ export async function consumeDurableCast(
     });
   };
 
-  const acknowledge = (msg: JsMsg): void => {
+  const acknowledge = (msg: StreamMessage): void => {
     try {
       msg.ack();
     } catch (err) {
@@ -260,7 +252,7 @@ function pause(ms: number): Promise<void> {
 
 // TakenCast is a cast taken from the stream, with the place it holds in the mailbox.
 interface TakenCast {
-  readonly msg: JsMsg;
+  readonly msg: StreamMessage;
   readonly slot: Slot;
 }
 
@@ -271,7 +263,7 @@ interface TakenCast {
 // them with this process. An idle thrall has no ticker.
 class TakenCasts {
   private readonly waiting: TakenCast[] = [];
-  private readonly unacked = new Set<JsMsg>();
+  private readonly unacked = new Set<StreamMessage>();
   private ticker: ReturnType<typeof setInterval> | undefined;
   private wakeNext: (() => void) | undefined;
   private closed = false;
@@ -283,7 +275,7 @@ class TakenCasts {
   ) {}
 
   // take queues a cast just taken from the stream: it holds its place in the mailbox from now on.
-  take(msg: JsMsg): void {
+  take(msg: StreamMessage): void {
     this.waiting.push({ msg, slot: this.mailbox.occupy(msg.data.length) });
     this.unacked.add(msg);
     this.ticker ??= setInterval(() => this.reportInProgress(), this.ackWaitMs / 3);
@@ -301,7 +293,7 @@ class TakenCasts {
 
   // settle ends a cast that has been acknowledged (or whose acknowledgement failed): it is no
   // longer reported as in progress.
-  settle(msg: JsMsg): void {
+  settle(msg: StreamMessage): void {
     this.unacked.delete(msg);
     if (this.unacked.size === 0 && this.ticker !== undefined) {
       clearInterval(this.ticker);

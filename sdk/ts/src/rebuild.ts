@@ -4,10 +4,10 @@
 // (provisioned opt-in by the lord), independent of the WorkQueue durable mailbox. At-least-once
 // + replay -> the fold must be idempotent.
 
-import { type NatsConnection, type JsMsg, type ConsumerInfo, JSONCodec, AckPolicy, DeliverPolicy } from "nats";
+import { type NatsConnection, type ConsumerInfo, JSONCodec, AckPolicy, DeliverPolicy } from "nats";
 import { jetstreamManagerOf, jetstreamOf } from "./connection";
 import { checkReplay } from "./identity";
-import { pullMaxBytes } from "./pull";
+import { Puller, type StreamMessage } from "./pull";
 import { subjects } from "./subjects";
 import type { Ctx } from "./thrall";
 
@@ -16,8 +16,12 @@ const jc = JSONCodec();
 // How long a replay waits for the next message before it asks the replay consumer whether
 // anything is left. The consumer delivers a stored log back to back, so a gap this long means
 // either the log has no more events (purged or cut short during the replay) or delivery stopped
-// (connection stalled, consumer gone); without this watchdog consume() would wait forever.
+// (connection stalled, events lost on the way).
 const REPLAY_IDLE_TIMEOUT_MS = 5_000;
+
+// How many events the replay asks for at once. The more, the fewer round trips; but the server deletes
+// the replay consumer when folding one batch takes longer than its inactive threshold.
+const REPLAY_BATCH = 512;
 
 // AppendOpts configures a single append.
 //
@@ -133,36 +137,22 @@ export async function replayEventLog<S>(
   });
   // The log emptied between the stream info and the consumer (purged or deleted meanwhile).
   if (replayDrained(ci, 0)) return initial;
-  const js = jetstreamOf(nc);
-  const consumer = await js.consumers.get(stream, ci.name);
 
-  // consume() delivers available messages as they arrive (no waiting for a batch count, unlike
-  // fetch), so replay is fast for any size; it never ends on its own, so the replay stops at the
-  // end of the log and a watchdog bounds every wait for the next message.
-  // abort_on_missing_resource: this consumer is never restored, so losing it must end the replay
-  // with an error instead of waiting for the consumer to come back.
-  const iter = await consumer.consume({ max_bytes: pullMaxBytes(nc), abort_on_missing_resource: true });
-  const messages = iter[Symbol.asyncIterator]();
+  const events = new Puller(nc, stream, ci.name);
+  void nc.closed().then(() => events.close());
   let state = initial;
   let seq = 0; // stream sequence of the last folded event
   let delivered = 0; // consumer (delivery) sequence of the last folded event
-  let idle = false;
   try {
     for (;;) {
-      const watchdog = setTimeout(() => {
-        idle = true;
-        iter.stop();
-      }, idleTimeoutMs);
-      let next: IteratorResult<JsMsg>;
+      let batch: StreamMessage[];
       try {
-        next = await messages.next();
+        batch = await events.fetch(REPLAY_BATCH, idleTimeoutMs);
       } catch (err) {
         throw new ReplayIncompleteError(stream, seq, last, `reading the log failed: ${String(err)}`, { cause: err });
-      } finally {
-        clearTimeout(watchdog);
       }
-      if (next.done) {
-        if (!idle) throw new ReplayIncompleteError(stream, seq, last, "the replay consumer stopped delivering");
+      if (batch.length === 0) {
+        if (nc.isClosed()) throw new ReplayIncompleteError(stream, seq, last, "the connection is closed");
         // Nothing arrived in time. A log purged, or whose remaining tail was deleted, during the
         // replay has nothing left to deliver, although the pending count of the events already
         // delivered still counted the removed ones: the consumer knows which it is. The check
@@ -180,23 +170,24 @@ export async function replayEventLog<S>(
         const lost = info.delivered.consumer_seq - delivered;
         throw new ReplayIncompleteError(stream, seq, last, `${waited}, with ${info.num_pending} events still to deliver and ${lost} that did not arrive`);
       }
-      const m = next.value;
-      // The consumer numbers what it delivers, and delivers nothing twice (it expects no acks). An
-      // event that got lost on the way, as when the connection broke, never comes.
-      const { deliverySequence, pending } = m.info;
-      if (deliverySequence !== delivered + 1) {
-        throw new ReplayIncompleteError(stream, seq, last, `${deliverySequence - delivered - 1} delivered events did not arrive`);
+      for (const m of batch) {
+        // The consumer numbers what it delivers, and delivers nothing twice (it expects no acks). An
+        // event that got lost on the way, as when the connection broke, never comes.
+        const { streamSequence, deliverySequence, pending } = m.info;
+        if (deliverySequence !== delivered + 1) {
+          throw new ReplayIncompleteError(stream, seq, last, `${deliverySequence - delivered - 1} delivered events did not arrive`);
+        }
+        state = await fold(jc.decode(m.data), state);
+        seq = streamSequence;
+        delivered = deliverySequence;
+        // The end of the log: the last sequence known at the start, or nothing left behind this
+        // message. pending does not count deleted messages, so a deleted tail ends the replay here
+        // instead of waiting for a sequence that will never be delivered.
+        if (seq >= last || pending === 0) return state;
       }
-      state = await fold(jc.decode(m.data), state);
-      seq = m.seq;
-      delivered = deliverySequence;
-      // The end of the log: the last sequence known at the start, or nothing left behind this
-      // message. pending does not count deleted messages, so a deleted tail ends the replay here
-      // instead of waiting for a sequence that will never be delivered.
-      if (seq >= last || pending === 0) return state;
     }
   } finally {
-    iter.stop();
+    events.close();
   }
 }
 
