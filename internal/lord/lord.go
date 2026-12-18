@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -461,22 +460,43 @@ func (l *Lord) provisionEventLog(ch *child) error {
 		cfg.MaxAge = time.Duration(ch.spec.EventLogMaxAgeMs) * time.Millisecond
 	}
 
-	// If the stream already exists, do NOT silently keep the old config: the lord does not update
-	// an existing stream, so a manifest change to a retention bound or the dedup window is otherwise
-	// a silent no-op and the lord runs on the stale value. Fail fast on a drift instead, naming what
-	// differs, and let the operator reconcile deliberately - shrinking retention drops the oldest
-	// events, which for an event log ARE the rebuild history, so this is not something to apply blind.
-	if si, err := js.StreamInfo(stream); err == nil {
-		if drift := eventLogConfigDrift(ch.spec, cfg, si.Config); drift != "" {
-			return fmt.Errorf("event log stream %q config drift (%s); the lord does not change an existing stream automatically - revert the manifest, or edit the stream deliberately with the lord identity (note: shrinking retention drops the oldest events, which are the rebuild history)", stream, drift)
-		}
-		return nil
+	found, err := findStream(l.ether.Conn(), stream)
+	if err != nil {
+		return err
+	}
+	if found != nil {
+		return l.takeOverEventLog(ch.spec, cfg, found)
 	}
 
 	if _, err := js.AddStream(cfg); err != nil {
 		return err
 	}
 	l.log.Info("event log provisioned", slog.String("stream", stream), slog.String("subject", subject))
+	return nil
+}
+
+// takeOverEventLog checks that the stream found under the name of a thrall's event log is one to build on.
+// desired is what the lord would have created.
+func (l *Lord) takeOverEventLog(spec ThrallSpec, desired *nats.StreamConfig, found *foundStream) error {
+	if traits := found.foreignTraits(desired.Subjects[0], desired.Retention); traits != "" {
+		return fmt.Errorf("stream %q is not the event log of %s: %s; %s", desired.Name, spec.Name, traits, howToReconcile)
+	}
+	// The same footgun as a bound in the manifest (see provisionEventLog), only set on the stream itself.
+	if limits := found.purgingLimits(); limits != "" {
+		if spec.EventLogUse == "rebuild" {
+			return fmt.Errorf("event log stream %q deletes old events (%s), which are the rebuild history of %s; %s", desired.Name, limits, spec.Name, howToReconcile)
+		}
+		l.log.Warn("event log has a limit set on its stream, not in the manifest; it deletes old events",
+			slog.String("name", spec.Name), slog.String("limit", limits))
+	}
+	// Do NOT silently keep the old config: the lord does not update an existing stream, so a manifest
+	// change to a retention bound or the dedup window is otherwise a silent no-op and the lord runs on
+	// the stale value. Fail fast on a drift instead, naming what differs, and let the operator reconcile
+	// deliberately - shrinking retention drops the oldest events, which for an event log ARE the rebuild
+	// history, so this is not something to apply blind.
+	if drift := eventLogConfigDrift(spec, desired, found.StreamConfig); drift != "" {
+		return fmt.Errorf("event log stream %q config drift (%s); the lord does not change an existing stream automatically - revert the manifest, or edit the stream deliberately with the lord identity (note: shrinking retention drops the oldest events, which are the rebuild history)", desired.Name, drift)
+	}
 	return nil
 }
 
@@ -522,8 +542,9 @@ func boundAge(d time.Duration) string {
 	return d.String()
 }
 
-// provisionStream idempotently creates the durable mailbox stream for one child. Used
-// both at startup and when a durable child is spawned at runtime.
+// provisionStream idempotently creates the durable mailbox stream for one child, or takes over the one in
+// place if it is the lord's own (see foundStream). Used both at startup and when a durable child is
+// spawned at runtime.
 func (l *Lord) provisionStream(ch *child) error {
 	if !ch.spec.Durable {
 		// max_deliver counts the handler starts of a redelivered cast, and only a durable cast is
@@ -544,17 +565,20 @@ func (l *Lord) provisionStream(ch *child) error {
 	l.provisionDeliveryLedger(js)
 	stream := wire.Stream(l.manifest.App, ch.spec.Name)
 	subject := l.castSubject(ch.spec.Name)
-	if si, err := js.StreamInfo(stream); err == nil {
-		if slices.Equal(si.Config.Subjects, []string{subject}) {
+	found, err := findStream(l.ether.Conn(), stream)
+	if err != nil {
+		return err
+	}
+	if found != nil {
+		traits := found.foreignTraits(subject, nats.WorkQueuePolicy)
+		if traits == "" {
 			return nil
 		}
-		if !l.isMailboxOfOtherSetting(si, ch.spec.Name) {
-			if l.ether.Identities() == nil {
-				return nil // a stream in place was always taken as it is
-			}
-			return fmt.Errorf("stream %q is not the durable mailbox of %s: it receives on %v, not on %q", stream, ch.spec.Name, si.Config.Subjects, subject)
+		// The lord's own mailbox from a run with the other setting of [identity] differs in the subject only.
+		if found.foreignTraits(l.castSubjectOfOtherSetting(ch.spec.Name), nats.WorkQueuePolicy) != "" {
+			return fmt.Errorf("stream %q is not the durable mailbox of %s: %s; %s", stream, ch.spec.Name, traits, howToReconcile)
 		}
-		if n := si.State.Msgs; n > 0 {
+		if n := found.messages; n > 0 {
 			return fmt.Errorf("durable mailbox %q holds %d casts from a run with the other setting of [identity], which would be lost; start the app under that setting until they are handled", stream, n)
 		}
 		if err := js.DeleteStream(stream); err != nil {

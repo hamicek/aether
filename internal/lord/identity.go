@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nats-io/nats.go"
-
 	"github.com/hamicek/aether/internal/ether"
 	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/wire"
@@ -242,11 +240,10 @@ func castSubjectIf(identities bool, app, name string) string {
 	return wire.Cast(app, name)
 }
 
-// isMailboxOfOtherSetting reports whether a stream is the durable mailbox the lord itself made for the
-// thrall name while [identity] was set the other way.
-func (l *Lord) isMailboxOfOtherSetting(si *nats.StreamInfo, name string) bool {
-	other := castSubjectIf(l.ether.Identities() == nil, l.manifest.App, name)
-	return si.Config.Retention == nats.WorkQueuePolicy && slices.Equal(si.Config.Subjects, []string{other})
+// castSubjectOfOtherSetting is what the durable mailbox of the thrall name would capture if [identity] were
+// set the other way.
+func (l *Lord) castSubjectOfOtherSetting(name string) string {
+	return castSubjectIf(l.ether.Identities() == nil, l.manifest.App, name)
 }
 
 // controlCaller is who sent a request on the lord's control channel, "" when identities are off.
