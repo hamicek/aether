@@ -320,7 +320,7 @@ import { spawnSync } from "child_process";
 const name = process.env.AETHER_NAME;
 const say = (ctx, what, v) => ctx.nats.publish(what + "." + name, JSON.stringify(v));
 const init = (ctx) => {
-  const child = spawnSync("env").stdout.toString();
+  const child = spawnSync("env", { env: process.env }).stdout.toString();
   say(ctx, "init", { caller: String(ctx.caller), known: ctx.caller.known, key: "AETHER_NATS_NKEY" in process.env || child.includes("AETHER_NATS_NKEY=") });
   return 0;
 };

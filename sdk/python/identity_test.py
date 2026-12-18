@@ -333,8 +333,8 @@ class OnABusTest(unittest.IsolatedAsyncioTestCase):
                 await attempt()
 
         self.assertLess(time.monotonic() - started, 1)
-        await nc.flush()
-        await self.nc.flush()
+        for conn in (nc, nc, self.nc, self.nc):  # the first flush of nats-py may overtake what it has buffered
+            await conn.flush()
         self.assertEqual([m.subject for m in everything], [])
 
     async def test_the_subject_carries_the_sender_and_the_operation(self):

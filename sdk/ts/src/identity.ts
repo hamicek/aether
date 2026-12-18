@@ -189,8 +189,10 @@ export class OwnIdentity {
 }
 
 // takeIdentity returns the identity the lord gave this process, undefined when it gave none. It takes
-// the key out of env, so programs the thrall starts do not inherit it. (Bun.spawn called without an env
-// option is the exception: it hands down the environment the process started with.)
+// the key out of env, so programs the thrall starts with env: process.env do not inherit it. They have to
+// be started that way: without the option Bun hands down the environment the process started with, the
+// key included - always in Bun.spawn and Bun.spawnSync, and in older versions (seen in 1.3.10) in
+// spawnSync and execSync of child_process as well. Nothing done to process.env changes that.
 export function takeIdentity(env: Record<string, string | undefined> = process.env): OwnIdentity | undefined {
   const seed = env[ENV_NKEY];
   if (!seed) return undefined;
