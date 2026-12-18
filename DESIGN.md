@@ -383,6 +383,14 @@ the standard error text `"<type>: <reason>"`), or the **NATS error** when no rep
 (timeout, no responders). From a handler the trace of the message being handled is carried by
 default; an explicit one (`WithTrace` / `opts.trace` / `trace=`) takes its place.
 
+Each message gets a `Ctx` of its own: a copy of the one `init` got, as `init` left it (a logger with
+more fields, say, reaches every handler), carrying the message's trace, id and deadline. All the
+handlers of one event share one. So the two kinds of `Ctx` have different lives. The one from `init`
+is the thrall's and belongs to no message: a background task may keep it for the thrall's whole life
+and use it while handlers run, and what it sends starts a fresh trace each time. A handler's belongs
+to its message for good: work the handler leaves running keeps that trace, and that deadline. What a
+handler sets on its `Ctx` does not reach the next message; that is what the state is for.
+
 For the rare code that works at the envelope level - a test double standing in for a thrall, a
 bridge to another transport - the Go SDK re-exports the wire contract from `internal/wire`
 (`thrall.Envelope`, `thrall.WireError`, `thrall.CallSubject`, `thrall.OKReply`,
@@ -413,7 +421,7 @@ So a call can be asked to wait for its target: `WithWaitForTarget(maxWait)` /
   found. If that attempt finds no target either, the call fails with its no responders error, so
   the caller's code does not change.
 - **From a handler** the wait also ends at the deadline of the message being handled (the SDK keeps
-  it on the `Ctx`, internally, and clears it for a cast, a timer and an event): waiting for a target
+  it on that message's `Ctx`, internally; a cast, a timer and an event have none): waiting for a target
   after the caller of this handler has given up is pointless, so the call gives up as soon as no
   further attempt fits before that deadline. The wait happens inside the thrall's serialized
   mailbox, which **handles no other message meanwhile**, and a drain waits for the handler like for
