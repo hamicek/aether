@@ -7,6 +7,7 @@
 import { type NatsConnection, type JsMsg, type ConsumerInfo, JSONCodec, AckPolicy, DeliverPolicy } from "nats";
 import { jetstreamManagerOf, jetstreamOf } from "./connection";
 import { checkReplay } from "./identity";
+import { pullMaxBytes } from "./pull";
 import { subjects } from "./subjects";
 import type { Ctx } from "./thrall";
 
@@ -89,9 +90,9 @@ export async function appendEvent(
 // When no message arrives for 5 s, rebuild asks the replay consumer whether anything is left: a
 // log purged (or cut short) during the replay has nothing left, and the replay is complete. A
 // replay that stops before the end of the log rejects with ReplayIncompleteError rather than
-// resolving with partial state: no message for 5 s while events are still left to deliver, the
-// replay consumer deleted, or reading the log failing. An error thrown by fold propagates
-// unchanged.
+// resolving with partial state: no message for 5 s while events are still left to deliver, events
+// lost on the way because the connection broke, the replay consumer deleted, or reading the log
+// failing. An error thrown by fold propagates unchanged.
 export async function rebuild<S>(
   ctx: Ctx,
   initial: S,
@@ -140,7 +141,7 @@ export async function replayEventLog<S>(
   // end of the log and a watchdog bounds every wait for the next message.
   // abort_on_missing_resource: this consumer is never restored, so losing it must end the replay
   // with an error instead of waiting for the consumer to come back.
-  const iter = await consumer.consume({ max_messages: 256, abort_on_missing_resource: true });
+  const iter = await consumer.consume({ max_bytes: pullMaxBytes(nc), abort_on_missing_resource: true });
   const messages = iter[Symbol.asyncIterator]();
   let state = initial;
   let seq = 0; // stream sequence of the last folded event
@@ -176,16 +177,23 @@ export async function replayEventLog<S>(
           throw new ReplayIncompleteError(stream, seq, last, reason, { cause: err });
         }
         if (replayDrained(info, delivered)) return state;
-        throw new ReplayIncompleteError(stream, seq, last, `${waited}, with ${info.num_pending} events still to deliver`);
+        const lost = info.delivered.consumer_seq - delivered;
+        throw new ReplayIncompleteError(stream, seq, last, `${waited}, with ${info.num_pending} events still to deliver and ${lost} that did not arrive`);
       }
       const m = next.value;
+      // The consumer numbers what it delivers, and delivers nothing twice (it expects no acks). An
+      // event that got lost on the way, as when the connection broke, never comes.
+      const { deliverySequence, pending } = m.info;
+      if (deliverySequence !== delivered + 1) {
+        throw new ReplayIncompleteError(stream, seq, last, `${deliverySequence - delivered - 1} delivered events did not arrive`);
+      }
       state = await fold(jc.decode(m.data), state);
       seq = m.seq;
-      delivered = m.info.deliverySequence;
+      delivered = deliverySequence;
       // The end of the log: the last sequence known at the start, or nothing left behind this
       // message. pending does not count deleted messages, so a deleted tail ends the replay here
       // instead of waiting for a sequence that will never be delivered.
-      if (seq >= last || m.info.pending === 0) return state;
+      if (seq >= last || pending === 0) return state;
     }
   } finally {
     iter.stop();

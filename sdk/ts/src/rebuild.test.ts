@@ -1,8 +1,9 @@
 import { test, expect, beforeAll, afterAll } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect as dial, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, type NatsConnection, RetentionPolicy, StorageType } from "nats";
+import { connect, Events, type NatsConnection, RetentionPolicy, StorageType } from "nats";
 import { subjects } from "./subjects";
 import { rebuild, appendEvent, replayEventLog, DuplicateAppendError, ReplayIncompleteError } from "./rebuild";
 import type { Ctx } from "./thrall";
@@ -23,10 +24,13 @@ const app = "es";
 
 // startServer runs a nats-server of its own on a port the server picks itself (-p -1), so it
 // cannot collide with another server, and reads the port back from the ports file the server
-// writes for its own pid: the URL returned is certainly this process.
-async function startServer(): Promise<Server> {
+// writes for its own pid: the URL returned is certainly this process. config is added to its
+// configuration file.
+async function startServer(config = ""): Promise<Server> {
   const dir = mkdtempSync(join(tmpdir(), "aether-js-test-"));
-  const proc = Bun.spawn([serverBin!, "-js", "-a", "127.0.0.1", "-p", "-1", "-sd", dir, "--ports_file_dir", dir], {
+  const configFile = join(dir, "nats.conf");
+  writeFileSync(configFile, config);
+  const proc = Bun.spawn([serverBin!, "-c", configFile, "-js", "-a", "127.0.0.1", "-p", "-1", "-sd", dir, "--ports_file_dir", dir], {
     stdout: "ignore",
     stderr: "ignore",
   });
@@ -62,8 +66,8 @@ async function stopServer(server: Server): Promise<void> {
 }
 
 // provisions the retention event log stream for `name` (as the lord would).
-async function provision(name: string): Promise<void> {
-  const jsm = await nc!.jetstreamManager();
+async function provision(name: string, conn: NatsConnection = nc!): Promise<void> {
+  const jsm = await conn.jetstreamManager();
   await jsm.streams.add({
     name: subjects.eventLogStream(app, name),
     subjects: [subjects.eventLog(app, name)],
@@ -72,8 +76,71 @@ async function provision(name: string): Promise<void> {
   });
 }
 
-function ctxFor(name: string): Ctx {
-  return { nats: nc, app, name } as unknown as Ctx;
+function ctxFor(name: string, conn: NatsConnection = nc!): Ctx {
+  return { nats: conn, app, name } as unknown as Ctx;
+}
+
+// appendNumbered appends events { n: 1 } to { n: count }, each padded to about padBytes.
+async function appendNumbered(name: string, count: number, padBytes = 0, conn: NatsConnection = nc!): Promise<void> {
+  const pad = "x".repeat(padBytes);
+  for (let n = 1; n <= count; n++) await appendEvent(conn, app, name, { n, pad });
+}
+
+const eventNumber = (event: unknown): number => (event as { n: number }).n;
+
+const oneTo = (count: number): number[] => Array.from({ length: count }, (_, i) => i + 1);
+
+// takeFromReplay pulls count events from the replay consumer of the log in place of the replay: the
+// consumer has delivered them, and the replay never gets them, as when a connection breaks.
+async function takeFromReplay(name: string, count: number): Promise<void> {
+  const stream = subjects.eventLogStream(app, name);
+  const [{ name: consumer }] = await (await nc!.jetstreamManager()).consumers.list(stream).next();
+  const taken = await (await nc!.jetstream().consumers.get(stream, consumer)).fetch({ max_messages: count, expires: 2000 });
+  let got = 0;
+  for await (const _ of taken) got++;
+  expect(got).toBe(count);
+}
+
+// startCuttingProxy forwards connections to the server at url. Once armed, it breaks the connection
+// that receives the given number of bytes from the server: those on the way at that moment are lost,
+// and the client connects again. One arming breaks one connection.
+async function startCuttingProxy(url: string): Promise<{ url: string; arm(bytes: number): void; cuts(): number; stop(): void }> {
+  const target = new URL(url);
+  let left = Infinity;
+  let cuts = 0;
+  const open = new Set<Socket>();
+  const proxy = createServer((client) => {
+    const server = dial(Number(target.port), target.hostname);
+    const end = () => [client, server].forEach((s) => void (s.destroy(), open.delete(s)));
+    for (const s of [client, server]) open.add(s.on("error", end).on("close", end));
+    client.on("data", (data) => void server.write(data));
+    server.on("data", (data) => {
+      left -= data.length;
+      if (left > 0) return void client.write(data);
+      left = Infinity;
+      cuts++;
+      end();
+    });
+  });
+  await new Promise<void>((listening) => proxy.listen(0, "127.0.0.1", listening));
+  return {
+    url: `nats://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+    arm: (bytes) => void (left = bytes),
+    cuts: () => cuts,
+    stop: () => {
+      proxy.close();
+      open.forEach((s) => s.destroy());
+    },
+  };
+}
+
+// countDisconnects counts how often conn loses its server from now on.
+function countDisconnects(conn: NatsConnection): () => number {
+  let disconnects = 0;
+  void (async () => {
+    for await (const status of conn.status()) if (status.type === Events.Disconnect) disconnects++;
+  })();
+  return () => disconnects;
 }
 
 beforeAll(async () => {
@@ -347,4 +414,110 @@ test.skipIf(!hasServer)(
     expect(Date.now() - start).toBeLessThan(3000);
   },
   10_000,
+);
+
+// The state folded so far would lack the events that were on the way, and nothing would say so.
+test.skipIf(!hasServer)(
+  "rebuild over a connection that breaks rejects with ReplayIncompleteError, never with a hole in the state",
+  async () => {
+    const total = 3_000;
+    await provision("cut");
+    await appendNumbered("cut", total, 1_000);
+    const proxy = await startCuttingProxy([...servers][0].url);
+    const conn = await connect({ servers: proxy.url, reconnectTimeWait: 50 });
+    try {
+      const folded: number[] = [];
+      proxy.arm(500_000);
+      const err = await replayEventLog(ctxFor("cut", conn), 0, (event) => folded.push(eventNumber(event)), 1_000).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(proxy.cuts()).toBe(1);
+      expect(err).toBeInstanceOf(ReplayIncompleteError);
+      expect((err as Error).message).toContain("did not arrive");
+      expect(folded.length).toBeLessThan(total);
+      expect(folded).toEqual(oneTo(folded.length));
+    } finally {
+      await conn.close();
+      proxy.stop();
+    }
+  },
+  15_000,
+);
+
+test.skipIf(!hasServer)("rebuild that misses events in the middle of the log says how many", async () => {
+  await provision("missmid");
+  await appendNumbered("missmid", 500);
+  const folded: number[] = [];
+  const replay = rebuild(ctxFor("missmid"), 0, async (event) => {
+    if (folded.length === 0) await takeFromReplay("missmid", 7);
+    return folded.push(eventNumber(event));
+  });
+  await expect(replay).rejects.toBeInstanceOf(ReplayIncompleteError);
+  await expect(replay).rejects.toMatchObject({ replayedSeq: folded.length, lastSeq: 500 });
+  await expect(replay).rejects.toThrow(": 7 delivered events did not arrive");
+  expect(folded).toEqual(oneTo(folded.length));
+});
+
+// No later event tells of the loss here; the replay learns of it from the consumer.
+test.skipIf(!hasServer)("rebuild that misses the end of the log says how many events", async () => {
+  await provision("missend");
+  await appendNumbered("missend", 110); // consume() asks for 100 at first
+  let folded = 0;
+  const replay = replayEventLog(
+    ctxFor("missend"),
+    0,
+    async () => {
+      if (folded++ === 0) await takeFromReplay("missend", 10);
+      return folded;
+    },
+    300,
+  );
+  await expect(replay).rejects.toThrow("with 0 events still to deliver and 10 that did not arrive");
+  expect(folded).toBe(100);
+});
+
+// Asked for 256 events at once, the server would have more to send than its max_pending while the
+// first fold holds the client up, and would disconnect it.
+test.skipIf(!hasServer)(
+  "rebuild of a log with large events folds all of them over one connection",
+  async () => {
+    const total = 150;
+    const conn = await connect({ servers: [...servers][0].url });
+    const disconnects = countDisconnects(conn);
+    try {
+      await provision("large");
+      await appendNumbered("large", total, 1_000_000);
+      const folded = await rebuild(ctxFor("large", conn), [] as number[], (event, acc) => {
+        if (acc.length === 0) Bun.sleepSync(500);
+        return [...acc, eventNumber(event)];
+      });
+      expect(folded).toEqual(oneTo(total));
+      expect(disconnects()).toBe(0);
+    } finally {
+      await conn.close();
+      await (await nc!.jetstreamManager()).streams.delete(subjects.eventLogStream(app, "large"));
+    }
+  },
+  30_000,
+);
+
+test.skipIf(!hasServer)(
+  "rebuild folds events as large as the server takes, also when only one fits into a request",
+  async () => {
+    const maxPayload = 12 * 1024 * 1024; // more than a replay asks for of smaller events
+    const own = await startServer(`max_payload: ${maxPayload}`);
+    const conn = await connect({ servers: own.url });
+    try {
+      await provision("largest", conn);
+      const envelope = JSON.stringify({ n: 1, pad: "" }).length;
+      await appendNumbered("largest", 9, maxPayload - envelope, conn);
+      const folded = await rebuild(ctxFor("largest", conn), [] as number[], (event, acc) => [...acc, eventNumber(event)]);
+      expect(folded).toEqual(oneTo(9));
+    } finally {
+      await conn.close();
+      await stopServer(own);
+    }
+  },
+  30_000,
 );
