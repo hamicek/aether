@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -215,6 +216,70 @@ func TestDurableCastFreesABlockedMailbox(t *testing.T) {
 	awaitConsumer(t, js, app, name, "everything acknowledged", func(ci *nats.ConsumerInfo) bool {
 		return ci.NumAckPending == 0 && ci.NumPending == 0
 	})
+}
+
+// A consumer that refuses every fetch, here one configured by hand for smaller batches, is asked again
+// after a pause, and the log says why nothing comes.
+func TestDurableCastPausesAfterARefusal(t *testing.T) {
+	const app, name = "dur", "refused"
+	nc, js := durableCastEnv(t, app, name)
+	if _, err := js.AddConsumer(wire.Stream(app, name), &nats.ConsumerConfig{
+		Durable: name, FilterSubject: wire.Cast(app, name), AckPolicy: nats.AckExplicitPolicy, MaxRequestBatch: 10,
+	}); err != nil {
+		t.Fatalf("AddConsumer: %v", err)
+	}
+	log, logs := newRecordingLogger()
+	stop, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		consumeDurableCast(nc, app, name, log, stop, testMailbox(), func(*letter, func()) {})
+	}()
+	time.Sleep(durableRetryPause + durableRetryPause/2)
+	refused := 0
+	for _, w := range logs.at(slog.LevelWarn) {
+		if strings.Contains(w.msg, "fetching durable casts failed") && strings.Contains(w.attrs["err"], "409") {
+			refused++
+		}
+	}
+	if refused < 1 || refused > 3 {
+		t.Errorf("%d refused fetches logged, want one for each pause", refused)
+	}
+	// A stop does not wait for the pause to end.
+	start := time.Now()
+	close(stop)
+	<-finished
+	if took := time.Since(start); took > durableRetryPause/4 {
+		t.Errorf("stopped after %v", took)
+	}
+}
+
+// An empty mailbox is no refusal: nothing is logged, and a cast does not wait for a pause to end.
+func TestDurableCastIdleIsNotARefusal(t *testing.T) {
+	const app, name = "dur", "idle"
+	nc, js := durableCastEnv(t, app, name)
+	log, logs := newRecordingLogger()
+	stop, finished := make(chan struct{}), make(chan struct{})
+	handled := make(chan struct{}, 1)
+	go func() {
+		defer close(finished)
+		consumeDurableCast(nc, app, name, log, stop, testMailbox(), func(*letter, func()) { handled <- struct{}{} })
+	}()
+	time.Sleep(durableFetchMaxWait + durableFetchMaxWait/5) // past the end of the first fetch
+	publishNumberedCasts(t, js, app, name, 1)
+	start := time.Now()
+	select {
+	case <-handled:
+		if took := time.Since(start); took > durableRetryPause/4 {
+			t.Errorf("the cast waited %v", took)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the cast did not arrive")
+	}
+	close(stop)
+	<-finished
+	if warned := logs.at(slog.LevelWarn); len(warned) != 0 {
+		t.Errorf("logged %+v, want nothing", warned)
+	}
 }
 
 // startDurable runs the durable consumer until the test ends and returns the data of what it handles.

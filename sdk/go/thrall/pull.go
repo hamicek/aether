@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+
+	"github.com/hamicek/aether/internal/identity"
 )
 
 // What the server says in the Status header when a request ends without a message.
@@ -26,6 +28,14 @@ const (
 	statusNoMessages = "404"
 	statusTimeout    = "408" // expired, or other requests of the consumer wait for what there is
 )
+
+// pullMaxBytes limits a batch in bytes. A server disconnects a client to which it has more to send than
+// its max_pending, 64 MB by default, and what was on the way is then lost until it is delivered again.
+const pullMaxBytes = 8 << 20
+
+// pullOverhead is room for what the server counts into a message's size besides its headers and data:
+// the subject and the ack subject.
+const pullOverhead = 8 << 10
 
 // puller fetches the messages of one pull consumer. It is for one goroutine.
 type puller struct {
@@ -40,20 +50,25 @@ type puller struct {
 
 // pullRequest is the body of a request for messages, as the JetStream API defines it.
 type pullRequest struct {
-	Batch   int           `json:"batch"`
-	Expires time.Duration `json:"expires"`
-	NoWait  bool          `json:"no_wait,omitempty"`
+	Batch    int           `json:"batch"`
+	MaxBytes int           `json:"max_bytes"`
+	Expires  time.Duration `json:"expires"`
+	NoWait   bool          `json:"no_wait,omitempty"`
 }
 
 func newPuller(nc *nats.Conn, stream, consumer string) (*puller, error) {
-	p := &puller{nc: nc, next: "$JS.API.CONSUMER.MSG.NEXT." + stream + "." + consumer, inbox: nc.NewInbox() + ".",
+	// Any thrall may publish into any inbox, and the name nats.go gives one can be computed from another.
+	secret, err := identity.NewSecret()
+	if err != nil {
+		return nil, err
+	}
+	p := &puller{nc: nc, next: "$JS.API.CONSUMER.MSG.NEXT." + stream + "." + consumer, inbox: nc.NewInbox() + "." + secret + ".",
 		answers: make(chan *nats.Msg, durableBatchSize), closed: make(chan struct{})}
-	var err error
 	if p.sub, err = nc.Subscribe(p.inbox+"*", p.receive); err != nil {
 		return nil, fmt.Errorf("pull from consumer %s of stream %s: %w", consumer, stream, err)
 	}
-	// Only what was asked for arrives, so the batch is the limit. One of its own the subscription would
-	// keep by dropping messages, and a batch of large ones can exceed the default.
+	// Only what was asked for arrives, so the requests are the limit. One of its own the subscription
+	// would keep by dropping messages.
 	if err := p.sub.SetPendingLimits(-1, -1); err != nil {
 		p.close()
 		return nil, fmt.Errorf("pull from consumer %s of stream %s: %w", consumer, stream, err)
@@ -78,7 +93,7 @@ func (p *puller) receive(m *nats.Msg) {
 
 // fetch returns what the consumer has to deliver, at most batch messages. It waits for the first one
 // until shortly before the deadline that ctx must have: nats.ErrTimeout means that none came in time.
-// It does not wait for the batch to fill up.
+// It does not wait for the batch to fill up, and large messages come in batches of fewer.
 func (p *puller) fetch(ctx context.Context, batch int) ([]*nats.Msg, error) {
 	// The previous fetch may have given up while its messages were on the way.
 	if msgs := p.arrived(batch); len(msgs) > 0 {
@@ -108,7 +123,7 @@ func (p *puller) fetch(ctx context.Context, batch int) ([]*nats.Msg, error) {
 			continue // the end of a request that an earlier fetch did not wait for
 		}
 		if len(msgs) > 0 {
-			break // that was all there is
+			break // that was all there is, or all that fits
 		}
 		switch status := m.Header.Get("Status"); status {
 		case statusNoMessages, statusTimeout:
@@ -160,7 +175,7 @@ func (p *puller) request(ctx context.Context, batch int, noWait bool) (subject s
 	}
 	now := time.Now()
 	wait := deadline.Sub(now) * 9 / 10
-	body, err := json.Marshal(pullRequest{Batch: batch, Expires: wait, NoWait: noWait})
+	body, err := json.Marshal(pullRequest{Batch: batch, MaxBytes: p.maxBytes(), Expires: wait, NoWait: noWait})
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -168,6 +183,9 @@ func (p *puller) request(ctx context.Context, batch int, noWait bool) (subject s
 	subject = p.inbox + strconv.FormatUint(p.requests, 10)
 	return subject, now.Add(wait), p.nc.PublishRequest(p.next, subject, body)
 }
+
+// maxBytes is the limit of a batch in bytes. A single message always fits, or it would never come.
+func (p *puller) maxBytes() int { return max(pullMaxBytes, int(p.nc.MaxPayload())+pullOverhead) }
 
 // gaveUp names the end of a context the way nats.go does: a deadline that has passed is a timeout.
 func gaveUp(err error) error {
@@ -179,5 +197,5 @@ func gaveUp(err error) error {
 
 // isStatus tells a word of the server's about a request from a message of the stream. Each of them
 // may carry a Status header and no data, but only a message of the stream says where it is to be
-// acknowledged.
+// acknowledged. Nobody but the server knows the inbox, so nobody else can send either.
 func isStatus(m *nats.Msg) bool { return m.Reply == "" }

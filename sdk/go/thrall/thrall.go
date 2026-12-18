@@ -642,6 +642,7 @@ const (
 	durableFetchMaxWait  = 500 * time.Millisecond // one fetch; a stop cancels it sooner
 	durableAckWait       = 30 * time.Second
 	durableMaxAckPending = 512
+	durableRetryPause    = time.Second // after a refused fetch, so that a lasting refusal does not spin
 )
 
 // consumeDurableCast reads casts from a durable JetStream consumer with explicit ack.
@@ -727,8 +728,16 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 		fetch, done := context.WithTimeout(untilStop, durableFetchMaxWait)
 		msgs, err := casts.fetch(fetch, room)
 		done()
+		if errors.Is(err, nats.ErrTimeout) || stopping(stop) {
+			continue // no messages / stopping
+		}
 		if err != nil {
-			continue // timeout / no messages / stopping
+			log.Warn("fetching durable casts failed; retrying", slog.Any("err", err))
+			select {
+			case <-stop:
+			case <-time.After(durableRetryPause):
+			}
+			continue
 		}
 		largest = largestCast(msgs)
 		if !batch.handle(msgs, mb, stop, processCast) {

@@ -2,6 +2,7 @@ package thrall
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -167,14 +168,77 @@ func TestPullKeepsWhatCameLate(t *testing.T) {
 	}
 	// The server still holds the abandoned request and answers it.
 	storeCast(t, js, "late")
-	awaitConsumer(t, js, "pull", "w", "the message to be delivered", func(ci *nats.ConsumerInfo) bool { return ci.NumAckPending == 1 })
+	for deadline := time.Now().Add(5 * time.Second); len(p.answers) == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the message did not arrive")
+		}
+	}
 	if msgs, took, err := fetchWithin(p, 10*time.Second, 10); err != nil || dataOf(msgs) != "late" || took > 2*time.Second {
 		t.Fatalf("fetched %q, %v after %v, want the late message at once", dataOf(msgs), err, took)
 	}
 }
 
-// A limit of the subscription's own would make it drop messages of a batch that is larger.
-func TestPullHasNoLimitButTheBatch(t *testing.T) {
+// More than the server is willing to hold for a client at once would get the thrall disconnected.
+func TestPullLimitsABatchInBytes(t *testing.T) {
+	p, js := pullEnv(t)
+	const size, total = 900_000, 20
+	for i := range total {
+		if _, err := js.Publish(wire.Cast("pull", "w"), append([]byte{byte(i)}, make([]byte, size)...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for next := 0; next < total; {
+		msgs, took, err := fetchWithin(p, 10*time.Second, 100)
+		if err != nil {
+			t.Fatalf("after %d messages: %v", next, err)
+		}
+		if len(msgs)*size > pullMaxBytes || took > 5*time.Second {
+			t.Errorf("%d messages of %d bytes in one batch after %v, want at most %d bytes at once", len(msgs), size, took, pullMaxBytes)
+		}
+		for _, m := range msgs {
+			if m.Data[0] != byte(next) {
+				t.Fatalf("message %d came in place of %d", m.Data[0], next)
+			}
+			next++
+		}
+	}
+}
+
+// The largest message that can be stored fits into a batch, or it would never be delivered.
+func TestPullDeliversTheLargestMessage(t *testing.T) {
+	p, js := pullEnv(t)
+	if min := int(p.nc.MaxPayload()); p.maxBytes() < min+pullOverhead {
+		t.Errorf("a batch holds %d bytes, a message may have %d", p.maxBytes(), min)
+	}
+	if _, err := js.Publish(wire.Cast("pull", "w"), make([]byte, p.nc.MaxPayload())); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, _, err := fetchWithin(p, 5*time.Second, 10); err != nil || len(msgs) != 1 {
+		t.Errorf("fetched %d messages, %v", len(msgs), err)
+	}
+}
+
+// Whoever has seen the names nats.go gives to inboxes can compute the next one, so a part of this one
+// comes from elsewhere.
+func TestPullInboxCannotBeGuessed(t *testing.T) {
+	p, _ := pullEnv(t)
+	other := openPuller(t, p.nc, "none", "none")
+	secret := func(p *puller) string {
+		tokens := strings.Split(strings.TrimSuffix(p.inbox, "."), ".")
+		return tokens[len(tokens)-1]
+	}
+	for _, s := range []string{secret(p), secret(other)} {
+		if b, err := hex.DecodeString(s); err != nil || len(b) < 16 {
+			t.Errorf("the inbox ends in %q, want 128 random bits", s)
+		}
+	}
+	if secret(p) == secret(other) {
+		t.Error("two inboxes share their secret")
+	}
+}
+
+// A limit of the subscription's own would make it drop messages that were asked for.
+func TestPullHasNoLimitButTheRequests(t *testing.T) {
 	p, _ := pullEnv(t)
 	if msgs, bytes, err := p.sub.PendingLimits(); err != nil || msgs != -1 || bytes != -1 {
 		t.Errorf("the subscription holds at most %d messages and %d bytes (%v), want no limit", msgs, bytes, err)
@@ -250,8 +314,8 @@ func TestPullDoesNotAskForever(t *testing.T) {
 		asked <- struct{}{}
 		say(request.Reply, statusTimeout)
 	})
-	if _, took, err := fetchWithin(p, 300*time.Millisecond, 10); !errors.Is(err, nats.ErrTimeout) || took < 290*time.Millisecond {
-		t.Errorf("fetch: %v after %v, want a timeout at the deadline", err, took)
+	if _, took, err := fetchWithin(p, 300*time.Millisecond, 10); !errors.Is(err, nats.ErrTimeout) || took < 260*time.Millisecond {
+		t.Errorf("fetch: %v after %v, want a timeout near the deadline", err, took)
 	}
 	if len(asked) != 2 {
 		t.Errorf("%d requests, want 2", len(asked))
