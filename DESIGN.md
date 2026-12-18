@@ -264,6 +264,21 @@ All new heartbeat, spawn and fleet fields are `omitempty`, and the fixtures `rep
 `hb_overload` pin them; the cross-language test has every SDK's caller read every SDK's
 `overloaded` as the typed error and checks that every SDK reports the same depth.
 
+**`exec` and `launcher` (§9) are safe in one direction only.** A new lord runs older manifests and
+serves older SDKs, which send `cmd`, exactly as before. The other way round it is not enough that the
+fields are optional:
+
+- *An older lord with a new manifest* skips the keys it does not know **without a word**. With
+  `launcher` that means every thrall **runs without the launcher**, unconfined if confining them was
+  its job. A thrall that has only `exec` becomes an empty shell command, which exits at once and
+  crash-loops until the lord gives up on it.
+- *An older lord with a new SDK* refuses a spawn request that carries `exec` with `name and cmd are
+  required`. The message names the wrong thing: the request is fine, the lord is too old for it.
+
+So upgrade the lord before the manifest, and where the launcher is a security boundary, make sure the
+lord on the node knows it. For keys added from now on, a lord that does not know one says so at load: it
+logs a warning naming the keys it skipped, and starts.
+
 **Cast (no reply):**
 ```json
 { "v": 1, "id": "abc-124", "kind": "cast", "to": "counter", "op": "inc", "payload": {} }

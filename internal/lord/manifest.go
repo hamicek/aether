@@ -3,10 +3,12 @@ package lord
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -207,11 +209,19 @@ type ThrallSpec struct {
 // unset field (nil) means on; only an explicit fencing = false opts out.
 func fencingEnabled(spec ThrallSpec) bool { return spec.Fencing == nil || *spec.Fencing }
 
-// LoadManifest reads, parses, fills in the defaults and validates aether.toml.
+// LoadManifest reads, parses, fills in the defaults and validates aether.toml. Keys it does not know
+// are logged as a warning (see unknownKeys).
 func LoadManifest(path string) (*Manifest, error) {
 	var m Manifest
-	if _, err := toml.DecodeFile(path, &m); err != nil {
+	md, err := toml.DecodeFile(path, &m)
+	if err != nil {
 		return nil, err
+	}
+	// Before the validation: a misspelt key is often the reason why it fails.
+	if unknown := unknownKeys(md); len(unknown) > 0 {
+		obs.NewLogger().With(slog.String("component", "lord"), slog.String("app", m.App)).
+			Warn("the manifest has keys this lord does not know - they have no effect (a typo, or a setting of a newer version)",
+				slog.String("manifest", path), slog.String("keys", strings.Join(unknown, ", ")))
 	}
 	m.applyDefaults()
 	if err := m.validate(); err != nil {
@@ -221,6 +231,27 @@ func LoadManifest(path string) (*Manifest, error) {
 		return nil, err
 	}
 	return &m, nil
+}
+
+// unknownKeys lists the manifest keys that landed in no field, in file order and each once ("thrall.exce"
+// for every [[thrall]] that has it). An unknown table is listed by its own name, without its content.
+// A key of a free-form map (a thrall's metadata) is known by definition.
+//
+// They are worth a warning because a key that is silently skipped can be one the operator relies on: a
+// lord that does not know a launcher runs the thralls without it. They are not an error, so that a
+// manifest written for a newer lord, or carrying another tool's keys, still starts.
+func unknownKeys(md toml.MetaData) []string {
+	var unknown []string
+	for _, key := range md.Undecoded() {
+		name := key.String()
+		covered := slices.ContainsFunc(unknown, func(known string) bool {
+			return name == known || strings.HasPrefix(name, known+".")
+		})
+		if !covered {
+			unknown = append(unknown, name)
+		}
+	}
+	return unknown
 }
 
 // loadEdgeSchemas resolves each edge route's optional schema path (relative to the manifest),

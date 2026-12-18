@@ -541,6 +541,12 @@ itself, the operating system refuses to (`exec format error`). The load finds th
 it, so this shows when the thrall starts - `aether up` then stops whatever it had already started
 and exits with status 1.
 
+**Compatibility.** Upgrade the lord before a manifest uses these keys. An older lord skips `launcher`
+and `exec` silently: the thralls **run without the launcher**, and a thrall that has only `exec` exits at
+once and is given up on. It refuses a spawn request with `exec` as `name and cmd are required`. This
+lord and later ones log a warning that names the manifest keys they do not know (a typo shows the same
+way) and start anyway. Details: [DESIGN.md §7](./DESIGN.md).
+
 ## HTTP edge (ingress)
 
 An **edge** is a process whose input arrives from *outside* the ether (a push - HTTP) rather than
