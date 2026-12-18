@@ -89,9 +89,15 @@ type Lord struct {
 	failOnce sync.Once
 
 	appCtx     context.Context
+	appCancel  context.CancelFunc
 	procCtx    context.Context
 	procCancel context.CancelFunc
 	draining   atomic.Bool
+
+	// startMu makes "is the lord draining?" and "start a process" one step (see startProcess): a
+	// start holds it for reading, Stop takes it for writing to set draining. Once Stop has it, every
+	// process that will ever run has been started and is in children, so the drain misses none.
+	startMu sync.RWMutex
 
 	// deliveryLedgerReady is set once the delivery ledger bucket exists (see provisionDeliveryLedger),
 	// so later durable children skip the lookup. It stays unset after a failed attempt, which lets
@@ -250,15 +256,33 @@ func edgeSpecToRuntime(e EdgeHTTPSpec) edge.Spec {
 }
 
 // Start provisions durable mailboxes, starts the supervisor loop, the heartbeat consumer and the thralls.
+//
+// It starts the whole node or nothing: when it fails, whatever it had started by then - thralls that
+// came up before the one that did not, children they spawned, singletons - is drained and stopped
+// before it returns the error, and the lord's background work (the lease renewal above all) ends. A
+// caller may then simply exit: nothing is left running without a lord.
 func (l *Lord) Start(ctx context.Context) error {
-	l.appCtx = ctx
-
 	// The observer dashboard shares the /metrics HTTP server, so it requires a metrics address.
-	// Fail fast on a misconfiguration rather than silently serving nothing.
+	// Fail fast on a misconfiguration rather than silently serving nothing. Nothing runs yet, so there
+	// is nothing to stop either.
+	if l.manifest.Observability.Dashboard && l.manifest.Observability.MetricsAddr == "" {
+		return errors.New("observability: dashboard = true requires metrics_addr (it shares the lord's HTTP server)")
+	}
+	l.appCtx, l.appCancel = context.WithCancel(ctx)
+	if err := l.start(); err != nil {
+		// Said before the drain, which can take its whole grace period: a thrall started a moment ago
+		// may not be on the bus yet to hear it.
+		l.log.Error("start-up failed - stopping what was started", slog.Any("err", err))
+		l.Stop()
+		l.appCancel()
+		return err
+	}
+	return nil
+}
+
+// start is the body of Start, which cleans up after it when it fails.
+func (l *Lord) start() error {
 	if l.manifest.Observability.Dashboard {
-		if l.manifest.Observability.MetricsAddr == "" {
-			return fmt.Errorf("observability: dashboard = true requires metrics_addr (it shares the lord's HTTP server)")
-		}
 		l.sse = newSSEHub()
 	}
 
@@ -578,9 +602,24 @@ func (l *Lord) provisionDeliveryLedger(js nats.JetStreamContext) {
 	l.deliveryLedgerReady.Store(true)
 }
 
+// errStopping refuses to start a process because the lord is on its way down.
+var errStopping = errors.New("lord is stopping")
+
+// startProcess starts the child's process unless the lord is draining. Every start goes through it:
+// a restart whose backoff ran out, a spawn request or a singleton that has just got its lock must not
+// bring up a process Stop no longer knows about (see startMu).
+func (l *Lord) startProcess(ch *child) (gen uint64, err error) {
+	l.startMu.RLock()
+	defer l.startMu.RUnlock()
+	if l.draining.Load() {
+		return 0, errStopping
+	}
+	return ch.spawn(l.procCtx)
+}
+
 // startChild starts a local thrall and attaches a watcher that reports its exit.
 func (l *Lord) startChild(ch *child) error {
-	gen, err := ch.spawn(l.procCtx)
+	gen, err := l.startProcess(ch)
 	if err != nil {
 		return err
 	}
@@ -611,7 +650,7 @@ func (l *Lord) watch(ch *child, gen uint64) {
 // goroutine: with the channel full the loop would wait for itself. A goroutine of its own sends it, as
 // a watcher does.
 func (l *Lord) restartChild(ch *child) {
-	if err := l.startChild(ch); err != nil {
+	if err := l.startChild(ch); err != nil && !errors.Is(err, errStopping) {
 		failed := exit{ch: ch, gen: ch.currentGen(), abnormal: true, startErr: err}
 		go func() { l.exits <- failed }()
 	}
@@ -853,9 +892,12 @@ func (l *Lord) manageSingleton(ch *child) {
 		renewStop := make(chan struct{})
 		go l.renewLoop(ch, lock, renewStop)
 
-		if _, err := ch.spawn(l.procCtx); err != nil {
+		if _, err := l.startProcess(ch); err != nil {
 			close(renewStop)
 			_ = lock.Release()
+			if errors.Is(err, errStopping) {
+				return
+			}
 			l.setStatus(name, 0, "down")
 			l.log.Error("thrall failed to start", slog.String("name", name), slog.String("scope", "singleton"), slog.Any("err", err))
 			l.emit("down", name, 0)
@@ -1120,7 +1162,10 @@ func (l *Lord) checkHeartbeats(now time.Time) {
 
 // Stop performs a graceful drain of all thralls.
 func (l *Lord) Stop() {
+	// Waits for a process start in progress and refuses every later one (see startMu).
+	l.startMu.Lock()
 	l.draining.Store(true)
+	l.startMu.Unlock()
 	l.metrics.reg.Set(metricUp, nil, 0)
 	l.stopMetricsServer()
 	nc := l.ether.Conn()
@@ -1150,12 +1195,13 @@ func (l *Lord) stopping() bool {
 	return l.draining.Load() || (l.appCtx != nil && l.appCtx.Err() != nil)
 }
 
+// sleep waits for d; returns true if the lord is stopping.
 func (l *Lord) sleep(d time.Duration) (stop bool) {
 	select {
 	case <-l.appCtx.Done():
 		return true
 	case <-time.After(d):
-		return false
+		return l.stopping()
 	}
 }
 

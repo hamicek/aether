@@ -635,7 +635,15 @@ spawned at runtime and built-in edge servers: the lord runs `launcher... <argv o
 `AETHER_APP` (to confine it by name, say) and is expected to `exec` it, so the PID, the process
 group and what the lord signals and measures stay the thrall's. It is a deployment policy: a thrall
 has no override and a spawn request carries no launcher field, so starting a child is no way out of
-the confinement. A missing launcher program fails the load.
+the confinement. A missing launcher program fails the load. A script needs its `#!` line to be run
+from `exec` or as the launcher: the shell behind `cmd` falls back to interpreting a file without one,
+the operating system refuses it (`ENOEXEC`). The load only looks the program up, so such a script fails
+the thrall's first start.
+
+**A failed start-up leaves nothing behind.** When `Lord.Start` fails - a thrall that cannot be started,
+a bus that refuses the lease, another lord of the app - the thralls it had already started are drained
+and stopped before it returns the error, and no pending restart, spawn request or singleton can bring
+up a process after that. `aether up` then exits with status 1 and no thrall survives it.
 
 The three mailbox keys are per thrall and also travel in a spawn request (`ctx.StartChild`). A
 negative value fails the manifest; `0` or an absent key leaves the value to the thrall's

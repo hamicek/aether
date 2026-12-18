@@ -516,6 +516,11 @@ group, and RSS/CPU are summed over it), only the PID shown is then the launcher'
 launcher program fails the manifest load. Without `exec` and `launcher` nothing changes: `cmd`
 manifests run as they always did. Details: [DESIGN.md §9](./DESIGN.md).
 
+Unlike `cmd`, `exec` and `launcher` do not run a script that has no `#!` line: a shell runs such a file
+itself, the operating system refuses to (`exec format error`). The load finds the file and accepts
+it, so this shows when the thrall starts - `aether up` then stops whatever it had already started
+and exits with status 1.
+
 ## HTTP edge (ingress)
 
 An **edge** is a process whose input arrives from *outside* the ether (a push - HTTP) rather than

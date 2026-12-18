@@ -1,10 +1,12 @@
 package lord
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -327,5 +329,78 @@ func TestRespawnReplacesAChildThatCannotStart(t *testing.T) {
 	}
 	if old.running() {
 		t.Error("the replaced child is running again")
+	}
+}
+
+// TestFailedStartUpStopsWhatItStarted: when a thrall cannot be started at lord start, Start fails and
+// the ones it had started before are stopped by the time it returns - a local thrall, a singleton with
+// its own loop, and one waiting out its restart backoff.
+func TestFailedStartUpStopsWhatItStarted(t *testing.T) {
+	// An executable file the manifest load accepts and the operating system will not run: a script
+	// without a #! line, which `cmd` would have handed to a shell.
+	script := filepath.Join(t.TempDir(), "run.sh")
+	if err := os.WriteFile(script, []byte("echo hi\n"), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	eth := startEmbedded(t)
+	l, err := New(&Manifest{App: "startfail", Strategy: "one_for_one", Thralls: []ThrallSpec{
+		crashLoop("crashing"),
+		{Name: "healthy", Exec: probeExec(t), Restart: "permanent", Scope: "local"},
+		{Name: "single", Exec: probeExec(t), Restart: "permanent", Scope: "singleton"},
+		{Name: "broken", Exec: []string{script}, Restart: "permanent", Scope: "local"},
+	}}, eth)
+	if err != nil {
+		t.Fatalf("lord.New: %v", err)
+	}
+
+	err = l.Start(context.Background())
+	if err == nil {
+		l.Stop()
+		t.Fatal("Start succeeded although a thrall cannot be started")
+	}
+	healthy := l.childByName("healthy").pid()
+	if healthy == 0 {
+		t.Fatal("the healthy thrall was not started before the broken one, so the test proves nothing")
+	}
+	if !errors.Is(syscall.Kill(-healthy, 0), syscall.ESRCH) {
+		_ = syscall.Kill(-healthy, syscall.SIGKILL)
+		t.Error("the healthy thrall outlived the failed start")
+	}
+
+	// Nothing may come up afterwards either: not the crashed thrall after its backoff, not the
+	// singleton once it gets its lock.
+	time.Sleep(3 * restartBackoff)
+	if n := l.childByName("crashing").restartsWithin(time.Minute); n != 1 {
+		t.Errorf("the crashing thrall was started %d times, want once", n)
+	}
+	for _, name := range []string{"crashing", "healthy", "single"} {
+		if ch := l.childByName(name); ch.running() {
+			ch.kill()
+			t.Errorf("%s is running after the failed start", name)
+		}
+	}
+}
+
+// TestStopEndsAPendingRestart: a thrall waiting out its backoff when the lord stops is not started
+// any more. Its process would come up after the drain had passed it by.
+func TestStopEndsAPendingRestart(t *testing.T) {
+	for _, scope := range []string{"local", "singleton"} {
+		t.Run(scope, func(t *testing.T) {
+			eth := startEmbedded(t)
+			crashing := crashLoop("w")
+			crashing.Scope = scope
+			l := startLord(t, eth, &Manifest{App: "startfail", Strategy: "one_for_one", Thralls: []ThrallSpec{crashing}})
+			ch := l.childByName("w")
+			waitFor(t, 10*time.Second, "the thrall to crash", func() bool {
+				return ch.restartsWithin(time.Minute) >= 1 && !ch.running()
+			})
+
+			l.Stop()
+			starts := ch.restartsWithin(time.Minute)
+			time.Sleep(3 * restartBackoff)
+			if n := ch.restartsWithin(time.Minute); n != starts {
+				t.Errorf("the thrall was started %d more times after Stop", n-starts)
+			}
+		})
 	}
 }
