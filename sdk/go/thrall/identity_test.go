@@ -265,18 +265,58 @@ func TestIdempotencyKeyBelongsToItsCaller(t *testing.T) {
 	b := startIdentifiedBus(t)
 	b.run(ether.Rights{}, func() error {
 		return Start(Def[int]{Name: "me", Idempotent: true, Init: func(*Ctx) (int, error) { return 0, nil },
-			HandleCall: map[string]CallFn[int]{"next": func(_ json.RawMessage, s int, _ *Ctx) (any, int, error) { return s + 1, s + 1, nil }}})
+			HandleCall: map[string]CallFn[int]{
+				"next":  func(_ json.RawMessage, s int, _ *Ctx) (any, int, error) { return s + 1, s + 1, nil },
+				"total": func(_ json.RawMessage, s int, _ *Ctx) (any, int, error) { return s, s, nil },
+			},
+			HandleCast: map[string]CastFn[int]{"add": func(_ json.RawMessage, s int, _ *Ctx) (int, error) { return s + 100, nil }},
+		})
 	})
 	for i, c := range []*Client{b.thrall("a"), b.thrall("operator"), b.operator()} {
-		for range 2 {
-			raw, err := c.Call("me", "next", nil, 2*time.Second, WithIdempotencyKey("same"))
+		answers := func(op string, want int, opts ...SendOption) {
+			t.Helper()
+			raw, err := c.Call("me", op, nil, 2*time.Second, opts...)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want := string(mustMarshal(i + 1)); string(raw) != want {
-				t.Errorf("caller %d got the reply %s, want its own %s", i, raw, want)
+			if string(raw) != string(mustMarshal(want)) {
+				t.Errorf("caller %d: %s answered %s, want its own %d", i, op, raw, want)
 			}
 		}
+		for range 2 {
+			answers("next", i*101+1, WithIdempotencyKey("call"))
+		}
+		for range 2 {
+			if err := c.Cast("me", "add", nil, WithIdempotencyKey("cast")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		answers("total", (i+1)*101) // the casts came before it on the same connection
+	}
+}
+
+// A definition with a name of its own would receive on subjects the server does not let it have. It
+// says so instead of running deaf.
+func TestDefinitionNamedOtherwiseThanItsIdentity(t *testing.T) {
+	b := startIdentifiedBus(t)
+	seed, err := b.eth.Identities().Issue(ether.Rights{App: "app", Name: "me"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AETHER_NATS_URL", b.eth.URL())
+	t.Setenv("AETHER_APP", "app")
+	t.Setenv("AETHER_NAME", "me")
+	t.Setenv(wire.EnvNkey, seed)
+	t.Setenv(wire.EnvRights, `{"calls":[]}`)
+	done := make(chan error, 1)
+	go func() { done <- Start(Def[int]{Name: "other", Init: func(*Ctx) (int, error) { return 0, nil }}) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), `gave it the identity of "me"`) {
+			t.Errorf("Start = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("a thrall with a foreign name runs")
 	}
 }
 
