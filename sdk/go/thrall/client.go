@@ -12,6 +12,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/wire"
 )
 
@@ -138,7 +139,11 @@ func (c *Client) callOnce(target, op string, body json.RawMessage, timeout time.
 	now := time.Now()
 	req := wire.Envelope{V: 1, ID: nats.NewInbox(), Trace: o.trace, Idem: o.idem, Kind: wire.KindCall,
 		To: target, Op: op, Payload: body, TS: now.UnixMilli(), Deadline: wire.DeadlineAfter(now, timeout)}
-	msg, err := c.nc.Request(wire.Call(c.appFor(o), target), mustJSON(req), timeout)
+	subject, err := identity.CallSubject(c.nc, c.appFor(o), target, op)
+	if err != nil {
+		return nil, fmt.Errorf("call %w", err)
+	}
+	msg, err := c.nc.Request(subject, mustJSON(req), timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +165,11 @@ func (c *Client) Cast(target, op string, payload any, opts ...SendOption) error 
 	if err != nil {
 		return err
 	}
-	return c.nc.Publish(wire.Cast(c.appFor(o), target), mustJSON(e))
+	subject, err := identity.CastSubject(c.nc, c.appFor(o), target, op)
+	if err != nil {
+		return fmt.Errorf("cast %w", err)
+	}
+	return c.nc.Publish(subject, mustJSON(e))
 }
 
 // CastConfirmed is a cast to a durable thrall that returns only once the message is durably stored

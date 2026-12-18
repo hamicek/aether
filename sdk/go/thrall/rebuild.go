@@ -14,6 +14,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/wire"
 )
 
@@ -120,6 +121,9 @@ func Rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, stat
 // replay need not sit out the production wait.
 func rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, state S) (S, error), fetchWait time.Duration) (S, error) {
 	state := initial
+	if err := identity.MayReplay(ctx.NATS); err != nil {
+		return state, err
+	}
 	js, err := ctx.NATS.JetStream()
 	if err != nil {
 		return state, err

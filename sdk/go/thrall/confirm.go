@@ -9,6 +9,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/wire"
 )
 
@@ -43,6 +44,10 @@ func doCastConfirmed(nc *nats.Conn, app, trace, target, op string, payload any, 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	subject, err := identity.CastSubject(nc, app, target, op)
+	if err != nil {
+		return fmt.Errorf("confirmed cast %w", err)
+	}
 	js, err := nc.JetStream()
 	if err != nil {
 		return fmt.Errorf("confirmed cast to %q: %w", target, err)
@@ -60,7 +65,7 @@ func doCastConfirmed(nc *nats.Conn, app, trace, target, op string, payload any, 
 	if err != nil {
 		return fmt.Errorf("confirmed cast to %q: %w", target, err)
 	}
-	if _, err := js.Publish(wire.Cast(app, target), mustJSON(e), pubOpts...); err != nil {
+	if _, err := js.Publish(subject, mustJSON(e), pubOpts...); err != nil {
 		return fmt.Errorf("confirmed cast to %q: %w", target, err)
 	}
 	return nil

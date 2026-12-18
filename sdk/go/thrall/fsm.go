@@ -35,6 +35,8 @@ type Event struct {
 	Op      string
 	Payload json.RawMessage
 	Kind    string
+
+	caller Identity // who sent it, for Ctx.Caller; unknown for a state timeout
 }
 
 // StateTimeout arms a timeout on a state: if no transition OUT of the state happens within
@@ -237,7 +239,7 @@ func (m *fsmRunner[D]) snapshot() (string, D) {
 // until it is done.
 func (m *fsmRunner[D]) deliver(l *letter) {
 	defer l.done()
-	if lastToken(l.msg.Subject) == "call" {
+	if l.verb() == "call" {
 		m.onCall(l)
 		return
 	}
@@ -246,11 +248,11 @@ func (m *fsmRunner[D]) deliver(l *letter) {
 
 // onCall turns a call into an event and dispatches it, replying with the outcome.
 func (m *fsmRunner[D]) onCall(l *letter) {
-	var e wire.Envelope
-	if json.Unmarshal(l.data, &e) != nil {
+	e, ok := l.open()
+	if !ok {
 		return
 	}
-	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCall}, e.Trace, func(reply wire.Envelope) {
+	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCall, caller: l.caller}, e.Trace, func(reply wire.Envelope) {
 		_ = l.msg.Respond(mustJSON(reply))
 	}, e, l.received)
 }
@@ -259,11 +261,11 @@ func (m *fsmRunner[D]) onCall(l *letter) {
 // by the plain thrall's escalate-before-crash path) is unused here: FSM dispatch has no
 // escalation, so a durable cast is always acked by the consume loop after this returns.
 func (m *fsmRunner[D]) onCast(l *letter, _ func()) {
-	var e wire.Envelope
-	if json.Unmarshal(l.data, &e) != nil {
+	e, ok := l.open()
+	if !ok {
 		return
 	}
-	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCast}, e.Trace, nil, e, l.received)
+	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCast, caller: l.caller}, e.Trace, nil, e, l.received)
 }
 
 // dispatch serializes stat accounting and locking around dispatchLocked. respond is non-nil
@@ -305,7 +307,7 @@ func (m *fsmRunner[D]) dispatchLocked(ev Event, trace string, respond func(wire.
 		deadline = callDeadline(req)
 	}
 	// The id is empty for a timeout event (no originating envelope); mirrors the TS/Python FSM.
-	ctx := m.base.forMessage(trace, req.ID, deadline)
+	ctx := m.base.forMessage(trace, req.ID, deadline).sentBy(ev.caller)
 	m.log.Debug("fsm event", slog.String("state", m.cur), slog.String("op", ev.Op), slog.String("kind", ev.Kind), slog.String("trace", ctx.Trace))
 
 	// Reserved introspection op: answer the current state, never a transition.
