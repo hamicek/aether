@@ -14,6 +14,7 @@ import socket
 import subprocess
 import time
 import unittest
+from unittest import mock
 
 import nats
 from nats.js.api import RetentionPolicy, StorageType
@@ -323,6 +324,19 @@ class RebuildTest(_ReplayTest):
         finally:
             await nc.close()
         self.assertEqual(folded, list(range(1, total + 1)))
+
+    async def test_rebuild_that_fails_to_start_leaves_no_subscription(self):
+        await self._append_numbered("nostart", 1)
+        broken = (
+            (nats.js.client.JetStreamContext.PullSubscription, "consumer_info"),
+            (aether._Puller, "open"),
+        )
+        await aether.rebuild(self._ctx("nostart"), None, lambda ev, acc: acc)  # opens what stays open
+        before = len(self.nc._subs)
+        for cls, method in broken:
+            with mock.patch.object(cls, method, side_effect=OSError("no answer")), self.assertRaises(OSError):
+                await aether.rebuild(self._ctx("nostart"), None, lambda ev, acc: acc)
+        self.assertEqual(len(self.nc._subs), before)
 
     async def test_rebuild_log_purged_during_replay(self):
         # The fold purges the log on the first event of a log larger than one fetch batch. The

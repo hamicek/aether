@@ -323,6 +323,14 @@ class DurableConsumerTest(_JetStreamTest):
         self.assertIn("409", logged[0]["err"])
         self.assertLessEqual(len(logged), 4, "a pause of a third of the ack wait between two attempts")
 
+    async def test_a_reader_that_cannot_start_is_logged_and_leaves_nothing_behind(self):
+        await self._provision("nostart", 1)
+        box, handled, lines = _mailbox(), [], []
+        with mock.patch.object(aether._Puller, "open", side_effect=OSError("no answer")):
+            await asyncio.wait_for(self._consume("nostart", box, _recording(box, handled), lines), timeout=5)
+        self.assertEqual(json.loads(lines[-1])["msg"], "durable consumer setup failed")
+        self.assertNotIn("_report_in_progress", repr([t.get_coro() for t in asyncio.all_tasks()]))
+
     async def test_a_consumer_without_room_by_bytes_waits_for_a_release(self):
         # A message held elsewhere (a call, say) leaves no room for another large cast, though the
         # mailbox is far from its message limit: the consumer waits for a release, without spinning.

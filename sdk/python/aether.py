@@ -1968,7 +1968,8 @@ class _DurableConsumer:
     and are drained on its return. At-least-once -> on_cast must be idempotent.
 
     It fetches only as many casts as the mailbox has room for (_Mailbox.vacancy): by count, and by
-    bytes at the size of the largest cast of its previous batch; the first batch, of casts of a size not known yet, is bounded by count alone. With no
+    bytes at the size of the largest cast of its previous batch; the first batch, of casts of a size
+    not known yet, is bounded only by count and by what the server can send at once (_Puller). With no
     room it waits for the next release. Every cast of a batch is entered into the mailbox the moment
     it is fetched, so the whole batch counts towards the depth and the bytes; it is never refused,
     the consumer already has it. on_cast(envelope, letter, ack_sync) handles one cast and ends its
@@ -1985,7 +1986,8 @@ class _DurableConsumer:
 
     Every fetched cast not yet acked - waiting for its turn or running - is reported in progress
     every ack wait / 3, so neither a slow handler nor a long batch is redelivered while the process
-    lives and stays connected. A handler that blocks the event loop holds the reports up too.
+    lives and stays connected. (After an outage the server may answer several requests at once; what
+    is more than one fetch takes is reported from its own fetch on.) A handler that blocks the event loop holds the reports up too.
 
     Closing the mailbox (a drain) stops it: nothing more is fetched, the cast being handled is
     finished and acked, and the rest of the batch is let go unacknowledged - its places in the
@@ -2013,11 +2015,15 @@ class _DurableConsumer:
         self._ledger = await _DeliveryLedger.open(self._nc.jetstream(), self._app, self._name,
                                                   self._ledger.max_deliver, self._log)
         ack_wait = await self._ack_wait(psub)
+        try:
+            casts = await _Puller(self._nc, _stream(self._app, self._name), self._name).open()
+        except Exception as ex:  # noqa: BLE001
+            self._log.error("durable consumer setup failed", err=repr(ex))
+            return
         reporter = asyncio.create_task(self._report_in_progress(ack_wait / 3))
         # A cast is not reported until its fetch returns: a fetch as long as the ack wait would let
         # the first casts of a batch expire on their way in.
         fetch_timeout = min(_DURABLE_FETCH_TIMEOUT, ack_wait / 3)
-        casts = await _Puller(self._nc, _stream(self._app, self._name), self._name).open()
         try:
             while not self._mailbox.closed:
                 n, released = self._mailbox.vacancy(_DURABLE_BATCH, self._largest)
@@ -3801,12 +3807,13 @@ async def _replay_event_log(ctx: "Ctx", initial: Any, fold: Callable, fetch_time
             inactive_threshold=_REPLAY_INACTIVE_THRESHOLD,
         ),
     )
-    consumer = await psub.consumer_info()
-    events = await _Puller(ctx.nats, stream, consumer.name).open()
+    events: Optional[_Puller] = None
     try:
+        consumer = await psub.consumer_info()
         # The log emptied between the stream info and the consumer (purged or deleted meanwhile).
         if _replay_drained(consumer, 0):
             return initial
+        events = await _Puller(ctx.nats, stream, consumer.name).open()
         state = initial
         seq = 0  # stream sequence of the last folded event
         delivered = 0  # consumer (delivery) sequence of the last folded event
@@ -3848,7 +3855,8 @@ async def _replay_event_log(ctx: "Ctx", initial: Any, fold: Callable, fetch_time
     finally:
         # Stop receiving; the server deletes the ephemeral consumer once it has been inactive
         # for _REPLAY_INACTIVE_THRESHOLD.
-        await events.close()
+        if events is not None:
+            await events.close()
         with contextlib.suppress(nats.errors.Error):  # as in close: the outcome of the replay counts
             await psub.unsubscribe()
 
