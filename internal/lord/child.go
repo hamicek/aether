@@ -56,6 +56,11 @@ type child struct {
 	// injected as AETHER_EDGE_SPEC. Empty for an ordinary thrall.
 	edgeSpecJSON string
 
+	// identitySeed and identityRights are the child's own identity on a bus with identities: its nkey
+	// seed and its wire.Rights as JSON (both empty = identities are off).
+	identitySeed   string
+	identityRights string
+
 	dynamic bool        // started at runtime (ctx.StartChild), not from the manifest
 	live    atomic.Bool // the process is currently running
 	retired atomic.Bool // stopped on purpose (StopChild) or replaced by a re-spawn -> must not be restarted
@@ -74,10 +79,11 @@ type child struct {
 // manifest sets. Secrets stay in files - only their paths are passed, never the key material
 // itself.
 func (c *child) env() []string {
-	// The mark of a runtime child is the lord's word about this process, so one the lord itself
-	// inherited (it may run under another lord) is dropped rather than passed on.
+	// The mark of a runtime child and the identity are the lord's word about this process, so one the
+	// lord itself inherited (it may run under another lord) is dropped rather than passed on.
 	inherited := slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		return strings.HasPrefix(kv, wire.EnvDynamic+"=")
+		return strings.HasPrefix(kv, wire.EnvDynamic+"=") ||
+			strings.HasPrefix(kv, wire.EnvNkey+"=") || strings.HasPrefix(kv, wire.EnvRights+"=")
 	})
 	env := append(inherited,
 		"AETHER_NATS_URL="+c.natsURL,
@@ -95,6 +101,9 @@ func (c *child) env() []string {
 	}
 	if c.nkeySeed != "" {
 		env = append(env, "AETHER_NATS_NKEY_SEED="+c.nkeySeed)
+	}
+	if c.identitySeed != "" {
+		env = append(env, wire.EnvNkey+"="+c.identitySeed, wire.EnvRights+"="+c.identityRights)
 	}
 	// Built-in edge server: its route table travels as JSON so the spawned `aether _edge` process
 	// configures itself from the same manifest, without re-reading the file.

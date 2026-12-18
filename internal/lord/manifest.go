@@ -31,6 +31,7 @@ type Manifest struct {
 	Liveness      Liveness      `toml:"liveness"`
 	Thralls       []ThrallSpec  `toml:"thrall"`
 	Edge          Edge          `toml:"edge"`
+	Identity      Identity      `toml:"identity"`
 	// Launcher is a program (with arguments) the lord puts in front of every process it starts:
 	// manifest thralls, children spawned at runtime and built-in edge servers alike. The lord runs
 	// `launcher... <argv of the thrall>` (`sh -c '<cmd>'` for a cmd thrall) and the launcher learns
@@ -188,6 +189,12 @@ type ThrallSpec struct {
 	MailboxMax      int   `toml:"mailbox_max"`
 	MailboxMaxBytes int64 `toml:"mailbox_max_bytes"`
 	MaxDeliver      int   `toml:"max_deliver"`
+
+	// Calls names the thralls this one may call and cast to: "memory", "registry:describe" for a
+	// single operation, "*" for every thrall. Grants adds rights beyond that (see the grant
+	// constants). Both need [identity] enabled; with it, what is not listed is refused.
+	Calls  []string `toml:"calls"`
+	Grants []string `toml:"grants"`
 
 	// Metadata is free-form deployment tags for the thrall - site, PLC address, protocol, criticality
 	// - a fact about where and how this instance is deployed, which the operator owns and the code
@@ -398,13 +405,8 @@ func (m *Manifest) validate() error {
 
 		// event_log_use declares intent so a retention bound on a rebuild log is a config error,
 		// not a silent-corruption warning nobody reads.
-		switch t.EventLogUse {
-		case "", "rebuild", "audit":
-		default:
-			return fmt.Errorf("thrall %q: event_log_use = %q is invalid (use \"rebuild\" or \"audit\")", t.Name, t.EventLogUse)
-		}
-		if t.EventLogUse != "" && !t.EventLog {
-			return fmt.Errorf("thrall %q: event_log_use requires event_log = true", t.Name)
+		if err := validateEventLogUse(t.EventLog, t.EventLogUse); err != nil {
+			return fmt.Errorf("thrall %q: %w", t.Name, err)
 		}
 		if t.EventLogUse == "rebuild" && (t.EventLogMaxMsgs > 0 || t.EventLogMaxAgeMs > 0) {
 			return fmt.Errorf("thrall %q: event_log_use = \"rebuild\" with a retention bound (event_log_max_msgs / event_log_max_age_ms) truncates the rebuild - there is no snapshot; drop the bound, or set event_log_use = \"audit\" if the log is not a rebuild source", t.Name)
@@ -457,6 +459,20 @@ func (m *Manifest) validate() error {
 				return fmt.Errorf("edge.http %q: route %q: kind must be call or cast, got %q", e.Name, key, r.Kind)
 			}
 		}
+	}
+	return m.validateIdentity()
+}
+
+// validateEventLogUse checks the declared purpose of an event log, of a manifest thrall and of a
+// runtime child alike.
+func validateEventLogUse(eventLog bool, use string) error {
+	switch use {
+	case "", "rebuild", "audit":
+	default:
+		return fmt.Errorf("event_log_use = %q is invalid (use \"rebuild\" or \"audit\")", use)
+	}
+	if use != "" && !eventLog {
+		return errors.New("event_log_use requires event_log = true")
 	}
 	return nil
 }

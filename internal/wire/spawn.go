@@ -24,6 +24,9 @@ type SpawnSpec struct {
 	Restart  string   `json:"restart,omitempty"`   // permanent | transient | temporary (default permanent)
 	Durable  bool     `json:"durable,omitempty"`   // true -> casts go through JetStream
 	EventLog bool     `json:"event_log,omitempty"` // true -> provision an event-sourcing log for Append/Rebuild
+	// EventLogUse is what the log is for, "rebuild" or "audit" (event_log_use in the manifest). On a bus
+	// with identities it is required with EventLog: only "rebuild" lets the child read the log back.
+	EventLogUse string `json:"event_log_use,omitempty"`
 	// EventLogDedupWindowMs sets the event-log stream's duplicate window (0 = default). Within it,
 	// two Appends carrying the same Nats-Msg-Id land as one message.
 	EventLogDedupWindowMs int64 `json:"event_log_dedup_window_ms,omitempty"`
@@ -33,6 +36,10 @@ type SpawnSpec struct {
 	MailboxMax      int   `json:"mailbox_max,omitempty"`
 	MailboxMaxBytes int64 `json:"mailbox_max_bytes,omitempty"`
 	MaxDeliver      int   `json:"max_deliver,omitempty"`
+	// Calls and Grants are the child's rights on a bus with identities, as in the manifest. They
+	// cannot exceed those of the thrall that starts it, except that the child may call it.
+	Calls  []string `json:"calls,omitempty"`
+	Grants []string `json:"grants,omitempty"`
 }
 
 // StopSpec is the request payload to stop a child at runtime.
