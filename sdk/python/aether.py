@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import copy
 import json
 import logging
@@ -296,8 +297,8 @@ class _Connection(nats.NATS):
 
     def _build_message(self, sid: int, subject: bytes, reply: bytes, data: bytes, headers: Optional[dict]) -> Any:
         # A status is how the server says that a fetch found nothing. On a message out of a stream it is
-        # what the sender put there, and a fetch that took it for its own would never hand that message
-        # over: it would stay unacknowledged and, with enough of them, keep every other cast out.
+        # what the sender put there, and a fetch of the library's (the SDK has its own, _Puller) would
+        # take it for a status and never hand that message over.
         if headers and reply.startswith(b"$JS.ACK."):
             headers.pop("Status", None)
         return super()._build_message(sid, subject, reply, data, headers)
@@ -554,7 +555,10 @@ class _OwnIdentity:
             import nkeys  # noqa: F401  (nats-py signs with it, and reports its absence less clearly)
         except ImportError as ex:
             raise RuntimeError("a thrall with an identity needs the nkeys package: pip install 'nats-py[nkeys]'") from ex
-        return {"nkeys_seed_str": self._seed, "inbox_prefix": _identity_inbox(self.name), "closed_cb": self.replies.closed}
+        # The names nats-py gives to inboxes can be computed from one another, and any thrall may publish
+        # into them, so a part they all share is secret.
+        inbox = f"{_identity_inbox(self.name)}.{secrets.token_hex(16)}"
+        return {"nkeys_seed_str": self._seed, "inbox_prefix": inbox, "closed_cb": self.replies.closed}
 
     def check_call(self, what: str, app: str, target: str, op: str) -> None:
         if app != self.app or not _covered(self._calls, target, op):
@@ -1818,6 +1822,134 @@ class _DeliveryLedger:
                            "until it works again", bucket=_DELIVERY_BUCKET, err=repr(ex))
 
 
+# --- reading a stream (mirrors the Go SDK's pull.go) ---
+
+# What the server says in the Status header when a request ends without a message.
+_STATUS_NO_MESSAGES = "404"
+_STATUS_TIMEOUT = "408"  # expired, or other requests of the consumer wait for what there is
+
+# The limit of a batch in bytes. A server disconnects a client to which it has more to send than its
+# max_pending, 64 MB by default, and what was on the way is then lost: an event of a replay for good,
+# a cast until its ack wait is over.
+_PULL_MAX_BYTES = 8 * 1024 * 1024
+
+# Room for what the server counts into a message's size besides its headers and data: the subject and
+# the ack subject.
+_PULL_OVERHEAD = 8 * 1024
+
+
+class _Puller:
+    """Fetches the messages of one pull consumer, in place of nats-py's PullSubscription.fetch, which
+    cannot limit a batch in bytes. It is for one reader: a fetch must end before the next begins.
+
+    Its inbox has a random name. Any thrall may publish into any inbox, and the name nats-py gives one
+    can be computed from another."""
+
+    def __init__(self, nc: Any, stream: str, consumer: str) -> None:
+        self._nc = nc
+        self._next = f"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"  # takes requests for messages
+        self._inbox = f"{nc.new_inbox()}.{secrets.token_hex(16)}."  # the subject prefix of the answers
+        self._arrived: deque = deque()  # everything that came to the inbox and no fetch has read, in order
+        self._news = asyncio.Event()  # set whenever something arrives
+        self._requests = 0  # made so far; numbers the subject of each one's answers
+        self._sub: Any = None
+
+    async def open(self) -> "_Puller":
+        # Only what was asked for arrives, so the requests are the limit. One of its own the
+        # subscription would keep by dropping messages.
+        self._sub = await self._nc.subscribe(
+            self._inbox + "*", cb=self._receive, pending_msgs_limit=-1, pending_bytes_limit=-1)
+        return self
+
+    async def close(self) -> None:
+        """End the subscription. The consumer stays; what it has handed out and nobody acknowledged is
+        delivered again."""
+        with contextlib.suppress(nats.errors.Error):  # a connection that is closing ends it as well
+            await self._sub.unsubscribe()
+
+    async def fetch(self, batch: int, timeout: float) -> list:
+        """What the consumer has to deliver, at most batch messages. Waits up to timeout seconds for the
+        first one and returns an empty list when none came. It does not wait for the batch to fill up,
+        and large messages come in batches of fewer. Raises when the server refuses to deliver."""
+        # The previous fetch may have given up while its messages were on the way.
+        msgs = self._take(batch)
+        if msgs:
+            return msgs
+        deadline = time.monotonic() + timeout
+        request, expires = await self._request(batch, timeout, no_wait=True)
+        asked_again = False
+        while len(msgs) < batch:
+            m = await self._next_answer(deadline)
+            if m is None:
+                break
+            if not _is_status(m):
+                msgs.append(m)
+                continue
+            if m.subject != request:
+                continue  # the end of a request that an earlier fetch did not wait for
+            if msgs:
+                break  # that was all there is, or all that fits
+            headers = m.headers or {}
+            status = headers.get("Status")
+            if status not in (_STATUS_NO_MESSAGES, _STATUS_TIMEOUT):
+                raise RuntimeError(f"the server refused to deliver: {status} {headers.get('Description', '')}".rstrip())
+            now = time.monotonic()
+            if now >= expires:
+                break
+            if asked_again:
+                continue  # asking over and over would not bring a message any sooner
+            # Turned away before its time: there is nothing, or other requests wait for what there is.
+            # One that waits is answered only once it has been filled, so it asks for a single message.
+            asked_again, batch = True, 1
+            request, expires = await self._request(batch, deadline - now, no_wait=False)
+        return msgs
+
+    async def _receive(self, msg: Any) -> None:
+        self._arrived.append(msg)
+        self._news.set()
+
+    def _take(self, batch: int) -> list:
+        """The messages that are here already, at most batch of them."""
+        msgs: list = []
+        while self._arrived and len(msgs) < batch:
+            m = self._arrived.popleft()
+            if not _is_status(m):
+                msgs.append(m)
+        return msgs
+
+    async def _next_answer(self, deadline: float) -> Any:
+        """The next message or word of the server's, or None when none comes before the deadline."""
+        while not self._arrived:
+            self._news.clear()
+            try:
+                await asyncio.wait_for(self._news.wait(), deadline - time.monotonic())
+            except asyncio.TimeoutError:
+                return None
+        return self._arrived.popleft()
+
+    async def _request(self, batch: int, timeout: float, no_wait: bool) -> tuple[str, float]:
+        """Ask the consumer for messages. Returns the subject under which the server reports on the
+        request and the time when the request expires: a little before the timeout, so that the server
+        does not deliver to a fetch that has just given up."""
+        wait = timeout * 0.9
+        body = {"batch": batch, "max_bytes": self._max_bytes(), "expires": int(wait * 1_000_000_000), "no_wait": no_wait}
+        self._requests += 1
+        subject = f"{self._inbox}{self._requests}"
+        expires = time.monotonic() + wait
+        await self._nc.publish(self._next, json.dumps(body).encode(), reply=subject)
+        return subject, expires
+
+    def _max_bytes(self) -> int:
+        """The limit of a batch in bytes. A single message always fits, or it would never come."""
+        return max(_PULL_MAX_BYTES, self._nc.max_payload + _PULL_OVERHEAD)
+
+
+def _is_status(msg: Any) -> bool:
+    """Tell a word of the server's about a request from a message of the stream. Each of them may carry
+    a Status header and no data, but only a message of the stream says where it is to be acknowledged."""
+    return not msg.reply
+
+
 # Durable consumer tuning (mirrors the Go/TS SDKs). Fetching a batch amortizes the per-message
 # server round-trip a fetch(1) loop pays per cast; the batch is processed and acked in arrival
 # order, so FIFO holds in the happy path. A batch is never larger than the room left in the
@@ -1836,8 +1968,8 @@ class _DurableConsumer:
     and are drained on its return. At-least-once -> on_cast must be idempotent.
 
     It fetches only as many casts as the mailbox has room for (_Mailbox.vacancy): by count, and by
-    bytes at the size of the largest cast of its previous batch, since nats-py's fetch takes no byte
-    limit; the first batch, of casts of a size not known yet, is bounded by count alone. With no
+    bytes at the size of the largest cast of its previous batch; the first batch, of casts of a size
+    not known yet, is bounded only by count and by what the server can send at once (_Puller). With no
     room it waits for the next release. Every cast of a batch is entered into the mailbox the moment
     it is fetched, so the whole batch counts towards the depth and the bytes; it is never refused,
     the consumer already has it. on_cast(envelope, letter, ack_sync) handles one cast and ends its
@@ -1854,7 +1986,9 @@ class _DurableConsumer:
 
     Every fetched cast not yet acked - waiting for its turn or running - is reported in progress
     every ack wait / 3, so neither a slow handler nor a long batch is redelivered while the process
-    lives and stays connected. A handler that blocks the event loop holds the reports up too.
+    lives and stays connected. (After an outage the server may answer several requests at once; what
+    is more than one fetch takes is reported from its own fetch on.) A handler that blocks the event
+    loop holds the reports up too.
 
     Closing the mailbox (a drain) stops it: nothing more is fetched, the cast being handled is
     finished and acked, and the rest of the batch is let go unacknowledged - its places in the
@@ -1882,6 +2016,11 @@ class _DurableConsumer:
         self._ledger = await _DeliveryLedger.open(self._nc.jetstream(), self._app, self._name,
                                                   self._ledger.max_deliver, self._log)
         ack_wait = await self._ack_wait(psub)
+        try:
+            casts = await _Puller(self._nc, _stream(self._app, self._name), self._name).open()
+        except Exception as ex:  # noqa: BLE001
+            self._log.error("durable consumer setup failed", err=repr(ex))
+            return
         reporter = asyncio.create_task(self._report_in_progress(ack_wait / 3))
         # A cast is not reported until its fetch returns: a fetch as long as the ack wait would let
         # the first casts of a batch expire on their way in.
@@ -1893,11 +2032,9 @@ class _DurableConsumer:
                     await released  # the next release, or the mailbox closing
                     continue
                 try:
-                    msgs = await self._unless_closed(psub.fetch(n, timeout=fetch_timeout))
-                except asyncio.TimeoutError:
-                    continue  # nothing to fetch
-                except Exception as ex:  # noqa: BLE001  (the bus is away; try again shortly)
-                    self._log.debug("durable fetch failed", err=repr(ex))
+                    msgs = await self._unless_closed(casts.fetch(n, fetch_timeout))
+                except Exception as ex:  # noqa: BLE001  (refused, or the bus is away; try again shortly)
+                    self._log.warn("fetching durable casts failed; retrying", err=repr(ex))
                     await self._unless_closed(asyncio.sleep(fetch_timeout))
                     continue
                 if msgs:
@@ -1905,6 +2042,7 @@ class _DurableConsumer:
                     await self._handle(msgs)
         finally:
             reporter.cancel()
+            await casts.close()
 
     async def _subscribe(self) -> Any:
         """Create the durable consumer, or attach to the one that exists; None when neither works."""
@@ -2045,8 +2183,8 @@ class _DurableConsumer:
             closing.cancel()
             if not work.done():
                 work.cancel()
-                # nats-py turns the cancel of a fetch into ConnectionClosedError when the connection
-                # closes under it (a drain, a crash); nobody waits for that outcome any more.
+                # A fetch may fail before the cancel reaches it, when the connection closes under it (a
+                # drain, a crash); nobody waits for that outcome any more.
                 work.add_done_callback(_discard_outcome)
         return work.result() if work in done else None
 
@@ -3638,8 +3776,8 @@ async def rebuild(ctx: "Ctx", initial: Any, fold: Callable) -> Any:
     is left to deliver, so a log whose tail was deleted ends at once instead of waiting for a
     fetch to time out. When no event arrives for 5 s, rebuild asks the replay consumer whether
     anything is left: a log purged (or cut short) during the replay has nothing left and the
-    replay is complete. Otherwise, or when reading fails, rebuild raises ReplayIncomplete rather
-    than returning partial state."""
+    replay is complete. Otherwise, when events got lost on the way because the connection broke, or
+    when reading fails, rebuild raises ReplayIncomplete rather than returning partial state."""
     return await _replay_event_log(ctx, initial, fold, _REPLAY_FETCH_TIMEOUT)
 
 
@@ -3670,46 +3808,58 @@ async def _replay_event_log(ctx: "Ctx", initial: Any, fold: Callable, fetch_time
             inactive_threshold=_REPLAY_INACTIVE_THRESHOLD,
         ),
     )
+    events: Optional[_Puller] = None
     try:
+        consumer = await psub.consumer_info()
         # The log emptied between the stream info and the consumer (purged or deleted meanwhile).
-        if _replay_drained(await psub.consumer_info(), 0):
+        if _replay_drained(consumer, 0):
             return initial
+        events = await _Puller(ctx.nats, stream, consumer.name).open()
         state = initial
         seq = 0  # stream sequence of the last folded event
         delivered = 0  # consumer (delivery) sequence of the last folded event
         while True:
             try:
-                msgs = await psub.fetch(_REPLAY_BATCH, timeout=fetch_timeout)
-            except asyncio.TimeoutError as ex:
+                msgs = await events.fetch(_REPLAY_BATCH, fetch_timeout)
+            except Exception as ex:  # noqa: BLE001  (deleted consumer, lost connection)
+                raise ReplayIncomplete(stream, seq, last, f"fetch: {ex!r}") from ex
+            if not msgs:
                 # Nothing arrived in time. A log purged, or whose remaining tail was deleted,
                 # during the replay has nothing left to deliver, although the num_pending of the
                 # events already fetched still counted the removed ones: the consumer knows.
                 waited = f"no event for {fetch_timeout} s"
                 try:
                     consumer = await psub.consumer_info()
-                except Exception as info_ex:  # noqa: BLE001  (consumer gone, lost connection)
+                except Exception as ex:  # noqa: BLE001  (consumer gone, lost connection)
                     raise ReplayIncomplete(
-                        stream, seq, last, f"{waited}, and the replay consumer could not be checked: {info_ex!r}"
-                    ) from info_ex
+                        stream, seq, last, f"{waited}, and the replay consumer could not be checked: {ex!r}"
+                    ) from ex
                 if _replay_drained(consumer, delivered):
                     return state
+                lost = consumer.delivered.consumer_seq - delivered
                 raise ReplayIncomplete(
-                    stream, seq, last, f"{waited}, with {consumer.num_pending} events still to deliver"
-                ) from ex
-            except Exception as ex:  # noqa: BLE001  (deleted consumer, lost connection)
-                raise ReplayIncomplete(stream, seq, last, f"fetch: {ex!r}") from ex
+                    stream, seq, last,
+                    f"{waited}, with {consumer.num_pending} events still to deliver and {lost} that did not arrive")
             for msg in msgs:
+                meta = msg.metadata
+                # The consumer numbers what it delivers, and delivers nothing twice (it expects no acks).
+                # An event that got lost on the way, as when the connection broke, never comes.
+                if meta.sequence.consumer != delivered + 1:
+                    raise ReplayIncomplete(
+                        stream, seq, last, f"{meta.sequence.consumer - delivered - 1} delivered events did not arrive")
                 state = await _maybe(fold(json.loads(msg.data), state))
-                seq = msg.metadata.sequence.stream
-                delivered = msg.metadata.sequence.consumer
+                seq, delivered = meta.sequence.stream, meta.sequence.consumer
                 # num_pending counts only events still stored after this one, so a deleted tail
                 # ends the replay here rather than at `last`, which will never be delivered.
-                if seq >= last or msg.metadata.num_pending == 0:
+                if seq >= last or meta.num_pending == 0:
                     return state
     finally:
         # Stop receiving; the server deletes the ephemeral consumer once it has been inactive
         # for _REPLAY_INACTIVE_THRESHOLD.
-        await psub.unsubscribe()
+        if events is not None:
+            await events.close()
+        with contextlib.suppress(nats.errors.Error):  # as in close: the outcome of the replay counts
+            await psub.unsubscribe()
 
 
 def _replay_drained(consumer: ConsumerInfo, delivered: int) -> bool:

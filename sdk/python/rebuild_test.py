@@ -5,11 +5,16 @@ Run: uv run --with nats-py -m unittest rebuild_test   (from sdk/python)
 """
 
 import asyncio
+import contextlib
+import json
+import os
 import random
 import shutil
 import socket
 import subprocess
+import time
 import unittest
+from unittest import mock
 
 import nats
 from nats.js.api import RetentionPolicy, StorageType
@@ -23,13 +28,64 @@ NATS_SERVER = shutil.which("nats-server")
 FETCH_TIMEOUT = 0.3
 
 
-@unittest.skipUnless(NATS_SERVER, "nats-server not on PATH")
-class RebuildTest(unittest.IsolatedAsyncioTestCase):
+async def _ignore(_error):
+    """An error callback for a connection a test breaks on purpose."""
+
+
+class _CuttingProxy:
+    """Forwards connections to a server. Once armed, it breaks the connection that receives the given
+    number of bytes from the server: those on the way at that moment are lost, and the client connects
+    again. One arming breaks one connection."""
+
+    def __init__(self, port):
+        self._target = port
+        self._left = None
+        self.cuts = 0
+
+    async def start(self):
+        self._server = await asyncio.start_server(self._forward, "127.0.0.1", 0)
+        return self._server.sockets[0].getsockname()[1]
+
+    def arm(self, bytes_left):
+        self._left = bytes_left
+
+    def stop(self):
+        self._server.close()
+
+    async def _forward(self, from_client, to_client):
+        from_server, to_server = await asyncio.open_connection("127.0.0.1", self._target)
+
+        async def copy(reader, writer, cuttable):
+            with contextlib.suppress(ConnectionError):
+                while data := await reader.read(65536):
+                    if cuttable and self._left is not None:
+                        self._left -= len(data)
+                        if self._left <= 0:
+                            self._left = None
+                            self.cuts += 1
+                            break
+                    writer.write(data)
+                    await writer.drain()
+            for w in (to_client, to_server):
+                w.transport.abort()
+
+        await asyncio.gather(copy(from_client, to_server, False), copy(from_server, to_client, True))
+
+
+class _ReplayTest(unittest.IsolatedAsyncioTestCase):
+    """A server of the test's own and the event logs in it."""
+
+    server_config = ""  # added to the server's configuration file
+
     async def asyncSetUp(self):
         self.port = random.randint(14500, 15500)
         self.dir = f"/tmp/aether-py-js-{self.port}"
+        os.makedirs(self.dir, exist_ok=True)
+        config = os.path.join(self.dir, "nats.conf")
+        with open(config, "w") as f:
+            f.write(self.server_config)
         self.proc = subprocess.Popen(
-            [NATS_SERVER, "-js", "-a", "127.0.0.1", "-p", str(self.port), "-sd", self.dir],
+            [NATS_SERVER, "-c", config, "-js", "-a", "127.0.0.1", "-p", str(self.port), "-sd", self.dir],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -57,9 +113,28 @@ class RebuildTest(unittest.IsolatedAsyncioTestCase):
             **config,
         )
 
-    def _ctx(self, name):
-        return aether.Ctx(nats=self.nc, name=name, app="es")
+    def _ctx(self, name, nc=None):
+        return aether.Ctx(nats=nc or self.nc, name=name, app="es")
 
+    async def _append_numbered(self, name, count, pad=0):
+        """Provision the log and append events 1 to count, each padded with pad bytes."""
+        await self._provision(name)
+        ctx = self._ctx(name)
+        for n in range(1, count + 1):
+            await ctx.append({"n": n, "pad": "x" * pad})
+
+    async def _take_from_replay(self, name, count):
+        """Pull count events from the replay consumer in place of the replay: the consumer has
+        delivered them, and the replay never gets them, as when a connection breaks."""
+        js = self.nc.jetstream()
+        stream = aether._stream_evt("es", name)
+        consumer = (await js.consumers_info(stream))[0].name
+        taken = await (await js.pull_subscribe_bind(consumer, stream)).fetch(count, timeout=2)
+        self.assertEqual(len(taken), count)
+
+
+@unittest.skipUnless(NATS_SERVER, "nats-server not on PATH")
+class RebuildTest(_ReplayTest):
     async def test_empty_log_returns_initial(self):
         await self._provision("empty")
         got = await aether.rebuild(self._ctx("empty"), 7, lambda ev, s: 0)
@@ -180,6 +255,89 @@ class RebuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.last, 300)
         self.assertIsNotNone(caught.exception.__cause__)
 
+    async def test_rebuild_over_a_connection_that_breaks_raises(self):
+        # The state folded so far would lack the events that were on the way, and nothing would say so.
+        total = 3000
+        await self._append_numbered("cut", total, 1000)
+        proxy = _CuttingProxy(self.port)
+        nc = await nats.connect(f"nats://127.0.0.1:{await proxy.start()}", reconnect_time_wait=0.05, error_cb=_ignore)
+        folded = []
+        try:
+            proxy.arm(500_000)
+            with self.assertRaisesRegex(aether.ReplayIncomplete, "did not arrive"):
+                await aether._replay_event_log(self._ctx("cut", nc), None, lambda ev, _: folded.append(ev["n"]), 1.0)
+        finally:
+            await nc.close()
+            proxy.stop()
+        self.assertEqual(proxy.cuts, 1)
+        self.assertLess(len(folded), total)
+        self.assertEqual(folded, list(range(1, len(folded) + 1)))
+
+    async def test_rebuild_missing_events_in_the_middle_says_how_many(self):
+        await self._append_numbered("missmid", 600)
+        folded = []
+
+        async def fold(ev, _):
+            if not folded:
+                await self._take_from_replay("missmid", 7)
+            folded.append(ev["n"])
+
+        with self.assertRaisesRegex(aether.ReplayIncomplete, ": 7 delivered events did not arrive") as caught:
+            await aether.rebuild(self._ctx("missmid"), None, fold)
+        self.assertEqual((caught.exception.replayed, caught.exception.last), (256, 600))
+        self.assertEqual(folded, list(range(1, 257)))
+
+    async def test_rebuild_missing_the_end_of_the_log_says_how_many(self):
+        # No later event tells of the loss; the replay learns of it from the consumer.
+        await self._append_numbered("missend", 266)
+        folded = []
+
+        async def fold(ev, _):
+            if not folded:
+                await self._take_from_replay("missend", 10)
+            folded.append(ev["n"])
+
+        with self.assertRaisesRegex(aether.ReplayIncomplete, "0 events still to deliver and 10 that did not arrive"):
+            await aether._replay_event_log(self._ctx("missend"), None, fold, FETCH_TIMEOUT)
+        self.assertEqual(folded, list(range(1, 257)))
+
+    async def test_rebuild_of_large_events_over_one_connection(self):
+        # Asked for 256 events at once, the server would have more to send than its max_pending while a
+        # fold holds the client up, and would disconnect it.
+        total = 150
+        await self._append_numbered("large", total, 1_000_000)
+        disconnects = []
+
+        async def disconnected():
+            disconnects.append(time.monotonic())
+
+        nc = await nats.connect(f"nats://127.0.0.1:{self.port}", disconnected_cb=disconnected, error_cb=_ignore)
+        folded = []
+
+        def fold(ev, _):
+            time.sleep(0.005)
+            folded.append(ev["n"])
+
+        try:
+            await aether.rebuild(self._ctx("large", nc), None, fold)
+            self.assertEqual(disconnects, [])
+        finally:
+            await nc.close()
+        self.assertEqual(folded, list(range(1, total + 1)))
+
+    async def test_rebuild_that_fails_to_start_leaves_no_subscription(self):
+        await self._append_numbered("nostart", 1)
+        broken = (
+            (nats.js.client.JetStreamContext.PullSubscription, "consumer_info"),
+            (aether._Puller, "open"),
+        )
+        await aether.rebuild(self._ctx("nostart"), None, lambda ev, acc: acc)  # opens what stays open
+        before = len(self.nc._subs)
+        for cls, method in broken:
+            with mock.patch.object(cls, method, side_effect=OSError("no answer")), self.assertRaises(OSError):
+                await aether.rebuild(self._ctx("nostart"), None, lambda ev, acc: acc)
+        self.assertEqual(len(self.nc._subs), before)
+
     async def test_rebuild_log_purged_during_replay(self):
         # The fold purges the log on the first event of a log larger than one fetch batch. The
         # events already fetched still count the purged ones as pending, so the replay waits for
@@ -243,6 +401,18 @@ class RebuildTest(unittest.IsolatedAsyncioTestCase):
         got = await aether.rebuild(self._ctx("bounded"), [], lambda ev, acc: acc + [ev["n"]])
         self.assertEqual(got, [4, 5])
         self.assertLess(loop.time() - start, 3.0)  # must not hang on the fetch wait
+
+
+@unittest.skipUnless(NATS_SERVER, "nats-server not on PATH")
+class LargestEventTest(_ReplayTest):
+    MAX_PAYLOAD = 12 * 1024 * 1024  # more than a replay asks for of smaller events
+    server_config = f"max_payload: {MAX_PAYLOAD}"
+
+    async def test_rebuild_of_events_as_large_as_the_server_takes(self):
+        envelope = len(json.dumps({"n": 1, "pad": ""}))
+        await self._append_numbered("largest", 9, self.MAX_PAYLOAD - envelope)
+        got = await aether.rebuild(self._ctx("largest"), [], lambda ev, acc: acc + [ev["n"]])
+        self.assertEqual(got, list(range(1, 10)))
 
 
 if __name__ == "__main__":

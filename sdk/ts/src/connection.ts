@@ -8,6 +8,7 @@ import {
   type NatsConnection,
 } from "nats";
 import { bindIdentity, identified, ownerOf, takeIdentity, type OwnIdentity } from "./identity";
+import { newSecret } from "./request";
 
 // Env = the environment injected by the lord when spawning a thrall. caFile and
 // nkeySeed are present only when the bus is secured, identity only when identities are on.
@@ -52,7 +53,10 @@ export function connectOptions(env: Env): ConnectionOptions {
   }
   if (env.identity) {
     opts.authenticator = env.identity.authenticator();
-    opts.inboxPrefix = identified.inbox(env.identity.name);
+    // The names the library gives to inboxes can be computed from one another, and any thrall may publish
+    // into them, so a part they all share is secret. The target of a confirmed cast can see it (DESIGN §11b),
+    // so a fetch has a secret of its own (pull.ts).
+    opts.inboxPrefix = `${identified.inbox(env.identity.name)}.${newSecret()}`;
   } else if (env.nkeySeed) {
     const seedPath = env.nkeySeed;
     opts.authenticator = nkeyAuthenticator(
