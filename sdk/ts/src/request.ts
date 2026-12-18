@@ -22,7 +22,7 @@ export async function request(nc: NatsConnection, subject: string, data: Uint8Ar
 }
 
 // newSecret returns 128 random bits as a subject token.
-const newSecret = () => randomBytes(16).toString("hex");
+export const newSecret = () => randomBytes(16).toString("hex");
 
 interface Waiting {
   resolve(reply: Msg): void;

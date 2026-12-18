@@ -382,6 +382,24 @@ class OnABusTest(unittest.IsolatedAsyncioTestCase):
         for inbox in asked:
             self.assertRegex(inbox, re.compile(r"^_INBOX\.id\.asker\.[0-9a-f]{32}\.[0-9a-f]{32}$"))
 
+    async def test_the_inboxes_of_the_library_carry_a_secret_of_the_connection(self):
+        asked, secrets = await self.heard("$JS.API.>"), []
+        for nc in (await self.as_("reader"), await self.as_("reader")):
+            asked.clear()
+            js = nc.jetstream()
+            await js.add_stream(name="inboxes", subjects=["inboxes"])
+            sub = await js.pull_subscribe("inboxes", durable="reader")
+            with self.assertRaises(asyncio.TimeoutError):
+                await sub.fetch(1, timeout=0.2)
+            await until("the fetch", lambda: any(m.subject.startswith("$JS.API.CONSUMER.MSG.NEXT.") for m in asked))
+
+            found = {re.sub(r"^_INBOX\.id\.reader\.([0-9a-f]{32})\..+$", r"\1", m.reply) for m in asked}
+            self.assertEqual(len(found), 1, found)
+            secrets += found
+            self.assertRegex(secrets[-1], r"^[0-9a-f]{32}$")
+        self.assertNotEqual(*secrets)
+        self.assertNotIn("inbox_prefix", aether._connect_kwargs("reader"))
+
     async def test_a_message_the_library_cannot_read_does_not_end_the_connection(self):
         nc = await self.as_("listener")
         got = []

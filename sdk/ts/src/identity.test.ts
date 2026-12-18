@@ -4,7 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { connect, ErrorCode, nkeys, RetentionPolicy, StorageType, type Msg, type NatsConnection, type Subscription } from "nats";
 import { Client, sendConfirmedCast, startChild, stopChild } from "./client";
-import { open, type Env } from "./connection";
+import { connectOptions, open, type Env } from "./connection";
 import { newCtx } from "./ctx";
 import { decode, encode, type Envelope } from "./envelope";
 import { ENV_NKEY, ENV_RIGHTS, identified, mayAnswer, NotAllowedError, openMessage, parseFrom, takeIdentity, unknownCaller } from "./identity";
@@ -233,6 +233,29 @@ test("every request expects its reply under a secret of its own, all on one subs
   expect(subscriptions()).toBe(before);
   expect(new Set(asked).size).toBe(51);
   for (const inbox of asked) expect(inbox).toMatch(/^_INBOX\.id\.asker\.[0-9a-f]{32}\.[0-9a-f]{32}$/);
+});
+
+test("the inboxes of the library carry a secret of the connection", async () => {
+  if (!hasServer) return;
+  const asked = await heard("$JS.API.>");
+  const secrets: string[] = [];
+  for (const conn of [await as("reader"), await as("reader")]) {
+    asked.length = 0;
+    const jsm = await conn.jetstreamManager();
+    await jsm.streams.add({ name: "inboxes", subjects: ["inboxes"], storage: StorageType.Memory });
+    await jsm.consumers.add("inboxes", { durable_name: "reader" });
+    const consumer = await conn.jetstream().consumers.get("inboxes", "reader");
+    for await (const _ of await consumer.fetch({ max_messages: 1, expires: 1000 }));
+    await conn.flush();
+    await until("the fetch", () => asked.some((m) => m.subject.startsWith("$JS.API.CONSUMER.MSG.NEXT.")));
+
+    const found = asked.map((m) => m.reply!.match(/^_INBOX\.id\.reader\.([0-9a-f]{32})\../)?.[1]);
+    expect(new Set(found).size).toBe(1);
+    expect(found[0]).toBeDefined();
+    secrets.push(found[0]!);
+  }
+  expect(secrets[0]).not.toBe(secrets[1]);
+  expect(connectOptions({ natsUrl: url, app, name: "reader" }).inboxPrefix).toBeUndefined();
 });
 
 test("only the first reply counts, and one nobody waits for is dropped", async () => {

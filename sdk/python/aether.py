@@ -555,7 +555,10 @@ class _OwnIdentity:
             import nkeys  # noqa: F401  (nats-py signs with it, and reports its absence less clearly)
         except ImportError as ex:
             raise RuntimeError("a thrall with an identity needs the nkeys package: pip install 'nats-py[nkeys]'") from ex
-        return {"nkeys_seed_str": self._seed, "inbox_prefix": _identity_inbox(self.name), "closed_cb": self.replies.closed}
+        # The names nats-py gives to inboxes can be computed from one another, and any thrall may publish
+        # into them, so a part they all share is secret.
+        inbox = f"{_identity_inbox(self.name)}.{secrets.token_hex(16)}"
+        return {"nkeys_seed_str": self._seed, "inbox_prefix": inbox, "closed_cb": self.replies.closed}
 
     def check_call(self, what: str, app: str, target: str, op: str) -> None:
         if app != self.app or not _covered(self._calls, target, op):
