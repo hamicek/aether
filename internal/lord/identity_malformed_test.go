@@ -104,10 +104,6 @@ func TestIdentityMalformedMessages(t *testing.T) {
 		ThrallSpec{Name: "rogue", Cmd: stash + identityProbe(t), Calls: []string{"plain:note", "store:note"}})
 	rogue := dialAs(t, n.eth.URL(), keyFile)
 
-	// nats.go takes a stored message with a status and no data for a word of the server's, and the Go SDK
-	// never gets to acknowledge it.
-	inGo := identityProbe(t) == goIdentityProbe(t)
-
 	const crlf = "\r\n"
 	const note = `{"v":1,"kind":"cast","op":"note"}`
 	// The headers are no part of the envelope, so a cast is handled whatever they say.
@@ -128,9 +124,7 @@ func TestIdentityMalformedMessages(t *testing.T) {
 		before, _ := registryPID(t, n.eth, target)
 		for _, h := range headers {
 			rogue.send(subject, "", h, note)
-			if !inGo || target != "store" {
-				rogue.send(subject, "", h, "")
-			}
+			rogue.send(subject, "", h, "")
 		}
 		for _, e := range envelopes {
 			rogue.send(subject, "", "NATS/1.0"+crlf+crlf, e)

@@ -170,6 +170,90 @@ func TestDurableCastAttachesToPreexistingConsumer(t *testing.T) {
 	close(stop)
 }
 
+// A message with a Status header and no data looks like a word of the server's. More of them than the
+// server hands out unacknowledged would hold up every cast stored after them.
+func TestDurableCastBehindMessagesWithAStatus(t *testing.T) {
+	const app, name, count = "dur", "status", durableMaxAckPending + 8
+	nc, js := durableCastEnv(t, app, name)
+	for i := range count {
+		storeStatusMessage(t, js, wire.Cast(app, name), statusHeaders[i%len(statusHeaders)])
+	}
+	publishNumberedCasts(t, js, app, name, 1)
+
+	last := startDurable(t, nc, app, name)
+	awaitCastBehind(t, last, count, 5*time.Second)
+	awaitConsumer(t, js, app, name, "everything acknowledged", func(ci *nats.ConsumerInfo) bool {
+		return ci.NumAckPending == 0 && ci.NumPending == 0
+	})
+}
+
+// A mailbox that such messages blocked under an earlier SDK version frees itself: they are delivered
+// again once their ack wait is over.
+func TestDurableCastFreesABlockedMailbox(t *testing.T) {
+	const app, name, count = "dur", "blocked", 32
+	nc, js := durableCastEnv(t, app, name)
+	stream := wire.Stream(app, name)
+	if _, err := js.AddConsumer(stream, &nats.ConsumerConfig{
+		Durable: name, FilterSubject: wire.Cast(app, name), AckPolicy: nats.AckExplicitPolicy, AckWait: time.Second, MaxAckPending: count,
+	}); err != nil {
+		t.Fatalf("AddConsumer: %v", err)
+	}
+	for range count {
+		storeStatusMessage(t, js, wire.Cast(app, name), "404")
+	}
+	publishNumberedCasts(t, js, app, name, 1)
+	// As nats.go does it: take them all and acknowledge none.
+	if msgs, _, err := fetchWithin(openPuller(t, nc, stream, name), 5*time.Second, count); err != nil || len(msgs) != count {
+		t.Fatalf("fetched %d messages, %v, want %d", len(msgs), err, count)
+	}
+	awaitConsumer(t, js, app, name, "the mailbox to be blocked", func(ci *nats.ConsumerInfo) bool {
+		return ci.NumAckPending == count && ci.NumPending == 1
+	})
+
+	last := startDurable(t, nc, app, name)
+	awaitCastBehind(t, last, count, 15*time.Second)
+	awaitConsumer(t, js, app, name, "everything acknowledged", func(ci *nats.ConsumerInfo) bool {
+		return ci.NumAckPending == 0 && ci.NumPending == 0
+	})
+}
+
+// startDurable runs the durable consumer until the test ends and returns the data of what it handles.
+func startDurable(t *testing.T, nc *nats.Conn, app, name string) <-chan string {
+	t.Helper()
+	handled := make(chan string, 1000)
+	stop, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		consumeDurableCast(nc, app, name, discardLogger(), stop, testMailbox(), func(l *letter, _ func()) { handled <- string(l.data) })
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-finished
+	})
+	return handled
+}
+
+// awaitCastBehind waits for count empty messages to be handled and then for the cast after them.
+func awaitCastBehind(t *testing.T, handled <-chan string, count int, wait time.Duration) {
+	t.Helper()
+	deadline := time.After(wait)
+	for empty := 0; ; {
+		select {
+		case data := <-handled:
+			if data == "" {
+				empty++
+				continue
+			}
+			if empty < count {
+				t.Errorf("%d messages came before the cast, want %d", empty, count)
+			}
+			return
+		case <-deadline:
+			t.Fatalf("the cast did not arrive, %d of the %d messages before it did", empty, count)
+		}
+	}
+}
+
 // TestDurableCastStopsOnEmptyStream proves the consumer neither blocks nor processes anything
 // on an empty stream, and returns promptly once stop is closed.
 func TestDurableCastStopsOnEmptyStream(t *testing.T) {
