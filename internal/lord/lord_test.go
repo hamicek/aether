@@ -2,7 +2,6 @@ package lord
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/hamicek/aether/internal/edge"
@@ -44,8 +43,8 @@ func TestNewSynthesizesEdgeChildren(t *testing.T) {
 	if api.spec.Scope != "singleton" {
 		t.Errorf("edge scope = %q, want singleton (it binds a port)", api.spec.Scope)
 	}
-	if !strings.Contains(api.spec.Cmd, "_edge") {
-		t.Errorf("edge cmd = %q, want it to invoke the _edge subcommand", api.spec.Cmd)
+	if len(api.spec.Exec) != 2 || api.spec.Exec[1] != "_edge" || api.spec.Cmd != "" {
+		t.Errorf("edge exec = %q (cmd %q), want the binary's _edge subcommand without a shell", api.spec.Exec, api.spec.Cmd)
 	}
 
 	specJSON, ok := envValue(api.env(), edge.EnvSpec)

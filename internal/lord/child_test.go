@@ -40,6 +40,27 @@ func TestChildEnvBase(t *testing.T) {
 	}
 }
 
+// TestChildEnvMarksOnlyRuntimeChildren: AETHER_DYNAMIC tells a launcher that the thrall's name was
+// chosen by a spawn request. The mark is the lord's own statement, so a value the lord inherited must
+// not reach a thrall of the manifest.
+func TestChildEnvMarksOnlyRuntimeChildren(t *testing.T) {
+	for _, inherited := range []string{"", "1", "0"} {
+		t.Run("inherited="+inherited, func(t *testing.T) {
+			if inherited != "" {
+				t.Setenv(wire.EnvDynamic, inherited)
+			}
+			fromManifest := &child{spec: ThrallSpec{Name: "w", Cmd: "run"}}
+			if got, ok := envValue(fromManifest.env(), wire.EnvDynamic); ok {
+				t.Errorf("a manifest thrall carries %s=%q, want it absent", wire.EnvDynamic, got)
+			}
+			runtimeChild := &child{spec: ThrallSpec{Name: "w", Cmd: "run"}, dynamic: true}
+			if got, ok := envValue(runtimeChild.env(), wire.EnvDynamic); !ok || got != "1" {
+				t.Errorf("a runtime child carries %s=%q (present=%v), want 1", wire.EnvDynamic, got, ok)
+			}
+		})
+	}
+}
+
 func TestChildEnvInheritsLogConfig(t *testing.T) {
 	t.Setenv(obs.EnvLogLevel, "debug")
 	t.Setenv(obs.EnvLogFormat, "json")

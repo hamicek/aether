@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import type { NatsConnection } from "nats";
-import { startChild, stopChild, call, cast, useConnection } from "./client";
+import { startChild, stopChild, call, cast, useConnection, type SpawnSpec } from "./client";
 import { decode, encode, type Envelope } from "./envelope";
 
 // fakeLord returns a NatsConnection whose request() decodes the ctl envelope, hands it
@@ -54,6 +54,30 @@ test("startChild carries the mailbox limits in their wire names, and only when s
 
   expect(sent[0]!.payload).toEqual({ name: "worker-1", cmd: "./w", durable: true, mailbox_max: 100, mailbox_max_bytes: 1048576, max_deliver: 3 });
   expect(sent[1]!.payload).toEqual({ name: "worker-2", cmd: "./w" });
+});
+
+test("startChild sends an argv as exec, without a cmd", async () => {
+  const sent: Envelope[] = [];
+  const nc = fakeLord(
+    (r) => ({ v: 1, id: r.id, kind: "reply", status: "ok", payload: { name: (r.payload as { name: string }).name } }),
+    (_, r) => sent.push(r),
+  );
+
+  await startChild(nc, { name: "worker-1", exec: ["/bin/worker", "two words", "$HOME"] });
+
+  expect(sent[0]!.payload).toEqual({ name: "worker-1", exec: ["/bin/worker", "two words", "$HOME"] });
+});
+
+test("SpawnSpec takes exactly one of cmd and exec", () => {
+  // Checked by the compiler (tsc --noEmit): an unused @ts-expect-error is an error there.
+  const shell: SpawnSpec = { name: "w", cmd: "./w" };
+  const argv: SpawnSpec = { name: "w", exec: ["./w"] };
+  // @ts-expect-error neither cmd nor exec
+  const neither: SpawnSpec = { name: "w" };
+  // @ts-expect-error both cmd and exec
+  const both: SpawnSpec = { name: "w", cmd: "./w", exec: ["./w"] };
+
+  expect([shell, argv, neither, both].map((s) => s.name)).toEqual(["w", "w", "w", "w"]);
 });
 
 test("stopChild sends a stop ctl with the name", async () => {

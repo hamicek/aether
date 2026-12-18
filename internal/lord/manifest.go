@@ -1,10 +1,14 @@
 package lord
 
 import (
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -27,6 +31,24 @@ type Manifest struct {
 	Liveness      Liveness      `toml:"liveness"`
 	Thralls       []ThrallSpec  `toml:"thrall"`
 	Edge          Edge          `toml:"edge"`
+	// Launcher is a program (with arguments) the lord puts in front of every process it starts:
+	// manifest thralls, children spawned at runtime and built-in edge servers alike. The lord runs
+	// `launcher... <argv of the thrall>` (`sh -c '<cmd>'` for a cmd thrall) and the launcher learns
+	// which thrall it starts from AETHER_NAME and AETHER_APP - to confine it, say, before it execs it.
+	// It is a policy of the deployment: a thrall cannot opt out of it, and a spawn request cannot
+	// name another. Empty = no launcher.
+	//
+	// What the launcher has to keep to:
+	//   - It execs the thrall, so the PID the lord supervises is the thrall's, or it stays the thrall's
+	//     parent in the same process group and session (no setsid), waits for it and exits with its
+	//     status; only the PID is then the launcher's. The lord stops and measures the process group it
+	//     put the launcher in, so a thrall moved out of the group is out of its reach.
+	//   - It ends its own option parsing where its arguments end (close the argv with "--"). What follows
+	//     is the thrall's argv, and a thrall chooses the exec of a child it spawns.
+	//   - If it picks a profile by AETHER_NAME, it keeps a separate, stricter set for runtime children,
+	//     which carry AETHER_DYNAMIC=1 (wire.EnvDynamic): their name is chosen by whoever asked for them.
+	//   - It resolves the program of an exec itself; the lord does not look it up.
+	Launcher []string `toml:"launcher"`
 }
 
 // Observability configures the runtime's telemetry. An empty MetricsAddr keeps the
@@ -117,12 +139,21 @@ type EdgeRoute struct {
 
 // ThrallSpec = a single child in the manifest.
 type ThrallSpec struct {
-	Name     string `toml:"name"`
-	Cmd      string `toml:"cmd"`
-	Restart  string `toml:"restart"`  // permanent | transient | temporary
-	Scope    string `toml:"scope"`    // local | singleton
-	Replicas int    `toml:"replicas"` // >1 -> queue group (a pool of workers)
-	Durable  bool   `toml:"durable"`  // true -> casts go through JetStream (survive a crash)
+	Name string `toml:"name"`
+	// Cmd is a shell command line: the lord runs it as `sh -c '<cmd>'`, so it may use environment
+	// variables, quoting and the rest of shell syntax. Exclusive with Exec.
+	Cmd string `toml:"cmd"`
+	// Exec is the thrall's argv - the program and its arguments, run directly without a shell, so
+	// they reach the program exactly as written (spaces, quotes and `$` included). For a host with no
+	// shell, or a thrall that must not depend on one. Exclusive with Cmd. The program is resolved like
+	// exec.LookPath does: an absolute path, a path relative to the lord's working directory, or a name
+	// on the lord's PATH. Behind a Launcher it is the launcher that resolves it; an absolute path is
+	// then the safe choice.
+	Exec     []string `toml:"exec"`
+	Restart  string   `toml:"restart"`  // permanent | transient | temporary
+	Scope    string   `toml:"scope"`    // local | singleton
+	Replicas int      `toml:"replicas"` // >1 -> queue group (a pool of workers)
+	Durable  bool     `toml:"durable"`  // true -> casts go through JetStream (survive a crash)
 
 	// EventLog opts the thrall into an event-sourcing log: a separate RETENTION stream the
 	// thrall appends events to and replays in init to rebuild state. Independent of Durable.
@@ -178,11 +209,19 @@ type ThrallSpec struct {
 // unset field (nil) means on; only an explicit fencing = false opts out.
 func fencingEnabled(spec ThrallSpec) bool { return spec.Fencing == nil || *spec.Fencing }
 
-// LoadManifest reads, parses, fills in the defaults and validates aether.toml.
+// LoadManifest reads, parses, fills in the defaults and validates aether.toml. Keys it does not know
+// are logged as a warning (see unknownKeys).
 func LoadManifest(path string) (*Manifest, error) {
 	var m Manifest
-	if _, err := toml.DecodeFile(path, &m); err != nil {
+	md, err := toml.DecodeFile(path, &m)
+	if err != nil {
 		return nil, err
+	}
+	// Before the validation: a misspelt key is often the reason why it fails.
+	if unknown := unknownKeys(md); len(unknown) > 0 {
+		obs.NewLogger().With(slog.String("component", "lord"), slog.String("app", m.App)).
+			Warn("the manifest has keys this lord does not know - they have no effect (a typo, or a setting of a newer version)",
+				slog.String("manifest", path), slog.String("keys", strings.Join(unknown, ", ")))
 	}
 	m.applyDefaults()
 	if err := m.validate(); err != nil {
@@ -192,6 +231,27 @@ func LoadManifest(path string) (*Manifest, error) {
 		return nil, err
 	}
 	return &m, nil
+}
+
+// unknownKeys lists the manifest keys that landed in no field, in file order and each once ("thrall.exce"
+// for every [[thrall]] that has it). An unknown table is listed by its own name, without its content.
+// A key of a free-form map (a thrall's metadata) is known by definition.
+//
+// They are worth a warning because a key that is silently skipped can be one the operator relies on: a
+// lord that does not know a launcher runs the thralls without it. They are not an error, so that a
+// manifest written for a newer lord, or carrying another tool's keys, still starts.
+func unknownKeys(md toml.MetaData) []string {
+	var unknown []string
+	for _, key := range md.Undecoded() {
+		name := key.String()
+		covered := slices.ContainsFunc(unknown, func(known string) bool {
+			return name == known || strings.HasPrefix(name, known+".")
+		})
+		if !covered {
+			unknown = append(unknown, name)
+		}
+	}
+	return unknown
 }
 
 // loadEdgeSchemas resolves each edge route's optional schema path (relative to the manifest),
@@ -274,6 +334,16 @@ func (m *Manifest) validate() error {
 	if m.Nats.Leaf != nil && m.App == "" {
 		return fmt.Errorf("nats.leaf requires a top-level app (the leaf exports aether.<app>.>)")
 	}
+	// An empty launcher list is a typo for no launcher at best; refuse it rather than guess. A program
+	// that is not there would fail every start, so the load rejects it like a missing exec program.
+	if m.Launcher != nil {
+		if len(m.Launcher) == 0 || m.Launcher[0] == "" {
+			return errors.New("launcher must start with a program")
+		}
+		if _, err := exec.LookPath(m.Launcher[0]); err != nil {
+			return fmt.Errorf("launcher: %w", err)
+		}
+	}
 	switch m.OnGiveUp {
 	case GiveUpContinue, GiveUpExit:
 	default:
@@ -312,6 +382,19 @@ func (m *Manifest) validate() error {
 			return fmt.Errorf("duplicate name %q (already used by %s)", t.Name, where)
 		}
 		seen[t.Name] = "thrall"
+
+		if err := validateStart(t.Cmd, t.Exec); err != nil {
+			return fmt.Errorf("thrall %q: %w", t.Name, err)
+		}
+		// A program that is not there would only show up as a restart loop of failed starts, so the
+		// load rejects it where the operator wrote it. Behind a launcher it is the launcher that looks
+		// the program up, possibly in another root, mount namespace or PATH, so what the lord sees here
+		// would say nothing: it could refuse a valid manifest as easily as pass a broken one.
+		if len(t.Exec) > 0 && len(m.Launcher) == 0 {
+			if _, err := exec.LookPath(t.Exec[0]); err != nil {
+				return fmt.Errorf("thrall %q: exec: %w", t.Name, err)
+			}
+		}
 
 		// event_log_use declares intent so a retention bound on a rebuild log is a config error,
 		// not a silent-corruption warning nobody reads.
@@ -374,6 +457,28 @@ func (m *Manifest) validate() error {
 				return fmt.Errorf("edge.http %q: route %q: kind must be call or cast, got %q", e.Name, key, r.Kind)
 			}
 		}
+	}
+	return nil
+}
+
+// validateStart checks how a thrall is started: by exactly one of a shell command (cmd) and an argv
+// (exec), and an argv that names its program. The same rule guards a manifest thrall and a child
+// spawned at runtime. It does not look the program up: the manifest load does that itself, and a runtime
+// child's program is looked up when its process starts.
+//
+// A program that starts with "-" is refused because the argv follows the launcher's own arguments: a
+// launcher that is still parsing options would take it for one more of its own, and a spawn request
+// could reconfigure the confinement it is about to be put into. No real program needs such a name.
+func validateStart(cmd string, argv []string) error {
+	switch {
+	case cmd != "" && len(argv) > 0:
+		return errors.New("cmd and exec are mutually exclusive")
+	case cmd == "" && len(argv) == 0:
+		return errors.New("cmd or exec is required")
+	case len(argv) > 0 && argv[0] == "":
+		return errors.New("exec must start with a program")
+	case len(argv) > 0 && strings.HasPrefix(argv[0], "-"):
+		return fmt.Errorf("exec must start with a program, not an option (%q)", argv[0])
 	}
 	return nil
 }

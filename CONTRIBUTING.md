@@ -78,4 +78,4 @@ cd examples/counter
 
 `aether.toml` (polyglot) and the sibling manifests (`aether-durable*.toml`,
 `aether-external*.toml`, `aether-singleton.toml`, `aether-one-for-all.toml`,
-`aether-rest-for-one.toml`) each demonstrate one scenario.
+`aether-rest-for-one.toml`, `aether-exec.toml`) each demonstrate one scenario.

@@ -342,10 +342,18 @@ function remainingMs(deadline: number): number {
 }
 
 // SpawnSpec = the request to spawn a child at runtime. Mirrors internal/wire.SpawnSpec:
-// the subset of a manifest thrall relevant to a dynamic child (always local, single).
-export interface SpawnSpec {
+// the subset of a manifest thrall relevant to a dynamic child (always local, single), plus how it
+// starts (SpawnStart).
+export type SpawnSpec = SpawnOptions & SpawnStart;
+
+// SpawnStart = how the child starts, by exactly one of two ways: cmd is a shell command line (run as
+// `sh -c '<cmd>'`), exec an argv run directly, without a shell, so its arguments reach the program as
+// written. The lord refuses both and neither; the type rules them out at compile time.
+export type SpawnStart = { cmd: string; exec?: never } | { exec: string[]; cmd?: never };
+
+// SpawnOptions = the part of a SpawnSpec that does not depend on how the child starts.
+export interface SpawnOptions {
   name: string;
-  cmd: string;
   restart?: string; // permanent | transient | temporary (default permanent)
   durable?: boolean; // true -> casts go through JetStream
   eventLog?: boolean; // true -> provision an event-sourcing log (Append/Rebuild)
@@ -378,6 +386,7 @@ export async function startChild(nc: NatsConnection, spec: SpawnSpec, opts: Call
   const payload = {
     name: spec.name,
     cmd: spec.cmd,
+    exec: spec.exec,
     restart: spec.restart,
     durable: spec.durable,
     event_log: spec.eventLog,

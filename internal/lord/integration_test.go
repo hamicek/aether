@@ -32,7 +32,15 @@ import (
 var soakDispatch func() bool
 
 func TestMain(m *testing.M) {
-	if os.Getenv("AETHER_PROBE") == "1" {
+	if len(os.Args) > 1 && os.Args[1] == launcherArg {
+		runLauncher()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == parentLauncherArg {
+		runParentLauncher()
+		return
+	}
+	if os.Getenv("AETHER_PROBE") == "1" || (len(os.Args) > 1 && os.Args[1] == probeArg) {
 		runProbe()
 		return
 	}
@@ -64,6 +72,8 @@ func runProbe() {
 		HandleCall: map[string]thrall.CallFn[int]{
 			"get": func(_ json.RawMessage, s int, _ *thrall.Ctx) (any, int, error) { return s, s, nil },
 			"pid": func(_ json.RawMessage, s int, _ *thrall.Ctx) (any, int, error) { return os.Getpid(), s, nil },
+			// args answers the probe's own arguments, so a test can see what reached the program.
+			"args": func(_ json.RawMessage, s int, _ *thrall.Ctx) (any, int, error) { return os.Args[1:], s, nil },
 			// inc_get increments and returns the new value: a second call with the same idempotency
 			// key must return the same value (from cache) with the state incremented only once.
 			"inc_get": func(_ json.RawMessage, s int, _ *thrall.Ctx) (any, int, error) { return s + 1, s + 1, nil },
@@ -171,6 +181,20 @@ func holdUntilReleased(ctx *thrall.Ctx) (uint64, error) {
 }
 
 // --- harness ---
+
+// probeArg as the first argument turns the test binary into the probe thrall, for a thrall started
+// from exec, where there is no shell to put AETHER_PROBE=1 in front of the program.
+const probeArg = "--aether-probe"
+
+// probeExec is the exec argv of the probe thrall, with extra arguments after the marker.
+func probeExec(t *testing.T, args ...string) []string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	return append([]string{exe, probeArg}, args...)
+}
 
 func probeCmd(t *testing.T) string {
 	t.Helper()

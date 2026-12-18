@@ -2,6 +2,7 @@ package lord
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -55,8 +56,15 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 	if l.stopping() {
 		return "", fmt.Errorf("lord is draining")
 	}
-	if spec.Name == "" || spec.Cmd == "" {
-		return "", fmt.Errorf("name and cmd are required")
+	if spec.Name == "" {
+		return "", errors.New("name is required")
+	}
+	// The program of an exec argv is not looked up here. Without a launcher a missing one fails the
+	// process start below, which refuses the spawn. Behind a launcher it is the launcher that starts,
+	// and only it can tell that the program is missing: the spawn succeeds, the launcher exits, and
+	// the child goes through its restart policy to a give-up like any child that keeps crashing.
+	if err := validateStart(spec.Cmd, spec.Exec); err != nil {
+		return "", err
 	}
 	if err := validateMailboxLimits(spec.MailboxMax, spec.MailboxMaxBytes, spec.MaxDeliver); err != nil {
 		return "", err
@@ -69,6 +77,7 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 		spec: ThrallSpec{
 			Name:     spec.Name,
 			Cmd:      spec.Cmd,
+			Exec:     spec.Exec,
 			Restart:  restart,
 			Scope:    "local",
 			Durable:  spec.Durable,
@@ -80,6 +89,7 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 			MailboxMaxBytes: spec.MailboxMaxBytes,
 			MaxDeliver:      spec.MaxDeliver,
 		},
+		launcher:     l.manifest.Launcher, // the deployment's, never the request's: no way around it
 		natsURL:      l.ether.URL(),
 		app:          l.manifest.App,
 		caPath:       l.thrallCA,
@@ -114,7 +124,9 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 			l.log.Info("dynamic spawn is a no-op, child already running", slog.String("name", spec.Name))
 			return spec.Name, nil
 		}
-		// Drop the dead entry and fall through to spawn a fresh child in its place.
+		// Drop the dead entry and fall through to spawn a fresh child in its place. A restart of the
+		// dead one may still be pending (its backoff), so retire it or both would run.
+		c.retired.Store(true)
 		l.children = append(l.children[:i], l.children[i+1:]...)
 		l.log.Info("re-spawning a dead dynamic child", slog.String("name", spec.Name))
 		break

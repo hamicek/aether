@@ -46,7 +46,8 @@ RUN chown -R aether:aether /app
 
 USER aether
 
-# tini as PID 1 reaps the `sh -c <cmd>` grandchildren that the lord does not Wait on directly.
+# tini as PID 1 reaps the grandchildren the lord does not Wait on directly: the thrall under a
+# `sh -c <cmd>` (or under a launcher that does not exec it) when its parent dies first.
 # Equivalent to `docker run --init`; baking it in means a plain `docker run` is already correct.
 ENTRYPOINT ["/usr/bin/tini", "--"]
 

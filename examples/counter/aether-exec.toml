@@ -1,0 +1,25 @@
+# exec and launcher: a thrall started from an argv, without a shell, and the deployment's own program
+# (launcher.sh) in front of every thrall. Each start logs one "launcher: starting ..." line.
+# launcher.sh is a shell script only to keep the demo readable; a host without a shell uses a binary.
+app = "demo"
+strategy = "one_for_one"
+restart_intensity = { max = 3, within_ms = 5000 }
+
+# The closing "--" ends the launcher's own options; the argv of the thrall follows it.
+launcher = ["./launcher.sh", "--"]
+
+[nats]
+mode = "embedded"
+
+# Run directly: no shell between the launcher and the program.
+[[thrall]]
+name = "counter-go"
+exec = ["../../bin/counter-go"]
+restart = "permanent"
+scope   = "local"
+
+# A cmd works behind a launcher too, as `sh -c '<cmd>'`. This one needs the shell for its variable.
+[[thrall]]
+name = "gateway"
+cmd  = "AETHER_TARGETS=counter-go bun run ./gateway.ts"
+restart = "transient"

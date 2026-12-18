@@ -2,6 +2,7 @@ package wire
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -19,7 +20,27 @@ func TestSpawnSpecRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(data, &out); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if out != in {
+	if !reflect.DeepEqual(out, in) {
+		t.Fatalf("round-trip: got %+v, want %+v", out, in)
+	}
+}
+
+// TestSpawnSpecExec pins the wire shape of a child started from an argv: the argv travels as exec
+// and the unset cmd drops out, so the lord sees exactly one of them.
+func TestSpawnSpecExec(t *testing.T) {
+	in := SpawnSpec{Name: "w", Exec: []string{"/bin/worker", "two words", "$HOME"}}
+	data, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if want := `{"name":"w","exec":["/bin/worker","two words","$HOME"]}`; string(data) != want {
+		t.Fatalf("exec spawn: got %s, want %s", data, want)
+	}
+	var out SpawnSpec
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !reflect.DeepEqual(out, in) {
 		t.Fatalf("round-trip: got %+v, want %+v", out, in)
 	}
 }

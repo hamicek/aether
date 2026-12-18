@@ -32,7 +32,7 @@ cd examples/counter
 ```
 
 Other manifests in this directory (durability, singleton failover, supervision strategies,
-observability, secured external cluster) are listed with a one-line description in the root
+observability, a start without a shell behind a launcher, secured external cluster) are listed with a one-line description in the root
 `README.md`. They all run with any of the three languages; the external ones need a standalone
 NATS on port 7390 (see the root README).
 

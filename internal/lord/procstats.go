@@ -1,9 +1,10 @@
 package lord
 
 // Process resource sampling for the observer dashboard: each thrall's resident memory (RSS) and
-// CPU %. A thrall runs as `sh -c '<cmd>'` in its own process group (Setpgid), so the PID the lord
-// holds (child.pid()) is the sh leader - its RSS/CPU is tiny. The real load is the interpreter
-// grandchild, so both are summed over the WHOLE process group, keyed by pgid. One sample per poll
+// CPU %. A thrall runs in its own process group (Setpgid), and the PID the lord holds (child.pid())
+// is often not the thrall: for a cmd thrall it is the `sh -c '<cmd>'` leader, whose RSS/CPU is tiny,
+// and a launcher that does not exec the thrall stays the leader too. The real load is the
+// interpreter grandchild, so both are summed over the WHOLE process group, keyed by pgid. One sample per poll
 // covers every process; the poll then looks up each thrall's pgid.
 //
 // A sample comes from the first source that works, in the order procStatSources gives (one per

@@ -65,6 +65,28 @@ class DynamicSupervisor(unittest.IsolatedAsyncioTestCase):
         _, req = lord.seen
         self.assertEqual(req["payload"], {"name": "w", "cmd": "./w"})
 
+    async def test_start_child_sends_an_argv_as_exec_without_a_cmd(self):
+        lord = _FakeLord(lambda req: _ok(req, {"name": req["payload"]["name"]}))
+        ctx = aether.Ctx(nats=lord, name="mgr", app="demo")
+
+        await ctx.start_child(aether.SpawnSpec(name="w", exec=["/bin/worker", "two words", "$HOME"]))
+
+        _, req = lord.seen
+        self.assertEqual(req["payload"], {"name": "w", "exec": ["/bin/worker", "two words", "$HOME"]})
+
+    async def test_spawn_spec_keeps_its_positional_order(self):
+        # Callers may pass the fields by position; exec came later and must not shift them.
+        spec = aether.SpawnSpec("w", "./w", "transient", True, True, 100, 1048576, 3)
+
+        self.assertEqual(spec._payload(), {"name": "w", "cmd": "./w", "restart": "transient", "durable": True,
+                                           "event_log": True, "mailbox_max": 100, "mailbox_max_bytes": 1048576,
+                                           "max_deliver": 3})
+
+    async def test_spawn_spec_refuses_a_string_for_exec(self):
+        for value in ("/bin/worker --flag", b"/bin/worker"):
+            with self.assertRaisesRegex(TypeError, "list of arguments"):
+                aether.SpawnSpec(name="w", exec=value)
+
     async def test_start_child_carries_the_mailbox_limits(self):
         # The mailbox limits travel under their wire names (internal/wire SpawnSpec).
         lord = _FakeLord(lambda req: _ok(req, {"name": req["payload"]["name"]}))
