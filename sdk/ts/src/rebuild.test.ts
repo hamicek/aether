@@ -533,14 +533,19 @@ test.skipIf(!hasServer)(
 
 test.skipIf(!hasServer)("rebuild over a connection that closes for good rejects at once", async () => {
   await provision("closed");
-  await appendNumbered("closed", 600);
+  await appendNumbered("closed", 522); // a batch of 512, and 10 more
   const conn = await connect({ servers: [...servers][0].url });
   const start = Date.now();
   let folded = 0;
   const replay = rebuild(ctxFor("closed", conn), 0, async () => {
-    if (folded === 0) await conn.close();
+    if (folded === 0) {
+      await takeFromReplay("closed", 10); // so that the replay waits for the rest
+      setTimeout(() => void conn.close(), 200);
+    }
     return ++folded;
   });
   await expect(replay).rejects.toBeInstanceOf(ReplayIncompleteError);
+  await expect(replay).rejects.toThrow("the connection is closed");
+  expect(folded).toBe(512);
   expect(Date.now() - start).toBeLessThan(2_000);
 });

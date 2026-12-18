@@ -26,7 +26,7 @@ const durableMaxAckPending = 512;
 
 // One fetch asks for at most this many casts, and never for more than the mailbox has room for.
 const durableBatchSize = 128;
-// How long one fetch waits for the first cast. It ends as soon as there is one, so this adds no latency:
+// How long one fetch waits for the first cast, at most. It ends as soon as there is one, so this adds no latency:
 // it only spaces the pull requests of an idle thrall, and closing the mailbox cuts it short.
 const durableFetchTimeoutMs = 5_000;
 // The pause after a failed fetch before the next one, so a missing consumer does not spin.
@@ -77,7 +77,11 @@ export async function consumeDurableCast(
 ): Promise<void> {
   const consumer = await attachConsumer(nc, app, name);
   const ledger = await openDeliveryLedger(nc, app, name, maxDeliver, log);
-  const taken = new TakenCasts(mailbox, log, await ackWaitMs(consumer, log));
+  const ackWait = await ackWaitMs(consumer, log);
+  const taken = new TakenCasts(mailbox, log, ackWait);
+  // A cast is not reported as in progress until its fetch resolves: a fetch as long as the AckWait would
+  // let the first casts of a batch expire on their way in.
+  const fetchTimeout = Math.min(durableFetchTimeoutMs, ackWait / 3);
   const identified = ownerOf(nc) !== undefined;
   const stopping = () => mailbox.closed || nc.isClosed();
 
@@ -102,7 +106,7 @@ export async function consumeDurableCast(
         continue;
       }
       try {
-        const batch = await casts.fetch(batchSize, durableFetchTimeoutMs);
+        const batch = await casts.fetch(batchSize, fetchTimeout);
         if (stopping()) break; // what arrived by then is left unacknowledged for redelivery
         for (const msg of batch) taken.take(msg);
         // A batch that brought nothing tells nothing new.

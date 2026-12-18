@@ -91,7 +91,15 @@ test.skipIf(!hasServer)("a stored message is delivered whatever its headers say,
   await store("last");
   const msgs = await puller.fetch(100, 5_000);
   expect(dataOf(msgs)).toEqual([...statuses.map(() => ""), "last"]);
-  for (const m of msgs) await m.ackSync();
+  let acks = 0;
+  nc.subscribe("$JS.ACK.S.c.>", { max: 2 * msgs.length, callback: () => void acks++ });
+  for (const m of msgs) {
+    await m.ackSync();
+    m.ack(); // a second time: nothing is sent
+    await m.ackSync();
+  }
+  await nc.flush();
+  expect(acks).toBe(msgs.length);
   const info = await (await nc.jetstreamManager()).consumers.info("S", "c");
   expect([info.num_ack_pending, info.num_pending]).toEqual([0, 0]);
 });

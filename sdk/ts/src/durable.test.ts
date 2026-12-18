@@ -397,10 +397,10 @@ test("a cast larger than the byte limit is still taken and handled", async () =>
   expect(handled).toEqual([0, 1, 2]);
 });
 
-// A batch of 128 such casts is more than the server's max_pending. While the handlers keep the process
+// A batch of 128 such casts is more than the server's max_pending. While something keeps the process
 // from reading, the server would disconnect it, and the casts on the way would come again only after
 // the AckWait, behind later ones.
-test("large casts arrive once and in order while the handlers hold the process up", async () => {
+test("large casts arrive once and in order while the process is held up", async () => {
   if (!hasServer) return;
   const name = "megabytes";
   await provisionCast(name);
@@ -408,6 +408,15 @@ test("large casts arrive once and in order while the handlers hold the process u
   await publishLargeCasts(name, 0, total, 900_000);
 
   const mailbox = new Mailbox(roomy, quiet);
+  // The reader asks for casts as soon as it knows how much room there is. The first time, the process is
+  // held up right after.
+  const room = mailbox.room.bind(mailbox);
+  let held = false;
+  mailbox.room = (largest) => {
+    if (!held) setTimeout(() => Bun.sleepSync(500), 1);
+    held = true;
+    return room(largest);
+  };
   const handled: number[] = [];
   const reader = await startReader(
     name,
