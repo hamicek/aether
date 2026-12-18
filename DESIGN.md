@@ -1386,6 +1386,15 @@ guaranteed under redelivery: an `AckWait` timeout or a crash re-queues a cast, w
 then arrive after later ones. That is the honest reading of at-least-once - **idempotent
 handlers, not ordering, are the correctness contract** (§13c).
 
+**The Go SDK fetches by itself.** The `Fetch` of nats.go takes a stored message that has a `Status`
+header and no data for a word of the server's and drops it unacknowledged: 512 of them would block a
+mailbox for good, and a replay would pass over such an event. The SDK therefore sends the pull request
+and reads the answers itself (`sdk/go/thrall/pull.go`), for durable casts and for `Rebuild` alike, and
+tells the two apart by the ack subject that only a message of the stream carries. The consumers are
+still created through nats.go. The file says which change in nats.go makes it unnecessary. Python drops
+the header of such messages for the same reason (its nats-py has the same flaw); TypeScript is not
+affected.
+
 **Fetch into the mailbox's room, never drop.** Every SDK sizes a batch by the same rule:
 
 - at most `min(128, free places in the mailbox)`;

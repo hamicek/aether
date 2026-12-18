@@ -1499,9 +1499,6 @@ What this does not give you:
   does not check where such an answer is sent. A thrall with one of them could have a message delivered
   under the name of another. The lord logs which thralls are trusted at start; give these rights only to
   code you would trust with every name in the app.
-- **A Go durable thrall can be blocked by whoever may cast to it.** A stored message with a `Status` header
-  and no data passes in the NATS library for a word of the server's, is never acknowledged and keeps coming
-  back; with 512 of them nothing else is delivered. TypeScript and Python thralls are not affected.
 - **A confirmed cast can be blocked on purpose.** A mailbox drops a second message with the same id, and
   a thrall that may cast to it can send one with the id another sender is about to use. Keys nobody can
   guess prevent that. The same goes for an event appended under the id of the message it came from
