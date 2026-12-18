@@ -1407,7 +1407,8 @@ created through the client library. TypeScript fetches through nats.js. The reas
   flaw; nats.js has not.
 - The `fetch` of nats-py cannot be limited in bytes.
 
-The inbox the answers come to has a random name, as those of calls do (§11b, thrall vs thrall).
+With identities on, the inbox the answers come to has a name that nobody can guess, as those of calls
+have (§11b, thrall vs thrall).
 
 **Fetch into the mailbox's room, never drop.** Every SDK sizes a batch by the same rule:
 
