@@ -79,6 +79,7 @@ func TestManifestThrallStart(t *testing.T) {
 		{name: "neither", thrall: ``, wantErr: `thrall "w": cmd or exec is required`},
 		{name: "empty exec", thrall: `exec = []`, wantErr: `thrall "w": cmd or exec is required`},
 		{name: "exec without a program", thrall: `exec = ["", "--flag"]`, wantErr: `thrall "w": exec must start with a program`},
+		{name: "option for a program", thrall: `exec = ["--profiles", "/tmp/mine", "/bin/x"]`, wantErr: `thrall "w": exec must start with a program, not an option ("--profiles")`},
 		{name: "missing program", thrall: `exec = ["/no/such/thrall-program"]`, wantErr: `thrall "w": exec: `},
 		{name: "missing program on the PATH", thrall: `exec = ["no-such-thrall-program"]`, wantErr: `thrall "w": exec: `},
 	}
@@ -207,6 +208,7 @@ func TestDynamicSpawnRefusesABadStart(t *testing.T) {
 		{"cmd and exec", wire.SpawnSpec{Name: "both", Cmd: probeCmd(t), Exec: probeExec(t)}, "cmd and exec are mutually exclusive"},
 		{"neither", wire.SpawnSpec{Name: "neither"}, "cmd or exec is required"},
 		{"exec without a program", wire.SpawnSpec{Name: "noprog", Exec: []string{"", "x"}}, "exec must start with a program"},
+		{"option for a program", wire.SpawnSpec{Name: "option", Exec: []string{"--profiles", "/tmp/mine", "/bin/x"}}, `exec must start with a program, not an option ("--profiles")`},
 		{"missing program", wire.SpawnSpec{Name: "missing", Exec: []string{"/no/such/thrall-program"}}, "start: "},
 	}
 	for _, tc := range cases {

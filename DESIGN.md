@@ -575,7 +575,7 @@ app = "demo"
 strategy = "one_for_one"                 # one_for_one | one_for_all | rest_for_one
 restart_intensity = { max = 3, within_ms = 5000 }
 # on_give_up = "exit"                    # continue (default) | exit - see "When the lord gives up"
-# launcher = ["/usr/local/bin/sandbox"] # in front of every process the lord starts - see "How a thrall starts"
+# launcher = ["/usr/local/bin/sandbox", "--"]  # in front of every process the lord starts - see "How a thrall starts"
 
 [nats]
 mode = "embedded"                        # embedded | external
@@ -628,14 +628,19 @@ environment variables and quoting, which is why existing deployments (pharos put
 directly with no shell: the arguments reach the program as written, and a host with no `sh` (a
 minimal image, an OS whose PID 1 runs the lord with no shell at all) can run it. Exactly one of
 the two is set; the load rejects both, neither, an `exec` without a program and a program
-`exec.LookPath` cannot find. A top-level `launcher = ["prog", "arg", ...]` puts a program of the
+`exec.LookPath` cannot find, and (here and in a spawn request) a program that starts with `-`. A top-level `launcher = ["prog", "arg", ...]` puts a program of the
 deployment in front of **every** process the lord starts - manifest thralls, replicas, children
 spawned at runtime and built-in edge servers: the lord runs `launcher... <argv of the thrall>`
 (`sh -c '<cmd>'` for a `cmd` thrall). The launcher learns the thrall from `AETHER_NAME` /
 `AETHER_APP` (to confine it by name, say) and is expected to `exec` it, so the PID, the process
 group and what the lord signals and measures stay the thrall's. It is a deployment policy: a thrall
 has no override and a spawn request carries no launcher field, so starting a child is no way out of
-the confinement. A missing launcher program fails the load. A script needs its `#!` line to be run
+the confinement. **The launcher must end its own option parsing** where its arguments end, normally
+with a closing `--` in the manifest (`launcher = ["sandbox", "--profiles", "/etc/sandbox", "--"]`):
+the argv that follows is partly chosen by thralls (the `exec` of a child they spawn), and many option
+parsers accept options anywhere on the line, the last one winning. The lord refuses an `exec` whose
+program starts with `-`, but it cannot tell the launcher which of the later arguments are not its own.
+A missing launcher program fails the load. A script needs its `#!` line to be run
 from `exec` or as the launcher: the shell behind `cmd` falls back to interpreting a file without one,
 the operating system refuses it (`ENOEXEC`). The load only looks the program up, so such a script fails
 the thrall's first start.

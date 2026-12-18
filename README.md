@@ -442,7 +442,7 @@ strategy = "one_for_one"                 # | one_for_all | rest_for_one
 restart_intensity = { max = 3, within_ms = 5000 }
 # on_give_up = "exit"                    # after giving up on a thrall: continue (default) | exit the node
 
-# launcher = ["/usr/local/bin/sandbox"]  # put this program in front of every thrall (see below)
+# launcher = ["/usr/local/bin/sandbox", "--"]  # put this program in front of every thrall (see below)
 
 [nats]
 mode = "embedded"                        # | external (+ url = "nats://...")
@@ -501,7 +501,7 @@ which thrall it is starting from `AETHER_NAME` and `AETHER_APP`, so it can, say,
 profile for that thrall, confine itself and then `exec` the thrall:
 
 ```toml
-launcher = ["/usr/local/bin/sandbox", "--profiles", "/etc/sandbox"]
+launcher = ["/usr/local/bin/sandbox", "--profiles", "/etc/sandbox", "--"]
 
 [[thrall]]
 name = "memory"
@@ -509,8 +509,13 @@ exec = ["/usr/local/bin/thrall-memory", "--data", "/var/lib/memory"]
 ```
 
 The launcher is a policy of the deployment, not of a thrall: a thrall cannot opt out of it and a
-spawn request cannot name another, so a thrall cannot leave its confinement by starting a child. It
-should `exec` the thrall, so the PID the lord supervises, signals and measures is the thrall's own;
+spawn request cannot name another, so a thrall cannot leave its confinement by starting a child. That
+holds only if the launcher **ends its own option parsing** where its arguments end (the closing `--`
+above): what follows is the thrall's argv, and a thrall chooses the `exec` of the children it starts.
+The lord refuses an `exec` whose program starts with `-`; options further on are the launcher's to
+leave alone.
+
+It should `exec` the thrall, so the PID the lord supervises, signals and measures is the thrall's own;
 one that keeps running as the thrall's parent works too (drain and stop act on the whole process
 group, and RSS/CPU are summed over it), only the PID shown is then the launcher's. A missing
 launcher program fails the manifest load. Without `exec` and `launcher` nothing changes: `cmd`

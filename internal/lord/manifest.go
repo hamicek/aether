@@ -34,7 +34,9 @@ type Manifest struct {
 	// `launcher... <argv of the thrall>` (`sh -c '<cmd>'` for a cmd thrall) and the launcher learns
 	// which thrall it starts from AETHER_NAME and AETHER_APP - to confine it, say, before it execs it.
 	// It is a policy of the deployment: a thrall cannot opt out of it, and a spawn request cannot
-	// name another. The launcher is expected to exec the thrall, so the PID the lord supervises is
+	// name another. Whatever follows the launcher's own arguments is the thrall's argv, part of which a
+	// thrall may choose (the exec of a child it spawns), so a launcher that takes options has to end
+	// their parsing there: close its argv with "--". The launcher is expected to exec the thrall, so the PID the lord supervises is
 	// the thrall's; one that keeps running as the thrall's parent works too (the process group holds
 	// both), only the PID is then the launcher's. Empty = no launcher.
 	Launcher []string `toml:"launcher"`
@@ -420,8 +422,11 @@ func (m *Manifest) validate() error {
 
 // validateStart checks how a thrall is started: by exactly one of a shell command (cmd) and an argv
 // (exec), and an argv that names its program. The same rule guards a manifest thrall and a child
-// spawned at runtime. It does not look the program up: a manifest is checked against the node at
-// load, a runtime child when its process starts.
+// spawned at runtime. It does not look the program up (see lookUpExec).
+//
+// A program that starts with "-" is refused because the argv follows the launcher's own arguments: a
+// launcher that is still parsing options would take it for one more of its own, and a spawn request
+// could reconfigure the confinement it is about to be put into. No real program needs such a name.
 func validateStart(cmd string, argv []string) error {
 	switch {
 	case cmd != "" && len(argv) > 0:
@@ -430,6 +435,8 @@ func validateStart(cmd string, argv []string) error {
 		return errors.New("cmd or exec is required")
 	case len(argv) > 0 && argv[0] == "":
 		return errors.New("exec must start with a program")
+	case len(argv) > 0 && strings.HasPrefix(argv[0], "-"):
+		return fmt.Errorf("exec must start with a program, not an option (%q)", argv[0])
 	}
 	return nil
 }
