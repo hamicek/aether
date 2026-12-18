@@ -642,6 +642,7 @@ const (
 	durableFetchMaxWait  = 500 * time.Millisecond // one fetch; a stop cancels it sooner
 	durableAckWait       = 30 * time.Second
 	durableMaxAckPending = 512
+	durableRetryPause    = time.Second // after a refused fetch, so that a lasting refusal does not spin
 )
 
 // consumeDurableCast reads casts from a durable JetStream consumer with explicit ack.
@@ -664,8 +665,8 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 		log.Error("jetstream unavailable", slog.Any("err", err))
 		return
 	}
-	casts := castSubject(nc, app, name)
-	sub, err := js.PullSubscribe(casts, name,
+	subject := castSubject(nc, app, name)
+	sub, err := js.PullSubscribe(subject, name,
 		nats.BindStream(wire.Stream(app, name)), nats.DeliverAll(),
 		nats.AckWait(durableAckWait), nats.MaxAckPending(durableMaxAckPending))
 	if err != nil {
@@ -674,13 +675,20 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 		// to it as-is: draining continues (the batched fetch still applies; only the consumer's
 		// stored ack bounds keep their old values, which recreating the consumer would refresh).
 		// This mirrors the TS SDK's attach-if-exists behavior; a fresh deployment never hits it.
-		sub, err = js.PullSubscribe(casts, name,
+		sub, err = js.PullSubscribe(subject, name,
 			nats.BindStream(wire.Stream(app, name)), nats.DeliverAll())
 		if err != nil {
 			log.Error("durable consumer setup failed", slog.Any("err", err))
 			return
 		}
 	}
+
+	casts, err := newPuller(nc, wire.Stream(app, name), name)
+	if err != nil {
+		log.Error("durable consumer setup failed", slog.Any("err", err))
+		return
+	}
+	defer casts.close()
 
 	batch := durableBatch{ledger: openDeliveryLedger(js, app, name, maxDeliverFromEnv(), mb.stats, log)}
 	stopReporting := batch.reportProgress(consumerAckWait(sub, log)/3, log)
@@ -718,10 +726,18 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 			continue
 		}
 		fetch, done := context.WithTimeout(untilStop, durableFetchMaxWait)
-		msgs, err := sub.Fetch(room, nats.Context(fetch))
+		msgs, err := casts.fetch(fetch, room)
 		done()
+		if errors.Is(err, nats.ErrTimeout) || stopping(stop) {
+			continue // no messages / stopping
+		}
 		if err != nil {
-			continue // timeout / no messages / stopping
+			log.Warn("fetching durable casts failed; retrying", slog.Any("err", err))
+			select {
+			case <-stop:
+			case <-time.After(durableRetryPause):
+			}
+			continue
 		}
 		largest = largestCast(msgs)
 		if !batch.handle(msgs, mb, stop, processCast) {

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -363,6 +365,80 @@ func TestRebuildDeletedMessages(t *testing.T) {
 				t.Errorf("rebuild took %s - it must end at the last remaining message, not on the fetch wait", elapsed)
 			}
 		})
+	}
+}
+
+// An event with a Status header and no data looks like a word of the server's. It belongs to the replay
+// like any other; what it means is for the fold to say.
+func TestRebuildHandsOverEventsWithAStatus(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"start", "_,1,2"}, {"middle", "1,_,2"}, {"end", "1,2,_"}, {"only", "_"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := embeddedCtx(t, "es", "status")
+			js, err := ctx.NATS.JetStream()
+			if err != nil {
+				t.Fatalf("JetStream: %v", err)
+			}
+			for _, event := range strings.Split(tc.want, ",") {
+				if event == "_" {
+					storeStatusMessage(t, js, wire.EventLog(ctx.App, ctx.Name), "404")
+				} else if _, err := js.Publish(wire.EventLog(ctx.App, ctx.Name), []byte(event)); err != nil {
+					t.Fatalf("store event %s: %v", event, err)
+				}
+			}
+			start := time.Now()
+			got, err := Rebuild(ctx, nil, func(payload json.RawMessage, state []string) ([]string, error) {
+				if len(payload) == 0 {
+					return append(state, "_"), nil
+				}
+				return append(state, string(payload)), nil
+			})
+			if err != nil {
+				t.Fatalf("Rebuild: %v", err)
+			}
+			if events := strings.Join(got, ","); events != tc.want {
+				t.Errorf("replayed %s, want %s", events, tc.want)
+			}
+			if took := time.Since(start); took > 2*time.Second {
+				t.Errorf("the replay took %v", took)
+			}
+		})
+	}
+}
+
+// An event that the server sent but the replay never got leaves a gap in what is delivered. The events
+// behind it must not pass for the whole log.
+func TestRebuildNoticesLostEvents(t *testing.T) {
+	ctx := embeddedCtx(t, "es", "lost")
+	js, err := ctx.NATS.JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	const total, lost = replayBatch + 44, 10
+	for i := range total {
+		if _, err := js.Publish(wire.EventLog(ctx.App, ctx.Name), []byte(strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stream := wire.EventLogStream(ctx.App, ctx.Name)
+	folded := 0
+	_, err = Rebuild(ctx, 0, func(_ json.RawMessage, state int) (int, error) {
+		if folded++; folded == 1 {
+			// The first batch is here; somebody else takes the events that come next.
+			for name := range js.ConsumerNames(stream) {
+				if msgs, _, err := fetchWithin(openPuller(t, ctx.NATS, stream, name), 5*time.Second, lost); err != nil || len(msgs) != lost {
+					t.Errorf("took %d events, %v", len(msgs), err)
+				}
+			}
+		}
+		return state + 1, nil
+	})
+	if !errors.Is(err, ErrReplayIncomplete) || !strings.Contains(fmt.Sprint(err), "10 delivered events did not arrive") {
+		t.Errorf("replayed %d of %d events: %v, want %v", folded, total, err, ErrReplayIncomplete)
+	}
+	if folded != replayBatch {
+		t.Errorf("folded %d events, want the %d before the gap", folded, replayBatch)
 	}
 }
 

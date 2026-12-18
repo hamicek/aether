@@ -1386,6 +1386,17 @@ guaranteed under redelivery: an `AckWait` timeout or a crash re-queues a cast, w
 then arrive after later ones. That is the honest reading of at-least-once - **idempotent
 handlers, not ordering, are the correctness contract** (§13c).
 
+**The Go SDK fetches by itself.** The `Fetch` of nats.go takes a stored message that has a `Status`
+header and no data for a word of the server's and drops it unacknowledged: 512 of them would block a
+mailbox for good, and a replay would pass over such an event. The SDK therefore sends the pull request
+and reads the answers itself (`sdk/go/thrall/pull.go`), for durable casts and for `Rebuild` alike, and
+tells the two apart by the ack subject that only a message of the stream carries. It asks for at most
+8 MB at once (or one message of the largest size the server accepts), because a server disconnects a
+client to which it has more to send than its `max_pending`, 64 MB by default. The inbox the answers
+come to has a random name, as those of calls do. The consumers are still created through nats.go. The
+file says which change in nats.go makes it unnecessary. Python drops the header of such messages for
+the same reason (its nats-py has the same flaw); TypeScript is not affected.
+
 **Fetch into the mailbox's room, never drop.** Every SDK sizes a batch by the same rule:
 
 - at most `min(128, free places in the mailbox)`;
@@ -1605,7 +1616,7 @@ when it started, and also stops as soon as the replay consumer has nothing pendi
 message (in the middle or at the tail) is simply skipped and does not make the replay wait for a
 message that will never come. Messages removed *while* the replay runs (a purge, or the rest of the
 log deleted) are different: the pending count carried by the events already fetched still includes
-them, so the replay waits for more. When that wait runs out (5 s), `Rebuild` asks the replay
+them, so the replay waits for more. When that wait runs out (about 5 s), `Rebuild` asks the replay
 consumer whether it has anything left to deliver; if not, and it delivered nothing the replay did
 not fold, the replay is complete. A deleted tail therefore never makes the replay fail; a purge
 during the replay costs at most that one wait. If the consumer still has events to deliver, or it is
@@ -1614,6 +1625,12 @@ gone, or reading fails, `Rebuild` returns an error (`ErrReplayIncomplete` /
 built from part of the log contradicts "the log is truth", while a failed `init` restarts the
 thrall under supervision. The replay consumer is ephemeral with a 30 s inactivity threshold, so a
 fold that spends longer than the server's default 5 s on one fetched batch does not lose it.
+
+An event can also get lost between the server and the replay, when the connection breaks while a batch
+is on its way. The server delivers it again only after the ack wait, behind the events that follow it,
+so a replay that just read on would return a state with a hole. The Go SDK therefore checks that the
+consumer's delivery numbers follow each other and fails with `ErrReplayIncomplete` when they do not.
+TypeScript and Python do not check it yet.
 
 ### Handler-level idempotence (dedup the processing, not just the log)
 

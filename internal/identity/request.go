@@ -31,7 +31,7 @@ func Request(nc *nats.Conn, subject string, data []byte, timeout time.Duration) 
 	if err != nil {
 		return nil, err
 	}
-	secret, err := newSecret()
+	secret, err := NewSecret()
 	if err != nil {
 		return nil, err
 	}
@@ -55,8 +55,8 @@ func Request(nc *nats.Conn, subject string, data []byte, timeout time.Duration) 
 	}
 }
 
-// newSecret returns 128 random bits as a subject token.
-func newSecret() (string, error) {
+// NewSecret returns 128 random bits as a subject token, for an inbox that nobody is to guess.
+func NewSecret() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("identity: name of an inbox: %w", err)
@@ -94,7 +94,7 @@ func repliesOf(nc *nats.Conn, caller string) (*replies, error) {
 }
 
 func (r *replies) subscribe(nc *nats.Conn, caller string) error {
-	secret, err := newSecret()
+	secret, err := NewSecret()
 	if err != nil {
 		return err
 	}
