@@ -59,8 +59,10 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 	if spec.Name == "" {
 		return "", errors.New("name is required")
 	}
-	// The program of an exec argv is not looked up here: a missing one fails the process start
-	// below, which refuses the spawn just the same.
+	// The program of an exec argv is not looked up here. Without a launcher a missing one fails the
+	// process start below, which refuses the spawn. Behind a launcher it is the launcher that starts,
+	// and only it can tell that the program is missing: the spawn succeeds, the launcher exits, and
+	// the child goes through its restart policy to a give-up like any child that keeps crashing.
 	if err := validateStart(spec.Cmd, spec.Exec); err != nil {
 		return "", err
 	}

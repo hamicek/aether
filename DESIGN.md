@@ -628,7 +628,8 @@ environment variables and quoting, which is why existing deployments (pharos put
 directly with no shell: the arguments reach the program as written, and a host with no `sh` (a
 minimal image, an OS whose PID 1 runs the lord with no shell at all) can run it. Exactly one of
 the two is set; the load rejects both, neither, an `exec` without a program and a program
-`exec.LookPath` cannot find, and (here and in a spawn request) a program that starts with `-`. A top-level `launcher = ["prog", "arg", ...]` puts a program of the
+`exec.LookPath` cannot find (without a launcher only, see below), and, here and in a spawn request, a
+program that starts with `-`. A top-level `launcher = ["prog", "arg", ...]` puts a program of the
 deployment in front of **every** process the lord starts - manifest thralls, replicas, children
 spawned at runtime and built-in edge servers: the lord runs `launcher... <argv of the thrall>`
 (`sh -c '<cmd>'` for a `cmd` thrall). The launcher learns the thrall from `AETHER_NAME` /
@@ -644,6 +645,10 @@ program starts with `-`, but it cannot tell the launcher which of the later argu
 their name is chosen by the thrall that asks for them, and any name the manifest does not use is
 accepted. The lord marks such a child with `AETHER_DYNAMIC=1`; a manifest thrall or an edge server
 never carries the variable, not even when the lord's own environment does.
+**The launcher resolves the thrall's program**, possibly in another root, mount namespace or `PATH`, so
+with one the lord does not look `exec` up at all and an absolute path is the safe choice. Without a
+launcher a missing program fails the manifest load or refuses the spawn request; behind one only the
+launcher finds out, and the thrall takes the ordinary path of a crash loop to a give-up.
 A missing launcher program fails the load. A script needs its `#!` line to be run
 from `exec` or as the launcher: the shell behind `cmd` falls back to interpreting a file without one,
 the operating system refuses it (`ENOEXEC`). The load only looks the program up, so such a script fails

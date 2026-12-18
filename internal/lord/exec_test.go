@@ -106,6 +106,22 @@ func TestManifestThrallStart(t *testing.T) {
 	}
 }
 
+// TestManifestLeavesTheProgramToTheLauncher: behind a launcher the lord does not look the program of an
+// exec up, because the launcher may resolve it where the lord cannot see (another root, another PATH).
+// The shape of the argv is checked all the same.
+func TestManifestLeavesTheProgramToTheLauncher(t *testing.T) {
+	load := func(argv string) error {
+		_, err := LoadManifest(writeManifest(t, "launcher = [\"sh\", \"--\"]\n\n[[thrall]]\nname = \"w\"\nexec = "+argv+"\n"))
+		return err
+	}
+	if err := load(`["/inside/the/sandbox/worker"]`); err != nil {
+		t.Errorf("a program only the launcher can find must pass the load: %v", err)
+	}
+	if err := load(`["--profiles", "/tmp/mine"]`); err == nil || !strings.Contains(err.Error(), "not an option") {
+		t.Errorf("error = %v, want an option for a program refused behind a launcher too", err)
+	}
+}
+
 func TestManifestExecKeepsItsArguments(t *testing.T) {
 	m, err := LoadManifest(writeManifest(t, "[[thrall]]\nname = \"w\"\nexec = [\"sh\", \"two words\", \"$HOME\"]\n"))
 	if err != nil {
@@ -222,6 +238,28 @@ func TestDynamicSpawnRefusesABadStart(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDynamicChildWithAMissingProgramBehindALauncher: behind a launcher the process that starts is the
+// launcher, so a missing program does not refuse the spawn. The child fails as the launcher does and
+// ends in a give-up.
+func TestDynamicChildWithAMissingProgramBehindALauncher(t *testing.T) {
+	t.Setenv(envLauncherLog, filepath.Join(t.TempDir(), "launches.jsonl"))
+	eth := startEmbedded(t)
+	saw := lifecycle(t, eth)
+	m := manifest(t, "demo", "one_for_one", spec("static", "permanent", "local"))
+	m.Launcher = launcherExec(t)
+	m.RestartIntensity = Intensity{Max: 1, WithinMs: 60000}
+	l := startLord(t, eth, m)
+	waitReady(t, eth, "static")
+
+	reply := spawnDynamic(t, eth.Conn(), wire.SpawnSpec{Name: "dyn", Exec: []string{"/no/such/thrall-program"}})
+	if reply.Status != wire.StatusOK {
+		t.Fatalf("spawn reply = %q %+v, want ok: only the launcher can tell the program is missing", reply.Status, reply.Error)
+	}
+	waitFor(t, 15*time.Second, "the child to be given up on", func() bool {
+		return saw("gave_up", "dyn") && l.childByName("dyn") == nil
+	})
 }
 
 // launcherArg as the first argument turns the test binary into a launcher: it records which thrall

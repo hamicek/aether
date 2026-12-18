@@ -492,7 +492,8 @@ arguments, started directly with no shell, so they reach the program exactly as 
 quotes and `$` included) and a host with no `sh` at all can run it. A thrall has one or the other;
 the manifest load rejects both, neither, and a program it cannot find (an absolute path, a path
 relative to where the lord runs, or a name on its `PATH`). A child started at runtime takes `exec`
-too (`SpawnSpec.Exec` in Go, `exec` in TS and Python); a missing program refuses the spawn.
+too (`SpawnSpec.Exec` in Go, `exec` in TS and Python); a missing program refuses the spawn. Behind a
+`launcher` (below) both checks are the launcher's, see there.
 
 `launcher` puts a program of the deployment in front of every process the lord starts - manifest
 thralls, children started at runtime and built-in edge servers alike. The lord runs
@@ -520,6 +521,11 @@ only the names the manifest uses), so it proves nothing. The lord marks such a c
 `AETHER_DYNAMIC=1` in its environment, which manifest thralls and edge servers never carry. A launcher
 that picks a profile by `AETHER_NAME` must use a separate, stricter set of profiles when it sees the
 mark, or a confined thrall could start a child under the name of a better profile.
+
+The launcher also **finds the thrall's program**: the lord looks up only the launcher's own and hands
+`exec` on as written, since the launcher may resolve it in another root, mount namespace or `PATH`.
+Give absolute paths. A program missing there is refused neither by the manifest load nor by a spawn
+request; the launcher fails to run it, and the thrall goes through the ordinary restarts to a give-up.
 
 It should `exec` the thrall, so the PID the lord supervises, signals and measures is the thrall's own;
 one that keeps running as the thrall's parent works too (drain and stop act on the whole process

@@ -140,7 +140,8 @@ type ThrallSpec struct {
 	// they reach the program exactly as written (spaces, quotes and `$` included). For a host with no
 	// shell, or a thrall that must not depend on one. Exclusive with Cmd. The program is resolved like
 	// exec.LookPath does: an absolute path, a path relative to the lord's working directory, or a name
-	// on the lord's PATH.
+	// on the lord's PATH. Behind a Launcher it is the launcher that resolves it; an absolute path is
+	// then the safe choice.
 	Exec     []string `toml:"exec"`
 	Restart  string   `toml:"restart"`  // permanent | transient | temporary
 	Scope    string   `toml:"scope"`    // local | singleton
@@ -350,8 +351,10 @@ func (m *Manifest) validate() error {
 			return fmt.Errorf("thrall %q: %w", t.Name, err)
 		}
 		// A program that is not there would only show up as a restart loop of failed starts, so the
-		// load rejects it where the operator wrote it.
-		if len(t.Exec) > 0 {
+		// load rejects it where the operator wrote it. Behind a launcher it is the launcher that looks
+		// the program up, possibly in another root, mount namespace or PATH, so what the lord sees here
+		// would say nothing: it could refuse a valid manifest as easily as pass a broken one.
+		if len(t.Exec) > 0 && len(m.Launcher) == 0 {
 			if _, err := exec.LookPath(t.Exec[0]); err != nil {
 				return fmt.Errorf("thrall %q: exec: %w", t.Name, err)
 			}
@@ -424,7 +427,8 @@ func (m *Manifest) validate() error {
 
 // validateStart checks how a thrall is started: by exactly one of a shell command (cmd) and an argv
 // (exec), and an argv that names its program. The same rule guards a manifest thrall and a child
-// spawned at runtime. It does not look the program up (see lookUpExec).
+// spawned at runtime. It does not look the program up: the manifest load does that itself, and a runtime
+// child's program is looked up when its process starts.
 //
 // A program that starts with "-" is refused because the argv follows the launcher's own arguments: a
 // launcher that is still parsing options would take it for one more of its own, and a spawn request
