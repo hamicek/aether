@@ -164,6 +164,18 @@ A worker pool = several thralls with the same `name` in a **queue group** on `..
 NATS load-balances. The reply subject is not handled by hand - NATS request/reply keeps an ephemeral
 `_INBOX.*` itself.
 
+**With thrall identities on** (`[identity]`, §11b) the subject also carries who is calling and what, the
+two things the server has to check:
+
+```
+aether.<app>.<name>.call.<caller>.<op>   # cast likewise
+aether._lord.ctl.<caller>                # StartChild / StopChild
+_INBOX.id.<caller>.>                     # replies to that caller
+```
+
+`<op>` is the operation with everything but letters, digits, `_` and `-` escaped as `=XX`; an empty one
+is `=`. The operator is the caller `_operator`, a name no thrall can have. The envelope does not change.
+
 ---
 
 ## 7. Wire envelope (JSON)
@@ -647,6 +659,12 @@ durable = true                           # casts captured in a JetStream stream 
 # max_deliver       = 5                  # handler starts a durable cast gets before it is given up as poison
 ```
 
+`[identity] enabled = true` turns thrall identities on for the whole app, and with it two keys of a
+thrall: `calls = ["name", "name:op", "*"]` (whom it may call and cast to; absent = nobody) and
+`grants = ["kv", "spawn"]`. `event_log` then requires `event_log_use`, since reading a log back is a
+right of its own. Without `[identity]` the two keys fail the load: an unenforced list would only look
+like protection. See §11b.
+
 **How a thrall starts.** `cmd` is a shell command line, run as `sh -c '<cmd>'` - it may use
 environment variables and quoting, which is why existing deployments (pharos puts
 `$AETHER_INGRESS_URL` in it) keep it. `exec = ["prog", "arg", ...]` is the thrall's argv, run
@@ -993,6 +1011,32 @@ reimplement it. Auth splits into three layers with a clear boundary:
   included (the reply-subject limit holds there too), and where JetStream domains are in play (a hub
   with leaf spokes) the domain-prefixed form `$JS.*.API.>` as well, since a request for a spoke's
   domain crosses the leaf connection.
+- **Thrall vs thrall (`[identity]`)** - the roles above still give all thralls one identity. With
+  identities on, the lord mints an nkey for every process it starts and the embedded server asks the
+  lord about every connection, so a key can be added (a runtime child) or withdrawn (its end) without a
+  reload. The permissions are an **allow-list** derived from the manifest entry: send to the listed
+  targets under its own name, answer into inboxes, its own heartbeat and event log, read the fencing
+  leases. Decisions:
+  - *The subject is the proof, not the envelope.* The server checks the subject, so the receiver takes
+    the caller from it and drops a message whose envelope names another kind or operation. Otherwise
+    the right to one operation would open all of them.
+  - *Replies go only into inboxes.* The server does not check reply subjects, so a receiver that
+    answered anywhere would publish its reply, with its own rights, wherever the caller asked.
+  - *The same gap divides thralls into ordinary and trusted.* JetStream answers a request onto its
+    reply subject. An ordinary thrall gets only answers whose content it does not choose (a PubAck, a
+    lease), and those are not valid messages. `kv`, `spawn`, `durable` and `event_log_use = "rebuild"`
+    each allow a request that returns content of the thrall's own making, so such a thrall can have a
+    message delivered under a foreign name. The lord names them in its log. Closing this takes the
+    account boundary of §14.
+  - *`kv` stops short of the runtime's buckets* (liveness lease, singleton locks, registry, delivery
+    ledger), which the thrall may neither write nor administer; a durable one keeps writing the ledger.
+  - *The key is in the environment*, because behind a launcher the lord does not know the thrall's OS
+    user and could not set the owner of a file. Thralls under one OS user can read it from each other.
+  - *A child has at most the calls and grants of its parent*, plus the right to call the parent.
+  - *All or nothing.* One thrall without limits could send under any name, so there is no per-thrall
+    switch, and an SDK that does not know identities is refused rather than let in as unknown.
+  - *The mailbox stream follows the setting.* Turning identities on or off changes the subject a durable
+    stream captures; the lord replaces an empty one and refuses to start over one that holds casts.
 - **Operator (control of aether)** - the dashboard, `/metrics`, and the control channels. This is
   aether's job (kept small - an auth gate and a permission recipe), not an application concern.
 - **Application users and roles** - login, RBAC, "who may acknowledge this". This is the **domain's**
@@ -2034,7 +2078,8 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   or forge lifecycle events, an operator cannot forge control, administer JetStream, create a
   consumer or drain a mailbox), against mistakes rather than a deliberate misuse of a role identity
   (see the account boundary below). The role boundary is lord / thrall / operator; a shared thrall
-  identity does not isolate one thrall from another (that would need per-thrall identities).
+  identity does not isolate one thrall from another. `[identity]` does (§11b), so far only on the plain
+  embedded bus, without these roles, and in the Go SDK.
   Credentials rotate without downtime: replacing a cert/key (or nkey) file in place and sending
   `SIGHUP` makes the embedded server reload it via `ReloadOptions` - a TLS rotation keeps live
   connections up, an nkey rotation closes a connection using the removed key (it reconnects with the
