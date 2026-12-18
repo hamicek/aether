@@ -2,7 +2,7 @@ export { defThrall, start, escalate, EscalateError, refuse, RefuseError, UNSPECI
 export type { ThrallDef, Ctx, CallHandler, CastHandler } from "./thrall";
 export { call, cast, castConfirmed, NotDurableError, useConnection, startChild, stopChild } from "./client";
 export { Client, CallError, asRefusal, refusalCode, isOverloaded } from "./client";
-export type { CallOpts, CastOpts, CastConfirmedOpts, SpawnSpec } from "./client";
+export type { CallOpts, CastOpts, CastConfirmedOpts, SpawnSpec, SpawnStart, SpawnOptions } from "./client";
 export { ErrorType, DEFAULT_MAILBOX_MAX, DEFAULT_MAILBOX_MAX_BYTES, DEFAULT_MAX_DELIVER } from "./envelope";
 export type { Envelope, Kind, WireError, HeartbeatMetrics } from "./envelope";
 export { DEFAULT_DEADLINE_SKEW_MS } from "./deadline";

@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import type { NatsConnection } from "nats";
-import { startChild, stopChild, call, cast, useConnection } from "./client";
+import { startChild, stopChild, call, cast, useConnection, type SpawnSpec } from "./client";
 import { decode, encode, type Envelope } from "./envelope";
 
 // fakeLord returns a NatsConnection whose request() decodes the ctl envelope, hands it
@@ -66,6 +66,18 @@ test("startChild sends an argv as exec, without a cmd", async () => {
   await startChild(nc, { name: "worker-1", exec: ["/bin/worker", "two words", "$HOME"] });
 
   expect(sent[0]!.payload).toEqual({ name: "worker-1", exec: ["/bin/worker", "two words", "$HOME"] });
+});
+
+test("SpawnSpec takes exactly one of cmd and exec", () => {
+  // Checked by the compiler (tsc --noEmit): an unused @ts-expect-error is an error there.
+  const shell: SpawnSpec = { name: "w", cmd: "./w" };
+  const argv: SpawnSpec = { name: "w", exec: ["./w"] };
+  // @ts-expect-error neither cmd nor exec
+  const neither: SpawnSpec = { name: "w" };
+  // @ts-expect-error both cmd and exec
+  const both: SpawnSpec = { name: "w", cmd: "./w", exec: ["./w"] };
+
+  expect([shell, argv, neither, both].map((s) => s.name)).toEqual(["w", "w", "w", "w"]);
 });
 
 test("stopChild sends a stop ctl with the name", async () => {
