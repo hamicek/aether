@@ -1496,6 +1496,9 @@ What this does not give you:
   does not check where such an answer is sent. A thrall with one of them could have a message delivered
   under the name of another. The lord logs which thralls are trusted at start; give these rights only to
   code you would trust with every name in the app.
+- **A confirmed cast can be blocked on purpose.** A mailbox drops a second message with the same id, and
+  a thrall that may cast to it can send one with the id another sender is about to use. Keys nobody can
+  guess prevent that.
 - **Keys travel in the environment.** A process of the same OS user can read another's environment, so
   thralls that must not trust each other need an OS user each, which a
   [launcher](#starting-a-thrall-without-a-shell) can give them. The SDK removes the key from its own
