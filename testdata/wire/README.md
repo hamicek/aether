@@ -23,6 +23,15 @@ is the same in every language.
 go test ./internal/wire -run TestEnvelopeGolden -update
 ```
 
+`identity/cases.json` pins what thrall identities mean on the wire: how a subject carries the caller
+and the operation, what is read back from one, which inbox is whose, what a `calls` list allows and how
+an idempotency key is made the caller's own. The Go, TypeScript and Python suites read it; C# does not
+support identities yet. Regenerate it with:
+
+```
+go test ./sdk/go/thrall -run TestIdentityGolden -update
+```
+
 The parity tests compare parsed values (not bytes), so a language emitting fields in a
 different order or with different whitespace still passes - only a real contract drift
 (renamed field, changed type, altered subject) turns a test red.
