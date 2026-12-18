@@ -21,7 +21,7 @@ func newEventRunner(handlers []Handler) *eventRunner {
 	}
 	return &eventRunner{
 		def:    EventManager{Name: "bus", Handlers: handlers},
-		ctx:    ctx,
+		base:   *ctx,
 		log:    ctx.Log,
 		states: states,
 		stats:  &mailboxStats{},

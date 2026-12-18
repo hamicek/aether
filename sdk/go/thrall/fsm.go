@@ -208,7 +208,7 @@ func StartFSM[D any](def FSM[D]) error {
 // mu, so call/cast (and later timeout) events never run concurrently.
 type fsmRunner[D any] struct {
 	def   FSM[D]
-	ctx   *Ctx
+	base  Ctx // what Init left in its Ctx; every event's Ctx is cut from it
 	log   *slog.Logger
 	stats *mailboxStats
 	mb    *mailbox     // every event passes through it, state timeouts included
@@ -223,7 +223,7 @@ type fsmRunner[D any] struct {
 
 func newFSMRunner[D any](def FSM[D], ctx *Ctx, log *slog.Logger, data D) *fsmRunner[D] {
 	stats := &mailboxStats{}
-	return &fsmRunner[D]{def: def, ctx: ctx, log: log, cur: def.Initial, data: data, stats: stats,
+	return &fsmRunner[D]{def: def, base: *ctx, log: log, cur: def.Initial, data: data, stats: stats,
 		mb: newMailbox(mailboxLimitsFromEnv(), stats, log), gate: newDeadlineGate(stats, log)}
 }
 
@@ -293,20 +293,20 @@ func (m *fsmRunner[D]) guarded(ev Event, trace string, respond func(wire.Envelop
 	if respond != nil {
 		respond(errReply(req, wire.ErrEscalated, p.reason()))
 	}
-	_ = m.ctx.NATS.Flush() // let the reply leave before the process does
+	_ = m.base.NATS.Flush() // let the reply leave before the process does
 	exitProcess(exitPanic)
 }
 
 // dispatchLocked runs one event against the current state. Caller holds mu.
 func (m *fsmRunner[D]) dispatchLocked(ev Event, trace string, respond func(wire.Envelope), req wire.Envelope) {
-	m.ctx.Trace = orNewTrace(trace)
-	m.ctx.MsgID = req.ID // empty for a timeout event (no originating envelope); mirrors the TS/Python FSM
 	// Only a call has a caller waiting for it; a cast and a timeout event have none.
-	m.ctx.deadline = time.Time{}
+	var deadline time.Time
 	if ev.Kind == wire.KindCall {
-		m.ctx.deadline = callDeadline(req)
+		deadline = callDeadline(req)
 	}
-	m.log.Debug("fsm event", slog.String("state", m.cur), slog.String("op", ev.Op), slog.String("kind", ev.Kind), slog.String("trace", m.ctx.Trace))
+	// The id is empty for a timeout event (no originating envelope); mirrors the TS/Python FSM.
+	ctx := m.base.forMessage(trace, req.ID, deadline)
+	m.log.Debug("fsm event", slog.String("state", m.cur), slog.String("op", ev.Op), slog.String("kind", ev.Kind), slog.String("trace", ctx.Trace))
 
 	// Reserved introspection op: answer the current state, never a transition.
 	if ev.Kind == wire.KindCall && ev.Op == fsmStateOp {
@@ -327,7 +327,7 @@ func (m *fsmRunner[D]) dispatchLocked(ev Event, trace string, respond func(wire.
 		return
 	}
 
-	out, err := r.Fn(ev, m.data, m.ctx)
+	out, err := r.Fn(ev, m.data, ctx)
 	if ref, ok := asRefuse(err); ok {
 		// The reaction declined the event by a domain rule: no transition, no data change, and
 		// (unlike a failure) nothing to report as an error.

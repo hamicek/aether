@@ -269,8 +269,7 @@ func CastConfirmed(target, op string, payload any, timeout time.Duration, opts .
 }
 
 // client is the Ctx's view of the ether: its connection and app, carrying the trace and the deadline
-// of the message currently being handled. It is built per send because they change with every
-// message.
+// of the message the Ctx belongs to (neither, on the Ctx from Init).
 func (c *Ctx) client() *Client {
 	return &Client{nc: c.NATS, app: c.App, defaults: sendOpts{trace: c.Trace, notAfter: c.deadline}}
 }

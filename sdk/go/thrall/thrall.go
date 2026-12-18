@@ -36,9 +36,16 @@ import (
 // Ctx is passed to init and to every handler. WE DO NOT HIDE NATS BEHIND THE THRALL -
 // a thrall has full access to JetStream, KV and its own subjects via Ctx.NATS.
 //
-// Trace and MsgID describe the message being handled, so a Ctx is only valid for the handler
-// invocation it was passed to: do not keep it for later. A serialized thrall reuses one Ctx for
-// every message; a concurrent web thrall (WebDef.Serve) hands each request its own.
+// The Ctx passed to Init is the thrall's own and may be kept for its whole life, e.g. for a
+// goroutine that Init starts: it belongs to no message, so a Call or Cast through it mints a fresh
+// trace and a wait for a target (WithWaitForTarget) lasts as long as it was asked to. It may be used
+// concurrently with the handlers. Set its fields (say, a Log with more attributes) only within Init:
+// what Init leaves in them is what every handler gets.
+//
+// A handler gets a Ctx of its own for the one message it handles, and no later message changes it.
+// Work that the handler leaves running may keep it to carry on the message's trace, but a wait for a
+// target through it still ends at that message's deadline. Work that does not belong to the message
+// uses the Ctx from Init, or a Client.
 type Ctx struct {
 	NATS *nats.Conn
 	Name string
@@ -46,14 +53,14 @@ type Ctx struct {
 	// Log is the thrall's structured logger, pre-tagged with app and name and configured
 	// from the logging env the lord injected - handlers should log through it.
 	Log *slog.Logger
-	// Trace is the correlation id of the message currently being handled. The SDK sets it
-	// before each handler runs; Ctx.Call/Ctx.Cast propagate it to downstream messages so one
-	// operation can be followed across processes. Handlers may include it in their own logs.
+	// Trace is the correlation id of the message being handled, empty on the Ctx from Init.
+	// Ctx.Call/Ctx.Cast propagate it to downstream messages so one operation can be followed
+	// across processes. Handlers may include it in their own logs.
 	Trace string
-	// MsgID is the id of the message currently being handled (the envelope's id). The SDK sets
-	// it before each handler runs. Unlike Trace (which spans a whole operation), MsgID is unique
-	// per message, so a handler can pass it as Append's dedup key to make a redelivered command
-	// idempotent - see DedupKey and the command-key pattern in DESIGN.md.
+	// MsgID is the id of the message being handled (the envelope's id), empty on the Ctx from
+	// Init. Unlike Trace (which spans a whole operation), MsgID is unique per message, so a
+	// handler can pass it as Append's dedup key to make a redelivered command idempotent - see
+	// DedupKey and the command-key pattern in DESIGN.md.
 	MsgID string
 	// SingletonEpoch is this thrall's fencing epoch when it is a singleton (0 otherwise), constant
 	// for the process lifetime. Singleton fencing only bounds LIVENESS overlap, not write access;
@@ -61,10 +68,20 @@ type Ctx struct {
 	// have the resource reject a lower one - see the write-side fencing token pattern in DESIGN.md.
 	SingletonEpoch uint64
 	// deadline is the instant the sender of the message being handled stops waiting for it: the
-	// deadline of a call, the zero time for anything else (a cast, a timer, an event). The SDK
-	// sets it before each handler runs, so it never outlives its message. It bounds how long
-	// Ctx.Call may wait for a target to come up (WithWaitForTarget).
+	// deadline of a call, the zero time for anything else (a cast, a timer, an event, the Ctx from
+	// Init). It bounds how long Ctx.Call may wait for a target to come up (WithWaitForTarget).
 	deadline time.Time
+}
+
+// forMessage returns the Ctx for the handler of one message: a copy of c carrying the message's
+// trace (a fresh one when it has none), its id and its deadline. The copy is what keeps messages
+// apart from each other and from the Ctx that Init may have kept.
+func (c *Ctx) forMessage(trace, msgID string, deadline time.Time) *Ctx {
+	m := *c
+	m.Trace = orNewTrace(trace)
+	m.MsgID = msgID
+	m.deadline = deadline
+	return &m
 }
 
 // singletonEpochFromEnv reads the fencing epoch the lord injected for a singleton thrall (0 for a
@@ -205,6 +222,9 @@ func run[S any](def Def[S], how dispatch) error {
 	if err != nil {
 		return err
 	}
+	// Every handler's Ctx is cut from this copy. ctx itself belongs to the thrall from here on: Init
+	// may have kept it for a goroutine, so the SDK neither writes nor reads it any more.
+	base := *ctx
 
 	// Serialized handling: a mutex around every state change (call and cast). The mailbox in front
 	// of it bounds what may wait for the mutex.
@@ -315,9 +335,7 @@ func run[S any](def Def[S], how dispatch) error {
 		}
 		stats.started()
 		defer stats.end(l.received)
-		ctx.Trace = orNewTrace(e.Trace)
-		ctx.MsgID = e.ID
-		ctx.deadline = callDeadline(e)
+		ctx := base.forMessage(e.Trace, e.ID, callDeadline(e))
 		log.Debug("handling call", slog.String("op", e.Op), slog.String("trace", ctx.Trace))
 		h, ok := def.HandleCall[e.Op]
 		if !ok {
@@ -357,15 +375,11 @@ func run[S any](def Def[S], how dispatch) error {
 	// onCall is what an admitted call goes to: the serialized handling above, or - for a concurrent
 	// web thrall - a pool that runs up to concurrency handlers at once over the state Init returned.
 	// That state is captured here, before any message is read, and never reassigned, so the handlers
-	// share it without the mailbox lock; each gets its own Ctx, since Trace and MsgID differ per
-	// request. Idempotency dedup belongs to the serialized handling and is not consulted here
+	// share it without the mailbox lock. Idempotency dedup belongs to the serialized handling and is not consulted here
 	// (StartWeb never asks for it). Either way onCall owns the letter and sees that it is done.
 	onCall := processCall
 	if concurrency > serialized {
 		shared := state
-		// The serialized handling keeps rewriting ctx (a stray cast still sets its trace), so the
-		// pooled requests are cut from a copy taken before anything runs.
-		base := *ctx
 		pool := newCallPool(concurrency, gate, stats)
 		onCall = func(l *letter) {
 			var e wire.Envelope
@@ -375,11 +389,8 @@ func run[S any](def Def[S], how dispatch) error {
 			}
 			respond := replier(nc, l.msg, e, lastErr, log)
 			pool.submit(l, e, respond, func() {
-				reqCtx := base
-				reqCtx.Trace = orNewTrace(e.Trace)
-				reqCtx.MsgID = e.ID
-				reqCtx.deadline = callDeadline(e)
-				log.Debug("handling call", slog.String("op", e.Op), slog.String("trace", reqCtx.Trace))
+				ctx := base.forMessage(e.Trace, e.ID, callDeadline(e))
+				log.Debug("handling call", slog.String("op", e.Op), slog.String("trace", ctx.Trace))
 				h, ok := def.HandleCall[e.Op]
 				if !ok {
 					respond(errReply(e, wire.ErrUnknownOp, "unknown call op: "+e.Op))
@@ -389,11 +400,11 @@ func run[S any](def Def[S], how dispatch) error {
 					reply any
 					herr  error
 				)
-				if p := guard(func() { reply, _, herr = h(e.Payload, shared, &reqCtx) }); p != nil {
-					answerPanickedCall(e, reqCtx.Trace, p, respond)
+				if p := guard(func() { reply, _, herr = h(e.Payload, shared, ctx) }); p != nil {
+					answerPanickedCall(e, ctx.Trace, p, respond)
 					return
 				}
-				if answerFailedCall(e, reqCtx.Trace, herr, respond) {
+				if answerFailedCall(e, ctx.Trace, herr, respond) {
 					return
 				}
 				respond(okReply(e, reply))
@@ -413,9 +424,7 @@ func run[S any](def Def[S], how dispatch) error {
 		mu.Lock()
 		defer mu.Unlock()
 		stats.started()
-		ctx.Trace = orNewTrace(e.Trace)
-		ctx.MsgID = e.ID
-		ctx.deadline = time.Time{} // nobody waits for a cast
+		ctx := base.forMessage(e.Trace, e.ID, time.Time{}) // nobody waits for a cast
 		log.Debug("handling cast", slog.String("op", e.Op), slog.String("trace", ctx.Trace))
 		h, ok := def.HandleCast[e.Op]
 		if !ok {
