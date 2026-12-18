@@ -52,7 +52,7 @@ type child struct {
 	// lord sets it for every child from the manifest; a spawn request cannot touch it.
 	launcher []string
 
-	// edgeSpecJSON is the JSON edge.Spec for a built-in edge server (cmd = "aether _edge"),
+	// edgeSpecJSON is the JSON edge.Spec for a built-in edge server (exec = [aether, "_edge"]),
 	// injected as AETHER_EDGE_SPEC. Empty for an ordinary thrall.
 	edgeSpecJSON string
 
@@ -179,10 +179,9 @@ func (c *child) spawn(ctx context.Context) (gen uint64, err error) {
 
 	// Run the thrall in its own process group. The process the lord starts may not be the thrall
 	// itself: with a shell command it is `sh`, with a launcher that does not exec it the launcher,
-	// and the real thrall is their child. Killing only the
-	// direct child would orphan the thrall (and leave it holding the inherited stdout/stderr). We
-	// put the whole tree in one group and signal the group (negative pid) on cancel/drain, so no
-	// thrall survives its lord.
+	// and the real thrall is their child. Killing only the direct child would orphan the thrall (and
+	// leave it holding the inherited stdout/stderr). We put the whole tree in one group and signal the
+	// group (negative pid) on cancel/drain, so no thrall survives its lord.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Context cancel (procCancel = hard shutdown) kills the group, not just the direct child;
 	// WaitDelay bounds how long Wait blocks on inherited pipes if a process ignores the signal.
@@ -314,7 +313,7 @@ func (c *child) requestDrain(nc *nats.Conn, grace time.Duration) {
 	case <-time.After(grace):
 	}
 
-	// 2) escalation: SIGTERM to the whole group (sh + the real thrall grandchild)
+	// 2) escalation: SIGTERM to the whole group (the process the lord started and all it started)
 	killGroup(proc, syscall.SIGTERM)
 	select {
 	case <-done:
