@@ -198,6 +198,28 @@ func TestOperatorCannotReadMailboxes(t *testing.T) {
 	}
 }
 
+// Withdrawing an identity closes what it has open, and nobody else's connection.
+func TestWithdrawClosesConnections(t *testing.T) {
+	eth := startWithIdentities(t)
+	seed := issue(t, eth, Rights{App: "app", Name: "kid"})
+	first, second := connectAs(t, eth, "kid", seed), connectAs(t, eth, "kid", seed)
+	namesake := connectAs(t, eth, "kid", issue(t, eth, Rights{App: "app", Name: "kid"}))
+	eth.Identities().Withdraw(seed)
+	for i, nc := range []*nats.Conn{first, second} {
+		for deadline := time.Now().Add(5 * time.Second); nc.IsConnected(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("connection %d outlived its identity", i)
+			}
+		}
+	}
+	if err := namesake.Flush(); err != nil || !namesake.IsConnected() {
+		t.Errorf("a later identity of the same name was cut off too: %v", err)
+	}
+	if err := eth.Conn().Flush(); err != nil {
+		t.Errorf("the lord was cut off: %v", err)
+	}
+}
+
 func TestIdentitiesNeedThePlainEmbeddedBus(t *testing.T) {
 	for what, cfg := range map[string]Config{
 		"external": {Mode: "external", URL: "nats://127.0.0.1:1"},

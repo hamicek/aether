@@ -396,6 +396,9 @@ func startEmbedded(_ context.Context, cfg Config, so startOptions) (*Ether, erro
 		cleanup()
 		return nil, err
 	}
+	if identities != nil {
+		identities.srv = srv
+	}
 	go srv.Start()
 	if !srv.ReadyForConnections(5 * time.Second) {
 		cleanup()

@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log/slog"
+	"math"
 	"sync"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
@@ -19,6 +20,12 @@ import (
 
 // Rights is what one identity may do on the bus. Nothing is implied: a right that is not set here is
 // refused by the server.
+//
+// The server checks the subject a message is published to, never the reply subject it carries, and
+// JetStream publishes its answers there from a client of its own. Even the rights every thrall has (to
+// read the leases) therefore let it have an answer delivered to the JetStream API, where it deletes or
+// purges a stream. Rights keep a thrall from using the name of another; they do not protect the
+// runtime's state from it. That takes a NATS account of its own for the state.
 type Rights struct {
 	App  string
 	Name string
@@ -149,7 +156,7 @@ func consumerSubjects(stream string) []string {
 // operatorPermissions are those of the operator CLI: it calls and casts to every thrall under its own
 // name and reads the runtime's state. JetStream is open to it for the registry only. It may store a
 // message of its choice in a durable mailbox (a cast), so a right to read that mailbox back would let
-// it send the message on under a thrall's name.
+// it send the message on under a thrall's name. What Rights says about reply subjects holds for it too.
 func operatorPermissions(app string) *natsserver.Permissions {
 	return &natsserver.Permissions{
 		Publish: &natsserver.SubjectPermission{Allow: []string{
@@ -172,6 +179,7 @@ func operatorPermissions(app string) *natsserver.Permissions {
 // reloading the server's options.
 type Identities struct {
 	log *slog.Logger
+	srv *natsserver.Server // set once the server exists, before any identity but the lord's is issued
 
 	mu    sync.RWMutex
 	known map[string]issued // by public key
@@ -215,8 +223,9 @@ func (i *Identities) issue(name string, p *natsserver.Permissions) (string, erro
 	return string(seed), nil
 }
 
-// Withdraw ends the identity a seed stands for: it opens no further connection. One already open
-// lives as long as its process, which the caller ends.
+// Withdraw ends the identity a seed stands for: it opens no further connection, and those it has open
+// are closed. A process can outlive the one the lord stopped - a helper it started, say - and would
+// otherwise go on sending under the name.
 func (i *Identities) Withdraw(seed string) {
 	kp, err := nkeys.FromSeed([]byte(seed))
 	if err != nil {
@@ -229,6 +238,26 @@ func (i *Identities) Withdraw(seed string) {
 	i.mu.Lock()
 	delete(i.known, pub)
 	i.mu.Unlock()
+	if err := i.disconnect(pub); err != nil {
+		i.log.Warn("connections of a withdrawn identity were not closed", slog.Any("err", err))
+	}
+}
+
+// disconnect closes every connection authenticated with the key pub.
+func (i *Identities) disconnect(pub string) error {
+	if i.srv == nil {
+		return nil
+	}
+	open, err := i.srv.Connz(&natsserver.ConnzOptions{Username: true, Limit: math.MaxInt32})
+	if err != nil {
+		return err
+	}
+	for _, c := range open.Conns {
+		if c.AuthorizedUser == pub {
+			_ = i.srv.DisconnectClientByID(c.Cid) // fails only when it is already gone
+		}
+	}
+	return nil
 }
 
 // Check implements the server's custom authentication: it admits a client that signed the server's

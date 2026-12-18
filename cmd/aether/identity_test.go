@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -139,6 +141,30 @@ func TestOperatorKeyFile(t *testing.T) {
 	waitExit(t, n.proc, n.log)
 	if _, err := os.Stat(key); !os.IsNotExist(err) {
 		t.Errorf("the operator's key outlived the node: %v", err)
+	}
+}
+
+// A node that does not come up takes the key and the endpoint with it too.
+func TestNothingIsLeftOfAFailedStart(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	n := &identifiedNode{t: t, dir: t.TempDir()}
+	body := fmt.Sprintf("app = \"ident\"\n[observability]\nmetrics_addr = %q\n[identity]\nenabled = true\n[[thrall]]\nname = \"a\"\ncmd = \"sleep 60\"\n", busy.Addr())
+	if err := os.WriteFile(filepath.Join(n.dir, "aether.toml"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := n.cli("up").CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(out), "start: ") {
+		t.Fatalf("aether up: %v\n%s", err, out)
+	}
+	for _, file := range []string{operatorKeyFile, endpointFile} {
+		if _, err := os.Stat(filepath.Join(n.dir, file)); !os.IsNotExist(err) {
+			t.Errorf("%s is left behind: %v", file, err)
+		}
 	}
 }
 

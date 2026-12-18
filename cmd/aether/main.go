@@ -87,6 +87,9 @@ func main() {
 // apart from a start-up error (1) and a usage error (2).
 const exitGaveUp = 3
 
+// exitStartFailed is the exit status of a node that did not come up, the same log.Fatal gives.
+const exitStartFailed = 1
+
 // up runs a node until it is told to stop and returns the process exit status: 0 after a shutdown
 // that was asked for, exitGaveUp when the lord ended the node itself. It returns rather than exits
 // so that the deferred cleanup (the bus, the endpoint file) runs on both ways out.
@@ -152,12 +155,15 @@ func up(argv []string) int {
 	writeEndpoint(ep)
 	defer os.Remove(endpointFile)
 
+	// From here on a failure returns instead of ending the process, so that the files above go with it.
 	root, err := lord.New(m, eth)
 	if err != nil {
-		log.Fatalf("lord: %v", err)
+		log.Printf("lord: %v", err)
+		return exitStartFailed
 	}
 	if err := root.Start(ctx); err != nil {
-		log.Fatalf("start: %v", err)
+		log.Printf("start: %v", err)
+		return exitStartFailed
 	}
 
 	select {
