@@ -226,6 +226,17 @@ class IdentityParityTest(unittest.TestCase):
             "inbox": aether._identity_inbox(name),
         }, g["received"])
 
+    def test_envelopes(self):
+        for c in self.cases["envelopes"]:
+            with self.subTest(c["data"]):
+                try:
+                    e, _ = aether._open_message(True, aether._call_from("demo", "counter", "runner", "get"), c["data"].encode())
+                except ValueError:
+                    self.assertFalse(c["ok"])
+                else:
+                    self.assertTrue(c["ok"])
+                    self.assertEqual([f for f, v in e.items() if v is None and f != "payload"], [])
+
     def test_parsed(self):
         for c in self.cases["parsed"]:
             with self.subTest(c["subject"]):

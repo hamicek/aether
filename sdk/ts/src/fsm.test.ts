@@ -101,6 +101,7 @@ test("unhandled event errors with no_transition and keeps state", async () => {
   expect(reply.status).toBe("error");
   expect(reply.error?.type).toBe("no_transition");
   expect(m.state()).toBe("locked");
+  expect((await callOp(m, "constructor")).error?.type).toBe("no_transition"); // which every object inherits
 });
 
 test("guard rejects the transition", async () => {

@@ -274,12 +274,46 @@ def _connect_kwargs(
 from nats.js.api import AckPolicy, ConsumerConfig, ConsumerInfo, DeliverPolicy, KeyValueConfig, StorageType
 
 
+class _Connection(nats.NATS):
+    """The nats-py client, except that a message it cannot read does not end it. The library reads the
+    headers, the subject and the reply of a message inside its reading loop, where an exception stops the
+    loop: the thrall would hear nothing more, its heartbeat going on all the same. Anyone who may send the
+    thrall a message could do that to it, and one stored in a durable mailbox would do it again after
+    every restart.
+
+    What is wrong is left out instead and the message goes on, as in Go: whoever reads the mailbox then
+    drops it, and acknowledges it if it was stored."""
+
+    async def _process_msg(self, sid: int, subject: bytes, reply: bytes, data: bytes, headers: bytes) -> None:
+        await super()._process_msg(sid, _as_utf8(subject), _as_utf8(reply), data, headers)
+
+    async def _process_headers(self, headers: Any) -> Optional[dict]:
+        try:
+            return await super()._process_headers(headers)
+        except (IndexError, ValueError) as ex:
+            await self._error_cb(ex)
+            return None
+
+    def _build_message(self, sid: int, subject: bytes, reply: bytes, data: bytes, headers: Optional[dict]) -> Any:
+        # A status is how the server says that a fetch found nothing. On a message out of a stream it is
+        # what the sender put there, and a fetch that took it for its own would never hand that message
+        # over: it would stay unacknowledged and, with enough of them, keep every other cast out.
+        if headers and reply.startswith(b"$JS.ACK."):
+            headers.pop("Status", None)
+        return super()._build_message(sid, subject, reply, data, headers)
+
+
+def _as_utf8(token: bytes) -> bytes:
+    return token if not token or token.isascii() else token.decode("utf-8", "replace").encode()
+
+
 async def _connect(url: str, name: str, error_cb: Optional[Callable[[Exception], Any]] = None) -> Any:
     """Connect the thrall that calls itself name, the way the lord's environment says."""
     own = _take_identity()
     if own is not None and own.name != name:
         raise RuntimeError(f'the thrall calls itself "{name}" but the lord gave it the identity of "{own.name}"')
-    nc = await nats.connect(url, **_connect_kwargs(
+    nc = _Connection()
+    await nc.connect(url, **_connect_kwargs(
         name, os.environ.get("AETHER_NATS_CA"), os.environ.get("AETHER_NATS_NKEY_SEED"), error_cb, own))
     if own is not None:
         _owners[nc] = own
@@ -647,6 +681,40 @@ class _ForeignMessage(ValueError):
     """A message that does not stand by its subject."""
 
 
+_STRING_FIELDS = ("id", "trace", "idem", "kind", "from", "to", "op", "status")
+_INTEGER_FIELDS = ("v", "ts", "deadline")
+
+
+def _no_constant(name: str) -> None:
+    raise ValueError(f"{name} is no JSON")
+
+
+def _decode_strictly(data: bytes) -> dict:
+    """An envelope as Go reads it: UTF-8 without a byte order mark, no NaN, and the fields of the types
+    Go decodes them as, those that are null left out. A handler gets the trace and the id as they came and
+    passes the trace and the payload on, so what is wrong would not end here: the next thrall would
+    refuse the whole message."""
+    e = json.loads(data.decode("utf-8", "replace"), parse_constant=_no_constant)
+    if not isinstance(e, dict):
+        raise ValueError("not an object")
+    for field in (*_STRING_FIELDS, *_INTEGER_FIELDS, "error"):
+        if field in e and e[field] is None:
+            del e[field]
+    for field in _STRING_FIELDS:
+        if not isinstance(e.get(field, ""), str):
+            raise ValueError(f"{field} is not a string")
+    for field in _INTEGER_FIELDS:
+        value = e.get(field, 0)
+        if not isinstance(value, int) or isinstance(value, bool) or not -2 ** 63 <= value < 2 ** 63:
+            raise ValueError(f"{field} is not an integer")
+    error = e.get("error", {})
+    if not isinstance(error, dict) \
+            or not all(isinstance(error.get(field), (str, type(None))) for field in ("type", "code", "message")) \
+            or not isinstance(error.get("retryable"), (bool, type(None))):
+        raise ValueError("error is not an error")
+    return e
+
+
 def _open_message(identified: bool, subject: str, data: bytes) -> tuple[dict, Identity]:
     """Read the envelope of a message that came on subject, and who sent it. Raises ValueError for a
     message no handler may see: one that is not an envelope, and with identities on one that does not
@@ -655,7 +723,7 @@ def _open_message(identified: bool, subject: str, data: bytes) -> tuple[dict, Id
     through it, and an answer of the server's that someone had delivered here could pass for a message of
     theirs."""
     try:
-        e = _decode(data)
+        e = _decode_strictly(data) if identified else _decode(data)
     except RecursionError as ex:  # nested too deep to be read; not a ValueError, but no envelope either
         raise ValueError("nested too deep") from ex
     if not isinstance(e, dict):
@@ -663,9 +731,7 @@ def _open_message(identified: bool, subject: str, data: bytes) -> tuple[dict, Id
     if not identified:
         return e, UNKNOWN_CALLER
     sent = _parse_from(subject)
-    op = e.get("op")
-    op = "" if op is None else op
-    if sent is None or e.get("kind") != sent.verb or not isinstance(op, str) or _op_token(op) != sent.op:
+    if sent is None or e.get("kind") != sent.verb or _op_token(e.get("op", "")) != sent.op:
         raise _ForeignMessage("the envelope is not what its subject says")
     return e, _identity_of(sent.caller)
 

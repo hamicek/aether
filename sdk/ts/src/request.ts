@@ -15,6 +15,7 @@ const NO_RESPONDERS = 503; // the status the server answers with when nobody is 
 export async function request(nc: NatsConnection, subject: string, data: Uint8Array, timeoutMs: number): Promise<Msg> {
   const own = ownerOf(nc);
   if (!own) return nc.request(subject, data, { timeout: timeoutMs });
+  if (timeoutMs < 1) throw new NatsError("timeout must be greater than 0", ErrorCode.InvalidOption); // as nc.request
   const msg = await repliesOf(nc, own.name).ask(subject, data, timeoutMs);
   if (msg.data.length === 0 && msg.headers?.code === NO_RESPONDERS) throw new NatsError(ErrorCode.NoResponders, ErrorCode.NoResponders);
   return msg;

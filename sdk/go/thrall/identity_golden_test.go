@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"flag"
+	"io"
+	"log/slog"
 	"os"
 	"testing"
 
@@ -31,6 +33,14 @@ type identityGolden struct {
 	BadRules    []string       `json:"bad_rules"`
 	Identities  []identityCase `json:"identities"`
 	Environment []string       `json:"environment"`
+	Envelopes   []envelopeCase `json:"envelopes"`
+}
+
+// envelopeCase is what may arrive as a call of the operation "get", and whether a thrall takes it. Null
+// fields are left out of what a handler sees.
+type envelopeCase struct {
+	Data string `json:"data"`
+	OK   bool   `json:"ok"`
 }
 
 type opTokenCase struct {
@@ -139,6 +149,29 @@ func identityGoldenCases(t *testing.T) identityGolden {
 		}
 		c.Allowed = identity.Covered(rules, identity.Rule{Target: c.Target, Op: c.Op})
 		g.Rules = append(g.Rules, c)
+	}
+	for _, rest := range []string{``,
+		`,"v":1`, `,"v":-1`, `,"v":null`, `,"v":"1"`, `,"v":1.5`, `,"v":true`, `,"v":[1]`, `,"v":1e400`,
+		`,"id":"x"`, `,"id":null`, `,"id":1`, `,"id":{"a":1}`, `,"trace":"t"`, `,"trace":["a"]`, `,"trace":false`,
+		`,"idem":""`, `,"idem":0`, `,"idem":{}`, `,"from":[]`, `,"from":null`, `,"to":7`, `,"status":{}`, `,"status":"odd"`,
+		`,"ts":1700000000000`, `,"ts":"now"`, `,"ts":false`, `,"deadline":0`, `,"deadline":9007199254740993`, `,"deadline":null`,
+		`,"deadline":{"toString":1}`, `,"deadline":"5"`, `,"deadline":0.5`, `,"deadline":[]`,
+		`,"error":null`, `,"error":{}`, `,"error":{"type":"a","code":null,"message":"m","retryable":true}`, `,"error":"e"`, `,"error":0`,
+		`,"error":[]`, `,"error":{"type":0}`, `,"error":{"message":[]}`, `,"error":{"retryable":0}`,
+		`,"payload":null`, `,"payload":[{"a":"\ud800"}]`, `,"payload":NaN`, `,"payload":[-Infinity]`, `,"payload":'a'`, `,"unknown":[1]`,
+	} {
+		g.Envelopes = append(g.Envelopes, envelopeCase{Data: `{"kind":"call","op":"get"` + rest + `}`})
+	}
+	for _, data := range []string{``, ` `, `null`, `5`, `"get"`, `[]`, `{}`, `{"kind":"call"}`, `{"kind":"call","op":null}`, `{"kind":"call","op":"set"}`,
+		`{"kind":"cast","op":"get"}`, `{"kind":null,"op":"get"}`, `{"kind":"call","op":["get"]}`, `{"kind":["call"],"op":"get"}`,
+		"\ufeff" + `{"kind":"call","op":"get"}`, ` {"kind":"call","op":"get"}` + "\n", `{"kind":"call","op":"get"}}`, `{"kind":"call","op":"get",}`,
+	} {
+		g.Envelopes = append(g.Envelopes, envelopeCase{Data: data})
+	}
+	mb := &mailbox{identified: true, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	for i, c := range g.Envelopes {
+		l := &letter{mb: mb, subject: wire.CallFrom(app, name, "runner", "get"), data: []byte(c.Data)}
+		_, g.Envelopes[i].OK = l.open()
 	}
 	for _, s := range g.BadRules {
 		if _, err := identity.ParseRule(s); err == nil {

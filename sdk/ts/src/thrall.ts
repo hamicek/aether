@@ -404,7 +404,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       const callCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id, deadline: e.deadline, caller: slot.caller });
       log.debug("handling call", { op: e.op, trace: callCtx.trace });
       try {
-        const handler = def.handleCall?.[e.op ?? ""];
+        const handler = handlerOf(def.handleCall, e.op ?? "");
         if (!handler) {
           send(errReply(e, ErrorType.unknownOp, `unknown call op: ${e.op}`));
           return;
@@ -451,7 +451,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       const served = calls.submit(e, slot, send, async () => {
         const reqCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id, deadline: e.deadline, caller: slot.caller });
         log.debug("handling call", { op: e.op, trace: reqCtx.trace });
-        const handler = def.handleCall?.[e.op ?? ""];
+        const handler = handlerOf(def.handleCall, e.op ?? "");
         if (!handler) {
           send(errReply(e, ErrorType.unknownOp, `unknown call op: ${e.op}`));
           return;
@@ -481,7 +481,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
       const castCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id, caller: slot.caller }); // no deadline: nobody waits for a cast
       log.debug("handling cast", { op: e.op, trace: castCtx.trace });
       try {
-        const handler = def.handleCast?.[e.op ?? ""];
+        const handler = handlerOf(def.handleCast, e.op ?? "");
         if (!handler) return;
         const dkey = dedup ? scopeKey(slot.caller ?? unknownCaller, dedupKey(e)) : ""; // empty (no idem and no id) -> not deduped
         if (dkey) {
@@ -581,6 +581,14 @@ export function subscribeVerb(
     }
   })();
   return sub;
+}
+
+// handlerOf looks up what a thrall has for an operation. The name comes from whoever sent the message,
+// and "constructor" or "toString" would find what every object inherits: Object(payload) as a handler
+// answers with the payload and makes it the thrall's state.
+export function handlerOf<H>(handlers: Record<string, H> | undefined, op: string): H | undefined {
+  if (!handlers || (op in Object.prototype && !Object.hasOwn(handlers, op))) return undefined;
+  return handlers[op];
 }
 
 // DeadlineGate stands in front of a thrall's call handlers and turns away calls whose caller has

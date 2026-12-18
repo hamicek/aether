@@ -13,6 +13,7 @@ import { Mailbox, mailboxReceiver } from "./mailbox";
 import { rebuild } from "./rebuild";
 import { request } from "./request";
 import { subjects } from "./subjects";
+import { handlerOf } from "./thrall";
 
 // Tests of identities as one thrall sees them, mirroring the Go SDK's identity_test.go and
 // internal/identity. The server here lets everybody do everything, so what is refused is refused by the
@@ -252,6 +253,7 @@ test("a request fails as nc.request does: nobody there, nobody answers, the conn
   if (!hasServer) return;
   const conn = await as("unlucky", { calls: ["*"] });
   await heard("silence");
+  await expect(request(conn, "silence", json(0), 0)).rejects.toMatchObject({ code: ErrorCode.InvalidOption });
   await expect(request(conn, "nowhere", json(0), 5000)).rejects.toMatchObject({ code: ErrorCode.NoResponders });
   await expect(request(conn, "silence", json(0), 100)).rejects.toMatchObject({ code: ErrorCode.Timeout });
 
@@ -277,6 +279,26 @@ test("a message stands by its subject", () => {
   expect(() => openMessage(true, parseFrom("aether.app.me.call"), json(good))).toThrow();
   // with identities off nothing is checked and nobody is known
   expect(openMessage(false, undefined, json({ ...good, op: "drop" })).caller).toBe(unknownCaller);
+});
+
+test("with identities off a deadline that is not a number is none", () => {
+  const open = (data: unknown) => openMessage(false, undefined, json(data)).e;
+  for (const deadline of [{ toString: 1 }, "5", [], null, true]) expect(open({ kind: "call", deadline }).deadline).toBeUndefined();
+  expect(open({ kind: "call", deadline: 5 }).deadline).toBe(5);
+  for (const e of [null, 5, []]) expect(() => open(e)).toThrow("not an object");
+});
+
+test("an operation finds only what the thrall has for it", () => {
+  const own = { find: 1, toString: 2 };
+  expect([handlerOf(own, "find"), handlerOf(own, "toString")]).toEqual([1, 2]);
+  for (const op of ["constructor", "__proto__", "valueOf", "", "nope"]) expect([op, handlerOf(own, op)]).toEqual([op, undefined]);
+  expect(handlerOf(undefined, "find")).toBeUndefined();
+  class Handlers {
+    find() {}
+  }
+  const made = new Handlers() as unknown as Record<string, () => void>; // a definition may be an instance of a class
+  expect(handlerOf(made, "find")).toBe(made.find!);
+  expect(handlerOf(made, "constructor")).toBeUndefined();
 });
 
 test("a message may want its reply only in an inbox of its sender", () => {
@@ -454,8 +476,10 @@ test("an idempotency key belongs to its caller", async () => {
 test("without identities nobody is known and the subjects stay as they were", async () => {
   if (!hasServer) return;
   const w = await Witness.start("GenServer", "plain", { identity: false });
+  const messages = await heard(`aether.${app}.plain.>`);
   await new Client(nc, app).call("plain", "work");
   await until("the call", () => w.seen.length === 1);
+  expect(messages.map((m) => m.subject)).toEqual([subjects.call(app, "plain")]);
   expect(w.seen[0]).toMatchObject({ caller: "unknown", runner: false });
 });
 

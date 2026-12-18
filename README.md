@@ -1499,15 +1499,20 @@ What this does not give you:
   does not check where such an answer is sent. A thrall with one of them could have a message delivered
   under the name of another. The lord logs which thralls are trusted at start; give these rights only to
   code you would trust with every name in the app.
+- **A Go durable thrall can be blocked by whoever may cast to it.** A stored message with a `Status` header
+  and no data passes in the NATS library for a word of the server's, is never acknowledged and keeps coming
+  back; with 512 of them nothing else is delivered. TypeScript and Python thralls are not affected.
 - **A confirmed cast can be blocked on purpose.** A mailbox drops a second message with the same id, and
   a thrall that may cast to it can send one with the id another sender is about to use. Keys nobody can
-  guess prevent that.
+  guess prevent that. The same goes for an event appended under the id of the message it came from
+  (`ctx.MsgID`): the sender chooses that id.
 - **Keys travel in the environment.** A process of the same OS user can read another's environment, so
   thralls that must not trust each other need an OS user each, which a
   [launcher](#starting-a-thrall-without-a-shell) can give them. The SDK removes the key from its own
   environment, so programs a thrall starts do not inherit it. **On Bun start programs with
   `env: process.env`**: without it `Bun.spawn` hands down the environment the thrall itself was started
-  with, the key included, and so do `spawnSync` and `execSync` in its older versions.
+  with, the key included, and so do `spawnSync` and `execSync` in its older versions. A web `Worker`
+  also starts with that environment unless it is given one: `new Worker(url, { env: { ...process.env } })`.
 - **No streams for a browser.** A thrall may subscribe to its own subjects only, so an `SSEStream` on a
   bus with identities delivers nothing.
 - **Not in C#, and only on the local bus.** The server refuses a C# thrall on a bus with identities.

@@ -104,7 +104,7 @@ class OpenMessageTest(unittest.TestCase):
         _, caller = aether._open_message(False, self.SUBJECT, message(op="drop"))
         self.assertIs(caller, aether.UNKNOWN_CALLER)
 
-    def test_an_operation_that_is_not_text_does_not_stop_the_reader(self):
+    def test_half_of_a_surrogate_pair_is_read_as_in_go(self):
         # JSON can carry half of a surrogate pair; Go and TS read it as U+FFFD.
         half = b'{"kind":"call","op":"\\ud800"}'
         _, caller = aether._open_message(True, "aether.app.me.call.runner.=EF=BF=BD", half)
@@ -381,6 +381,25 @@ class OnABusTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set(asked)), 50)
         for inbox in asked:
             self.assertRegex(inbox, re.compile(r"^_INBOX\.id\.asker\.[0-9a-f]{32}\.[0-9a-f]{32}$"))
+
+    async def test_a_message_the_library_cannot_read_does_not_end_the_connection(self):
+        nc = await self.as_("listener")
+        got = []
+
+        async def receive(msg):
+            got.append((msg.data, msg.headers))
+
+        await nc.subscribe("odd", cb=receive)
+        await nc.flush()
+        reader, writer = await asyncio.open_connection(*self.url.removeprefix("nats://").split(":"))
+        writer.write(b'CONNECT {"verbose":false,"headers":true}\r\n')
+        for headers in (b"N", b"NATS/1.0", b"\x00\xff\xfe", b"NATS/1.0 \xff\xff\xff\r\n\r\n"):
+            writer.write(b"HPUB odd %d %d\r\n%s1\r\n" % (len(headers), len(headers) + 1, headers))
+        writer.write(b"PUB odd \xff\xfe 1\r\n2\r\nHPUB odd 18 19\r\nNATS/1.0\r\na: b\r\n\r\n3\r\n")
+        await writer.drain()
+        await until("the messages", lambda: len(got) == 6)
+        self.assertEqual(got, [(b"1", None)] * 4 + [(b"2", None), (b"3", {"a": "b"})])
+        writer.close()
 
     async def test_only_the_first_reply_counts(self):
         nc = await self.as_("twice", calls=["*"])

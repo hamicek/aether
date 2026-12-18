@@ -208,6 +208,17 @@ test("identities match the contract", () => {
   for (const c of g.inboxes) expect([c.subject, identity.isInboxOf(c.caller, c.subject)]).toEqual([c.subject, c.own]);
   expect(identity.isInboxOf("", "_INBOX.id..x")).toBe(false);
   for (const c of g.rules) expect([c, identity.covered(c.calls.map(identity.parseRule), c.target, c.op)]).toEqual([c, c.allowed]);
+  const get = identity.parseFrom(identity.identified.call(app, name, "runner", "get"));
+  const nulls = (e: object) => Object.entries(e).filter(([field, value]) => value === null && field !== "payload");
+  for (const c of g.envelopes) {
+    let ok = true;
+    try {
+      expect(nulls(identity.openMessage(true, get, new TextEncoder().encode(c.data)).e)).toEqual([]);
+    } catch {
+      ok = false;
+    }
+    expect([c.data, ok]).toEqual([c.data, c.ok]);
+  }
   for (const bad of g.bad_rules) expect(() => identity.parseRule(bad)).toThrow("calls:");
   for (const c of g.identities) {
     const who = identity.identityOf(c.caller);

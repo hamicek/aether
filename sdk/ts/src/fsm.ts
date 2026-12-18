@@ -17,14 +17,15 @@ import { startFencingIfSingleton, startLordLivenessFencing } from "./fencing";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
 import { readDurableCasts } from "./durable";
 import {
-  subscribeVerb,
-  startHeartbeat,
-  okReply,
-  errReply,
   asRefuse,
-  refusedReply,
-  DeadlineGate,
   type Ctx,
+  DeadlineGate,
+  errReply,
+  handlerOf,
+  okReply,
+  refusedReply,
+  startHeartbeat,
+  subscribeVerb,
 } from "./thrall";
 
 // FSM_STATE_OP is a reserved call op the machine answers itself with the current state, so it
@@ -172,7 +173,7 @@ export function createMachine<D>(
       return;
     }
 
-    const r = def.states[current]?.on[ev.op];
+    const r = handlerOf(def.states[current]?.on, ev.op);
     if (!r) {
       unhandled(ev, req, respond, "no_transition", `no transition for op ${ev.op} in state ${current}`);
       return;

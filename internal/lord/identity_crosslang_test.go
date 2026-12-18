@@ -44,6 +44,8 @@ func TestCrossLanguageIdentity(t *testing.T) {
 				"StateOfADurableThrallIsItsOwn": TestIdentityDurableState,
 				"PoisonCastIsGivenUp":           TestIdentityPoisonCast,
 				"SingletonKeepsItsLock":         TestIdentitySingleton,
+				"MalformedMessages":             TestIdentityMalformedMessages,
+				"UnknownOperation":              TestIdentityUnknownOperation,
 			} {
 				t.Run(name, test)
 			}

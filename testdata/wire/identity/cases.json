@@ -450,5 +450,275 @@
   "environment": [
     "AETHER_NATS_NKEY",
     "AETHER_RIGHTS"
+  ],
+  "envelopes": [
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\"}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":1}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":-1}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":\"1\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":1.5}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":true}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":[1]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":1e400}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"id\":\"x\"}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"id\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"id\":1}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"id\":{\"a\":1}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"trace\":\"t\"}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"trace\":[\"a\"]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"trace\":false}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"idem\":\"\"}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"idem\":0}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"idem\":{}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"from\":[]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"from\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"to\":7}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"status\":{}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"status\":\"odd\"}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"ts\":1700000000000}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"ts\":\"now\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"ts\":false}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":0}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":9007199254740993}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":{\"toString\":1}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":\"5\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":0.5}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":[]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":{}}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":{\"type\":\"a\",\"code\":null,\"message\":\"m\",\"retryable\":true}}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":\"e\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":0}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":[]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":{\"type\":0}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":{\"message\":[]}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":{\"retryable\":0}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"payload\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"payload\":[{\"a\":\"\\ud800\"}]}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"payload\":NaN}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"payload\":[-Infinity]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"payload\":'a'}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"unknown\":[1]}",
+      "ok": true
+    },
+    {
+      "data": "",
+      "ok": false
+    },
+    {
+      "data": " ",
+      "ok": false
+    },
+    {
+      "data": "null",
+      "ok": false
+    },
+    {
+      "data": "5",
+      "ok": false
+    },
+    {
+      "data": "\"get\"",
+      "ok": false
+    },
+    {
+      "data": "[]",
+      "ok": false
+    },
+    {
+      "data": "{}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":null}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"set\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"cast\",\"op\":\"get\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":null,\"op\":\"get\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":[\"get\"]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":[\"call\"],\"op\":\"get\"}",
+      "ok": false
+    },
+    {
+      "data": "﻿{\"kind\":\"call\",\"op\":\"get\"}",
+      "ok": false
+    },
+    {
+      "data": " {\"kind\":\"call\",\"op\":\"get\"}\n",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\"}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",}",
+      "ok": false
+    }
   ]
 }

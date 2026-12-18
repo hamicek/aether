@@ -192,7 +192,8 @@ export class OwnIdentity {
 // the key out of env, so programs the thrall starts with env: process.env do not inherit it. They have to
 // be started that way: without the option Bun hands down the environment the process started with, the
 // key included - always in Bun.spawn and Bun.spawnSync, and in older versions (seen in 1.3.10) in
-// spawnSync and execSync of child_process as well. Nothing done to process.env changes that.
+// spawnSync and execSync of child_process as well. Nothing done to process.env changes that. A web Worker
+// gets the environment the process started with too.
 export function takeIdentity(env: Record<string, string | undefined> = process.env): OwnIdentity | undefined {
   const seed = env[ENV_NKEY];
   if (!seed) return undefined;
@@ -280,19 +281,50 @@ export class ForeignMessageError extends Error {
   }
 }
 
+const STRING_FIELDS = ["id", "trace", "idem", "kind", "from", "to", "op", "status"];
+const INTEGER_FIELDS = ["v", "ts", "deadline"];
+const ERROR_FIELDS = ["type", "code", "message"];
+
+// checkFields throws unless the fields of an envelope have the types Go decodes them as, and drops those
+// that are null, which Go reads as absent. A handler gets the trace and the id as they came and passes the
+// trace on, so a wrong type would not end here: the next thrall would refuse the whole message.
+function checkFields(e: Record<string, unknown>): void {
+  for (const field of STRING_FIELDS) {
+    if (e[field] === null) delete e[field];
+    else if (e[field] !== undefined && typeof e[field] !== "string") throw new Error(`${field} is not a string`);
+  }
+  for (const field of INTEGER_FIELDS) {
+    if (e[field] === null) delete e[field];
+    else if (e[field] !== undefined && !(Number.isInteger(e[field]) && Math.abs(e[field] as number) <= 2 ** 63)) {
+      throw new Error(`${field} is not an integer`);
+    }
+  }
+  if (e.error === null) delete e.error;
+  if (e.error === undefined) return;
+  const error = e.error as Record<string, unknown>;
+  if (typeof error !== "object" || Array.isArray(error)) throw new Error("error is not an object");
+  if (ERROR_FIELDS.some((field) => typeof (error[field] ?? "") !== "string") || typeof (error.retryable ?? false) !== "boolean") {
+    throw new Error("error is not an error");
+  }
+}
+
 // openMessage reads the envelope of a message; from is what its subject says about it (parseFrom), which
-// only counts with identities on. It throws for a message no handler may see: one that is not an envelope, and with identities on one that does not stand by its subject.
+// only counts with identities on. It throws for a message no handler may see: one that is not an
+// envelope, and with identities on one that does not stand by its subject.
 // The subject is what the server checked, so the kind and the operation of the envelope must be the ones
 // it names; otherwise a thrall allowed one operation could run another through it, and an answer of the
 // server's that someone had delivered here could pass for a message of theirs.
 export function openMessage(identitiesOn: boolean, from: Addressed | undefined, data: Uint8Array): Opened {
   const e = decode(data);
-  if (!identitiesOn) return { e, caller: unknownCaller };
-  const { kind, op: given } = (e ?? {}) as { kind?: unknown; op?: unknown };
-  const op = given ?? "";
-  if (!from || kind !== from.verb || typeof op !== "string" || opToken(op) !== from.op) {
-    throw new ForeignMessageError();
+  if (typeof e !== "object" || e === null || Array.isArray(e)) throw new Error("not an object");
+  if (!identitiesOn) {
+    // A deadline that is not a number is none. Compared as it is, an object could throw.
+    if (e.deadline !== undefined && typeof e.deadline !== "number") delete e.deadline;
+    return { e, caller: unknownCaller };
   }
+  if (data[0] === 0xef) throw new Error("a byte order mark"); // which decode skips and Go does not take
+  checkFields(e as unknown as Record<string, unknown>);
+  if (!from || e.kind !== from.verb || opToken(e.op ?? "") !== from.op) throw new ForeignMessageError();
   return { e, caller: identityOf(from.caller) };
 }
 
