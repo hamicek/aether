@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ import time
 import traceback
 import weakref
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 
@@ -1902,9 +1903,15 @@ class Client:
 
 @dataclass
 class Ctx:
-    # trace and msg_id describe the message being handled, so a Ctx is only valid for the handler
-    # invocation it was passed to: do not keep it for later. A serialized thrall reuses one Ctx
-    # for every message; a concurrent web thrall (def_web(serve=...)) hands each request its own.
+    # The Ctx passed to init is the thrall's own and may be kept for its whole life, e.g. for a task
+    # that init starts: it belongs to no message, so a call or cast through it mints a fresh trace and
+    # a wait for a target (wait_for_target) lasts as long as it was asked to. Set its fields (say, a
+    # log with more fields) only within init: what init leaves in them is what every handler gets.
+    #
+    # A handler gets a Ctx of its own for the one message it handles, and no later message changes
+    # it. Work that the handler leaves running may keep it to carry on the message's trace, but a wait
+    # for a target through it still ends at that message's deadline. Work that does not belong to the
+    # message uses the Ctx from init, or a Client.
     #
     # WE DO NOT HIDE NATS BEHIND THE THRALL - full access to JetStream, KV, its own subjects.
     nats: Any
@@ -1913,11 +1920,11 @@ class Ctx:
     # Structured logger pre-tagged with app and name, configured from the logging env the
     # lord injected - handlers should log through it.
     log: Any = None
-    # trace is the correlation id of the message currently being handled; ctx.call/ctx.cast
-    # propagate it to downstream messages so one operation can be followed across processes.
+    # trace is the correlation id of the message being handled, empty on the Ctx from init;
+    # ctx.call/ctx.cast propagate it to downstream messages so one operation can be followed across processes.
     trace: str = ""
-    # msg_id is the id of the message currently being handled (the envelope's id). Unlike trace
-    # (which spans a whole operation), it is unique per message, so a handler can pass it as
+    # msg_id is the id of the message being handled (the envelope's id), empty on the Ctx from init.
+    # Unlike trace (which spans a whole operation), it is unique per message, so a handler can pass it as
     # append's dedup_key to make a redelivered command idempotent - see the command-key pattern.
     msg_id: str = ""
     # singleton_epoch is this thrall's fencing epoch when it is a singleton (0 otherwise), constant
@@ -1926,14 +1933,25 @@ class Ctx:
     # have the resource reject a lower one - the write-side fencing token pattern (DESIGN §14).
     singleton_epoch: int = 0
     # _deadline is the instant (Unix ms) the sender of the message being handled stops waiting for
-    # it: the deadline of a call, None for anything else (a cast, a timer, an event). The SDK sets
-    # it before each handler runs, so it never outlives its message. It bounds how long ctx.call
-    # may wait for a target to come up (wait_for_target). Mirrors the Go SDK's unexported field.
+    # it: the deadline of a call, None for anything else (a cast, a timer, an event, the Ctx from
+    # init). It bounds how long ctx.call may wait for a target to come up (wait_for_target). Mirrors
+    # the Go SDK's unexported field.
     _deadline: Optional[float] = field(default=None, repr=False)
+
+    def _for_message(self, trace: Optional[str], msg_id: Optional[str] = None,
+                     deadline: Optional[float] = None) -> "Ctx":
+        """The Ctx for the handler of one message: a copy carrying the message's trace (a fresh one
+        when it has none), its id and its deadline. The copy is what keeps messages apart from each
+        other and from the Ctx that init may have kept. It takes along attributes init added."""
+        ctx = copy.copy(self)
+        ctx.trace = _or_new_trace(trace or "")
+        ctx.msg_id = msg_id or ""
+        ctx._deadline = deadline
+        return ctx
 
     def _client(self) -> Client:
         """This thrall's view of the ether: its connection and app, carrying the trace of the
-        message currently being handled. Built per send because the trace changes per message."""
+        message the Ctx belongs to (none, on the Ctx from init)."""
         return Client(self.nats, self.app, self.trace)
 
     async def call(self, target: str, op: str, payload: Any = None, timeout: float = 5.0,
@@ -2166,10 +2184,8 @@ async def start(defn: ThrallDef) -> None:
                     return
                 mailbox.started()
                 ran = True
-                ctx.trace = _or_new_trace(e.get("trace") or "")
-                ctx.msg_id = e.get("id") or ""
-                ctx._deadline = _call_deadline(e)
-                ctx.log.debug("handling call", op=e.get("op"), trace=ctx.trace)
+                msg_ctx = ctx._for_message(e.get("trace"), e.get("id"), _call_deadline(e))
+                ctx.log.debug("handling call", op=e.get("op"), trace=msg_ctx.trace)
                 handler = defn.handle_call.get(e.get("op"))
                 if handler is None:
                     await respond(msg, e, _err_reply(e, ERR_UNKNOWN_OP, f"unknown call op: {e.get('op')}"))
@@ -2184,9 +2200,9 @@ async def start(defn: ThrallDef) -> None:
                 # Only the handler is guarded: a reply that cannot be sent is not the handler
                 # failing, and must not be answered (or counted) as if it were.
                 try:
-                    reply, next_state = await _maybe(handler(e.get("payload"), state, ctx))
+                    reply, next_state = await _maybe(handler(e.get("payload"), state, msg_ctx))
                 except Exception as ex:  # noqa: BLE001
-                    await answer_failed_call(msg, e, ctx.trace, ex)
+                    await answer_failed_call(msg, e, msg_ctx.trace, ex)
                     return
                 state = next_state
                 if dkey:
@@ -2200,16 +2216,14 @@ async def start(defn: ThrallDef) -> None:
 
     # A concurrent web thrall hands its admitted calls from the mailbox to a pool, which runs up to
     # concurrency handlers at once over the state init returned. That state is captured here and
-    # never reassigned, so the handlers share it; each gets its own Ctx, since trace and msg_id
-    # differ per request. Idempotency dedup belongs to the serialized mailbox and is not consulted
-    # here (def_web never asks for it).
+    # never reassigned, so the handlers share it. Idempotency dedup belongs to the serialized mailbox
+    # and is not consulted here (def_web never asks for it).
     pool = _CallPool(concurrency, gate, mailbox, ctx.log) if concurrency > 1 else None
     shared = state
 
     def pooled_call(e: dict, msg, letter: _Letter) -> None:
         async def handle() -> None:
-            req_ctx = replace(ctx, trace=_or_new_trace(e.get("trace") or ""), msg_id=e.get("id") or "",
-                              _deadline=_call_deadline(e))
+            req_ctx = ctx._for_message(e.get("trace"), e.get("id"), _call_deadline(e))
             ctx.log.debug("handling call", op=e.get("op"), trace=req_ctx.trace)
             handler = defn.handle_call.get(e.get("op"))
             if handler is None:
@@ -2245,10 +2259,8 @@ async def start(defn: ThrallDef) -> None:
             async with lock:
                 mailbox.started()
                 ran = True
-                ctx.trace = _or_new_trace(e.get("trace") or "")
-                ctx.msg_id = e.get("id") or ""
-                ctx._deadline = None  # nobody waits for a cast
-                ctx.log.debug("handling cast", op=e.get("op"), trace=ctx.trace)
+                msg_ctx = ctx._for_message(e.get("trace"), e.get("id"))  # no deadline: nobody waits for a cast
+                ctx.log.debug("handling cast", op=e.get("op"), trace=msg_ctx.trace)
                 handler = defn.handle_cast.get(e.get("op"))
                 if handler is not None:
                     dkey = _dedup_key(e) if dedup is not None else ""  # empty -> not deduped
@@ -2257,7 +2269,7 @@ async def start(defn: ThrallDef) -> None:
                         if seen:
                             return  # already processed; a durable cast is acked by the consume loop
                     try:
-                        state = await _maybe(handler(e.get("payload"), state, ctx))
+                        state = await _maybe(handler(e.get("payload"), state, msg_ctx))
                         if dkey:
                             dedup.put(dkey, None)  # mark processed only after success
                     except Escalate as esc:
@@ -2736,11 +2748,14 @@ class _Machine:
                 self.mailbox.release(letter)
 
     async def _dispatch(self, ev: Event, req, respond) -> None:
-        self.ctx.trace = _or_new_trace("" if ev.kind == "timeout" else ((req or {}).get("trace") or ""))
-        self.ctx.msg_id = (req or {}).get("id") or ""
-        # Only a call has a caller waiting for it; a cast and a timeout event have none.
-        self.ctx._deadline = _call_deadline(req) if ev.kind == "call" and req is not None else None
-        self.log.debug("fsm event", state=self.cur, op=ev.op, kind=ev.kind, trace=self.ctx.trace)
+        envelope = req or {}
+        ctx = self.ctx._for_message(
+            None if ev.kind == "timeout" else envelope.get("trace"),
+            envelope.get("id"),
+            # Only a call has a caller waiting for it; a cast and a timeout event have none.
+            _call_deadline(envelope) if ev.kind == "call" else None,
+        )
+        self.log.debug("fsm event", state=self.cur, op=ev.op, kind=ev.kind, trace=ctx.trace)
 
         if ev.kind == "call" and ev.op == _FSM_STATE_OP:
             if respond is not None and req is not None:
@@ -2757,7 +2772,7 @@ class _Machine:
             return
 
         try:
-            out = await _maybe(r.fn(ev, self.data, self.ctx))
+            out = await _maybe(r.fn(ev, self.data, ctx))
         except Refuse as refusal:
             # The reaction declined the event by a domain rule: no transition, no data change, and
             # (unlike a failure) nothing to report as an error.
@@ -3011,14 +3026,15 @@ class _EventBus:
                 self.mailbox.release(letter)
 
     async def _dispatch(self, ev: Event, trace: str) -> None:
-        self.ctx.trace = _or_new_trace(trace or "")
-        self.ctx._deadline = None  # an event is a cast: nobody waits for it
-        self.log.debug("event", op=ev.op, handlers=len(self.defn.handlers), trace=self.ctx.trace)
+        # One Ctx per event, shared by its handlers. An event is a notification, not a command, so it
+        # carries no message id, and it is a cast, so nobody waits for it.
+        ctx = self.ctx._for_message(trace)
+        self.log.debug("event", op=ev.op, handlers=len(self.defn.handlers), trace=ctx.trace)
         for hname, h in self.defn.handlers.items():
             try:
                 # On success the handler's state advances; a raise leaves it unchanged and is
                 # isolated so the remaining handlers still process the event.
-                self.states[hname] = await _maybe(h.handle_event(ev, self.states.get(hname), self.ctx))
+                self.states[hname] = await _maybe(h.handle_event(ev, self.states.get(hname), ctx))
             except Exception as ex:  # noqa: BLE001
                 self.log.error("event handler failed", handler=hname, op=ev.op, err=str(ex))
 
