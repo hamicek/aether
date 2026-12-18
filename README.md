@@ -921,7 +921,8 @@ stored bytes (a hash chain over its log), add the reject-duplicate option (`Reje
 `{ rejectDuplicate: true }` / `reject_duplicate=True` in Go / TS / Python) and a duplicate becomes
 an error (`ErrDuplicate` / `DuplicateAppendError` / `DuplicateAppend`) instead of a silent success.
 `Rebuild` is complete or it fails: deleted messages are skipped, even a deleted tail or a log
-purged while it replays, but a replay that stalls before the end fails with
+purged while it replays, but a replay that stalls before the end, or that lost events on the way
+because its connection broke, fails with
 `ErrReplayIncomplete` / `ReplayIncompleteError` / `ReplayIncomplete` rather than returning
 partial state. With a persistent JetStream (`store_dir` or
 external), the rebuilt state survives stopping and starting `aether up`. Mirrored in all three

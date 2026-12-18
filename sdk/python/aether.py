@@ -1968,8 +1968,7 @@ class _DurableConsumer:
     and are drained on its return. At-least-once -> on_cast must be idempotent.
 
     It fetches only as many casts as the mailbox has room for (_Mailbox.vacancy): by count, and by
-    bytes at the size of the largest cast of its previous batch, since nats-py's fetch takes no byte
-    limit; the first batch, of casts of a size not known yet, is bounded by count alone. With no
+    bytes at the size of the largest cast of its previous batch; the first batch, of casts of a size not known yet, is bounded by count alone. With no
     room it waits for the next release. Every cast of a batch is entered into the mailbox the moment
     it is fetched, so the whole batch counts towards the depth and the bytes; it is never refused,
     the consumer already has it. on_cast(envelope, letter, ack_sync) handles one cast and ends its

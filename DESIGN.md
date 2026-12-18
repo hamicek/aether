@@ -1026,7 +1026,9 @@ reimplement it. Auth splits into three layers with a clear boundary:
   - *Every request has an inbox of its own with 128 random bits in its name.* Everyone may publish into
     every inbox, and nats.go derives the reply subjects of one connection from a generator whose state
     can be computed from a single one of them: a thrall that was called once could answer later calls
-    in the name of others.
+    in the name of others. The same holds for the inboxes the client libraries make for themselves, to
+    which stored messages and the answers of JetStream come. In TypeScript and Python every one of them
+    carries a secret of the connection, in Go those of the SDK's own fetches do.
   - *Names are protected, the runtime's state is not.* JetStream answers a request onto its reply
     subject, and that may be a subject of its own API. The content does not have to mean anything: the
     empty answer about a missing key is a valid `STREAM.DELETE`, a PubAck is a valid `STREAM.PURGE`. So
@@ -1386,16 +1388,26 @@ guaranteed under redelivery: an `AckWait` timeout or a crash re-queues a cast, w
 then arrive after later ones. That is the honest reading of at-least-once - **idempotent
 handlers, not ordering, are the correctness contract** (§13c).
 
-**The Go SDK fetches by itself.** The `Fetch` of nats.go takes a stored message that has a `Status`
-header and no data for a word of the server's and drops it unacknowledged: 512 of them would block a
-mailbox for good, and a replay would pass over such an event. The SDK therefore sends the pull request
-and reads the answers itself (`sdk/go/thrall/pull.go`), for durable casts and for `Rebuild` alike, and
-tells the two apart by the ack subject that only a message of the stream carries. It asks for at most
-8 MB at once (or one message of the largest size the server accepts), because a server disconnects a
-client to which it has more to send than its `max_pending`, 64 MB by default. The inbox the answers
-come to has a random name, as those of calls do. The consumers are still created through nats.go. The
-file says which change in nats.go makes it unnecessary. Python drops the header of such messages for
-the same reason (its nats-py has the same flaw); TypeScript is not affected.
+**A fetch is limited in bytes.** A server disconnects a client to which it has more to send than its
+`max_pending`, 64 MB by default, and what was on the way is lost: an event of a replay, or a cast until
+its `AckWait` is over, when it comes behind later ones. A batch of 128 casts of 1 MB is enough for that
+when a handler keeps the process from reading. Every SDK therefore asks for at most 8 MB at once, or
+for one message of the largest size the server accepts, for durable casts and for `Rebuild` alike. In
+TypeScript a fetch of fewer than 100 casts is limited by their number instead, to what comes to at most
+32 MB when each is as large as the server accepts, because nats.js takes either a number or bytes.
+
+**The Go and Python SDKs fetch by themselves** (`sdk/go/thrall/pull.go`, `_Puller` in
+`sdk/python/aether.py`): they send the pull request and read the answers, while the consumers are still
+created through the client library. TypeScript fetches through nats.js. The reasons:
+
+- The `Fetch` of nats.go takes a stored message that has a `Status` header and no data for a word of
+  the server's and drops it unacknowledged: 512 of them would block a mailbox for good, and a replay
+  would pass over such an event. The SDK tells the two apart by the ack subject that only a message of
+  the stream carries. `pull.go` says which change in nats.go makes it unnecessary. nats-py has the same
+  flaw; nats.js has not.
+- The `fetch` of nats-py cannot be limited in bytes.
+
+The inbox the answers come to has a random name, as those of calls do (§11b, thrall vs thrall).
 
 **Fetch into the mailbox's room, never drop.** Every SDK sizes a batch by the same rule:
 
@@ -1410,10 +1422,9 @@ drain), with no polling. Every cast of a batch holds its place in the mailbox (a
 never refused: the consumer already has it. So the bound of §13d never costs a durable cast; under
 overload the casts simply wait in the stream, where `aether_durable_backlog` shows them, and a
 backlog of large casts leaves room under the byte limit for the calls that arrive while it
-drains. The bytes are estimated from the previous batch because a fetch cannot be bounded by
-bytes in every client
-(nats-py's takes no byte limit): the first batch, whose sizes are not known yet, and a batch whose
-casts grew can take the mailbox past `mailbox_max_bytes`, by at most one batch. The depth passes
+drains. The bytes are an estimate from the previous batch, not a limit of the fetch: the first batch,
+whose sizes are not known yet, and a batch whose casts grew can take the mailbox past
+`mailbox_max_bytes`, by at most one batch. The depth passes
 `mailbox_max` only by core calls admitted while a batch was on its way.
 
 **A slow handler is not redelivered.** A batch of 128 used to have one `AckWait` for all of its
@@ -1627,10 +1638,13 @@ thrall under supervision. The replay consumer is ephemeral with a 30 s inactivit
 fold that spends longer than the server's default 5 s on one fetched batch does not lose it.
 
 An event can also get lost between the server and the replay, when the connection breaks while a batch
-is on its way. The server delivers it again only after the ack wait, behind the events that follow it,
-so a replay that just read on would return a state with a hole. The Go SDK therefore checks that the
-consumer's delivery numbers follow each other and fails with `ErrReplayIncomplete` when they do not.
-TypeScript and Python do not check it yet.
+is on its way. The replay consumer of the TypeScript and Python SDKs expects no acks, so the server never
+delivers it again; that of Go does, but only after the ack wait and behind the events that follow. A
+replay that just read on would return a state with a hole. Every SDK therefore checks that the
+consumer's delivery numbers follow each other, and `Rebuild` fails with the same error, which says how
+many events did not arrive, when they do not. An event lost at the very end of the log has no follower
+to tell of it; the replay finds it when it asks the consumer after the wait. A large log does not break
+the connection by itself: a fetch is limited in bytes (§13).
 
 ### Handler-level idempotence (dedup the processing, not just the log)
 
