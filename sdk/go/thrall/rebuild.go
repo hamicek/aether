@@ -7,6 +7,7 @@ package thrall
 // be idempotent.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,29 +148,37 @@ func rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, stat
 	defer func() { _ = sub.Unsubscribe() }()
 
 	// The log emptied between the stream info and the consumer (purged or deleted meanwhile).
-	drained, err := replayDrained(sub, 0)
+	ci, err := sub.ConsumerInfo()
 	if err != nil {
 		return state, fmt.Errorf("replay consumer: %w", err)
 	}
-	if drained {
+	if replayDrained(ci, 0) {
 		return state, nil
 	}
+
+	events, err := newPuller(ctx.NATS, stream, ci.Name)
+	if err != nil {
+		return state, fmt.Errorf("replay consumer: %w", err)
+	}
+	defer events.close()
 
 	var (
 		seq       uint64 // stream sequence of the last folded event
 		delivered uint64 // consumer (delivery) sequence of the last folded event
 	)
 	for {
-		msgs, err := sub.Fetch(replayBatch, nats.MaxWait(fetchWait))
+		wait, done := context.WithTimeout(context.Background(), fetchWait)
+		msgs, err := events.fetch(wait, replayBatch)
+		done()
 		if errors.Is(err, nats.ErrTimeout) {
 			// Nothing arrived in time. A log purged, or whose remaining tail was deleted, during
 			// the replay has nothing left to deliver, although the NumPending of the events
 			// already fetched still counted the removed ones: the consumer knows which it is.
-			drained, infoErr := replayDrained(sub, delivered)
+			ci, infoErr := sub.ConsumerInfo()
 			if infoErr != nil {
 				return state, replayIncomplete(seq, last, fmt.Errorf("fetch: %w; replay consumer: %w", err, infoErr))
 			}
-			if drained {
+			if replayDrained(ci, delivered) {
 				return state, nil
 			}
 		}
@@ -201,12 +210,8 @@ func rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, stat
 // nothing beyond the event with consumer sequence `delivered`, the last one folded (0 before the
 // first). The second condition keeps an event that reached the client after its fetch gave up,
 // and so was never folded, from passing the replay off as complete.
-func replayDrained(sub *nats.Subscription, delivered uint64) (bool, error) {
-	ci, err := sub.ConsumerInfo()
-	if err != nil {
-		return false, err
-	}
-	return ci.NumPending == 0 && ci.Delivered.Consumer == delivered, nil
+func replayDrained(ci *nats.ConsumerInfo, delivered uint64) bool {
+	return ci.NumPending == 0 && ci.Delivered.Consumer == delivered
 }
 
 // replayIncomplete reports a replay that stopped at seq before reaching last, wrapping both
