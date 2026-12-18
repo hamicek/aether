@@ -212,11 +212,11 @@ func TestWithdrawClosesConnections(t *testing.T) {
 			}
 		}
 	}
-	if err := namesake.Flush(); err != nil || !namesake.IsConnected() {
-		t.Errorf("a later identity of the same name was cut off too: %v", err)
-	}
-	if err := eth.Conn().Flush(); err != nil {
-		t.Errorf("the lord was cut off: %v", err)
+	// A client cut off by mistake comes back on its own, so it is the reconnects that tell.
+	for who, nc := range map[string]*nats.Conn{"a later identity of the same name": namesake, "the lord": eth.Conn()} {
+		if err := nc.FlushTimeout(5 * time.Second); err != nil || nc.Stats().Reconnects != 0 {
+			t.Errorf("%s was cut off too: %v, %d reconnects", who, err, nc.Stats().Reconnects)
+		}
 	}
 }
 
