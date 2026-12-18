@@ -1027,8 +1027,12 @@ reimplement it. Auth splits into three layers with a clear boundary:
     every inbox, and nats.go derives the reply subjects of one connection from a generator whose state
     can be computed from a single one of them: a thrall that was called once could answer later calls
     in the name of others. The same holds for the inboxes the client libraries make for themselves, to
-    which stored messages and the answers of JetStream come. In TypeScript and Python every one of them
-    carries a secret of the connection, in Go those of the SDK's own fetches do.
+    which stored messages and the answers of JetStream come. The inbox of a fetch has a secret of its
+    own in every SDK. In TypeScript and Python the library's other inboxes share a secret of the
+    connection. One thrall can get to see it, the target of a confirmed cast: the cast goes out with a
+    reply subject, for JetStream's answer, and the target may subscribe to its own casts. It could then
+    forge the server's answers to that caller's other JetStream requests, but neither what a fetch
+    delivers nor a reply to a call.
   - *Names are protected, the runtime's state is not.* JetStream answers a request onto its reply
     subject, and that may be a subject of its own API. The content does not have to mean anything: the
     empty answer about a missing key is a valid `STREAM.DELETE`, a PubAck is a valid `STREAM.PURGE`. So
@@ -1392,20 +1396,22 @@ handlers, not ordering, are the correctness contract** (§13c).
 `max_pending`, 64 MB by default, and what was on the way is lost: an event of a replay, or a cast until
 its `AckWait` is over, when it comes behind later ones. A batch of 128 casts of 1 MB is enough for that
 when a handler keeps the process from reading. Every SDK therefore asks for at most 8 MB at once, or
-for one message of the largest size the server accepts, for durable casts and for `Rebuild` alike. In
-TypeScript a fetch of fewer than 100 casts is limited by their number instead, to what comes to at most
-32 MB when each is as large as the server accepts, because nats.js takes either a number or bytes.
+for one message of the largest size the server accepts, for durable casts and for `Rebuild` alike.
 
-**The Go and Python SDKs fetch by themselves** (`sdk/go/thrall/pull.go`, `_Puller` in
+**The SDKs fetch by themselves** (`sdk/go/thrall/pull.go`, `sdk/ts/src/pull.ts`, `_Puller` in
 `sdk/python/aether.py`): they send the pull request and read the answers, while the consumers are still
-created through the client library. TypeScript fetches through nats.js. The reasons:
+created through the client library. The reasons:
 
 - The `Fetch` of nats.go takes a stored message that has a `Status` header and no data for a word of
   the server's and drops it unacknowledged: 512 of them would block a mailbox for good, and a replay
   would pass over such an event. The SDK tells the two apart by the ack subject that only a message of
   the stream carries. `pull.go` says which change in nats.go makes it unnecessary. nats-py has the same
   flaw; nats.js has not.
-- The `fetch` of nats-py cannot be limited in bytes.
+- The `fetch` of nats-py cannot be limited in bytes, and that of nats.js only in messages or in bytes,
+  not in both.
+- The `consume()` of nats.js keeps several requests open and splits its limit in bytes among them. An
+  event larger than such a part is never delivered, although it fits the limit: the library asks for it
+  over and over.
 
 With identities on, the inbox the answers come to has a name that nobody can guess, as those of calls
 have (§11b, thrall vs thrall).
@@ -1976,10 +1982,8 @@ Generating the account limits from the manifest is deferred (§14).
 
 Stated here so nobody has to discover them:
 
-- **TS reads the durable fetch iterator and handles casts concurrently with it** (the take and the
-  handling are two loops), where Go and Python fetch a batch and then work through it. Otherwise the
-  casts in the iterator's buffer would hold no place in the mailbox and get no progress reports.
-  Each fetch is sized by the mailbox's room when it is asked for (§13), so the bound holds as in Go
+- **TS fetches durable casts while it handles others** (the take and the handling are two loops), where
+  Go and Python fetch a batch and then work through it. Each fetch is sized by the mailbox's room when it is asked for (§13), so the bound holds as in Go
   and Python.
 - **The order of the ack and the ledger delete differs on a normal result.** Go deletes the ledger
   key before the ack; TS and Python ack first and then delete. A crash in between leaves only an

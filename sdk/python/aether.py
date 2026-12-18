@@ -1987,7 +1987,8 @@ class _DurableConsumer:
     Every fetched cast not yet acked - waiting for its turn or running - is reported in progress
     every ack wait / 3, so neither a slow handler nor a long batch is redelivered while the process
     lives and stays connected. (After an outage the server may answer several requests at once; what
-    is more than one fetch takes is reported from its own fetch on.) A handler that blocks the event loop holds the reports up too.
+    is more than one fetch takes is reported from its own fetch on.) A handler that blocks the event
+    loop holds the reports up too.
 
     Closing the mailbox (a drain) stops it: nothing more is fetched, the cast being handled is
     finished and acked, and the rest of the batch is let go unacknowledged - its places in the
