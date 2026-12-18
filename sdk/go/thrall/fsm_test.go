@@ -119,6 +119,10 @@ func TestFSMExposesMsgID(t *testing.T) {
 		seen = ctx.MsgID
 		return Outcome[int]{Next: "active", Data: d}, nil
 	}}
+	def.States["active"] = State[int]{On: map[string]Reaction[int]{"tick": {Fn: func(_ Event, d int, ctx *Ctx) (Outcome[int], error) {
+		seen = ctx.MsgID
+		return Outcome[int]{Data: d}, nil
+	}}}}
 	r := newRunner(def)
 
 	req := wire.Envelope{V: 1, ID: "cmd-1", Kind: wire.KindCast, Op: "ping"}
@@ -129,8 +133,8 @@ func TestFSMExposesMsgID(t *testing.T) {
 
 	// A timeout event carries no originating envelope -> MsgID must be empty, not stale.
 	r.dispatch(Event{Op: "tick", Kind: "timeout"}, "", nil, wire.Envelope{}, time.Now())
-	if r.ctx.MsgID != "" {
-		t.Errorf("ctx.MsgID after timeout = %q, want empty", r.ctx.MsgID)
+	if seen != "" {
+		t.Errorf("ctx.MsgID in the handler of a timeout = %q, want empty", seen)
 	}
 }
 

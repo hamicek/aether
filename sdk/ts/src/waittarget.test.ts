@@ -277,7 +277,7 @@ test("a wait from a handler reaches a target that comes up before the message's 
 test("an FSM call event carries its deadline; a cast and a timeout event after it none", async () => {
   const seen: (number | undefined)[] = [];
   const ctx = { trace: "", msgId: "" } as Ctx;
-  const record = (_ev: unknown, d: number) => {
+  const record = (_ev: unknown, d: number, ctx: Ctx) => {
     seen.push(messageDeadline(ctx));
     return { next: "armed", data: d };
   };
@@ -287,7 +287,7 @@ test("an FSM call event carries its deadline; a cast and a timeout event after i
     init: () => 0,
     states: {
       idle: { on: { ping: { fn: record } } },
-      armed: { timeout: { after: 30, op: "tick" }, on: { tick: { fn: (_ev, d) => (record(_ev, d), { next: "idle", data: d }) } } },
+      armed: { timeout: { after: 30, op: "tick" }, on: { tick: { fn: (_ev, d, ctx) => (record(_ev, d, ctx), { next: "idle", data: d }) } } },
     },
   };
   const log = newLogger({ component: "test" }, { level: "error", format: "json", write: () => {} });

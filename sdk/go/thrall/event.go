@@ -103,7 +103,7 @@ func StartEvent(def EventManager) error {
 		states[i] = s
 	}
 
-	m := &eventRunner{def: def, ctx: ctx, log: log, states: states, stats: &mailboxStats{}}
+	m := &eventRunner{def: def, base: *ctx, log: log, states: states, stats: &mailboxStats{}}
 	mb := newMailbox(mailboxLimitsFromEnv(), m.stats, log)
 
 	stop := make(chan struct{})
@@ -153,7 +153,7 @@ func StartEvent(def EventManager) error {
 // isolation.
 type eventRunner struct {
 	def   EventManager
-	ctx   *Ctx
+	base  Ctx // what the handlers' Init left in their Ctx; every event's Ctx is cut from it
 	log   *slog.Logger
 	stats *mailboxStats
 
@@ -200,11 +200,12 @@ func (m *eventRunner) dispatch(ev Event, trace string, received time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stats.started()
-	m.ctx.Trace = orNewTrace(trace)
-	m.ctx.deadline = time.Time{} // an event is a cast: nobody waits for it
-	m.log.Debug("event", slog.String("op", ev.Op), slog.Int("handlers", len(m.def.Handlers)), slog.String("trace", m.ctx.Trace))
+	// One Ctx per event, shared by its handlers. An event is a notification, not a command, so it
+	// carries no message id, and it is a cast, so nobody waits for it.
+	ctx := m.base.forMessage(trace, "", time.Time{})
+	m.log.Debug("event", slog.String("op", ev.Op), slog.Int("handlers", len(m.def.Handlers)), slog.String("trace", ctx.Trace))
 	for i, h := range m.def.Handlers {
-		next, err := m.runHandler(h, ev, m.states[i])
+		next, err := m.runHandler(h, ev, m.states[i], ctx)
 		if err != nil {
 			m.log.Error("event handler failed", slog.String("handler", h.Name), slog.String("op", ev.Op), slog.Any("err", err))
 			continue // isolate: a failing handler does not affect the others or their state
@@ -215,11 +216,11 @@ func (m *eventRunner) dispatch(ev Event, trace string, received time.Time) {
 
 // runHandler invokes one handler, converting a panic into an error so a single misbehaving
 // handler cannot take down the whole manager. Caller holds mu.
-func (m *eventRunner) runHandler(h Handler, ev Event, state any) (next any, err error) {
+func (m *eventRunner) runHandler(h Handler, ev Event, state any, ctx *Ctx) (next any, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic: %v", r)
 		}
 	}()
-	return h.HandleEvent(ev, state, m.ctx)
+	return h.HandleEvent(ev, state, ctx)
 }

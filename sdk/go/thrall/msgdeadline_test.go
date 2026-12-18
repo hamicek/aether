@@ -50,7 +50,7 @@ func assertCallDeadline(t *testing.T, got int64, sent time.Time, timeout time.Du
 }
 
 // TestCtxCarriesTheDeadlineOfACall: a GenServer handler sees the deadline of the call it handles,
-// and a cast handled on the same (reused) Ctx right after it sees none.
+// and a cast handled right after it sees none.
 func TestCtxCarriesTheDeadlineOfACall(t *testing.T) {
 	eth := dispatchEther(t)
 	runThrall(t, eth, "ae", "clock", func() error { return Start(deadlineDef()) })
@@ -100,6 +100,10 @@ func TestFSMCtxCarriesTheDeadlineOfACall(t *testing.T) {
 		seen = deadlineMs(ctx)
 		return Outcome[int]{Next: "waiting", Data: d}, nil
 	}}
+	def.States["waiting"].On["tick"] = Reaction[int]{Fn: func(_ Event, d int, ctx *Ctx) (Outcome[int], error) {
+		seen = deadlineMs(ctx)
+		return Outcome[int]{Next: "expired", Data: d}, nil
+	}}
 	r := newRunner(def)
 
 	deadline := time.Now().Add(time.Minute).UnixMilli()
@@ -118,7 +122,7 @@ func TestFSMCtxCarriesTheDeadlineOfACall(t *testing.T) {
 	r.dispatch(Event{Op: "ping", Kind: wire.KindCall}, "", func(wire.Envelope) {},
 		wire.Envelope{V: 1, ID: "c-3", Kind: wire.KindCall, Op: "ping", Deadline: deadline}, time.Now())
 	r.dispatch(Event{Op: "tick", Kind: "timeout"}, "", nil, wire.Envelope{}, time.Now())
-	if got := deadlineMs(r.ctx); got != 0 {
-		t.Fatalf("a timeout event after a call left deadline %d on the Ctx, want none", got)
+	if seen != 0 {
+		t.Fatalf("a timeout event after a call saw deadline %d, want none", seen)
 	}
 }

@@ -12,11 +12,10 @@ import type { NatsConnection, Subscription } from "nats";
 import { decode, encode, type Envelope, type HeartbeatMetrics } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv } from "./connection";
-import { useConnection, ctxCall, cast, castConfirmed, startChild, stopChild, orNewTrace } from "./client";
+import { useConnection } from "./client";
+import { messageCtx, newCtx } from "./ctx";
 import { newLogger, type Logger } from "./log";
-import { setMessageDeadline } from "./deadline";
-import { appendEvent } from "./rebuild";
-import { startFencingIfSingleton, startLordLivenessFencing, fenceConfigFromEnv } from "./fencing";
+import { startFencingIfSingleton, startLordLivenessFencing } from "./fencing";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
 import { subscribeVerb, startHeartbeat, errReply, type Ctx } from "./thrall";
 import { readDurableCasts } from "./durable";
@@ -62,7 +61,7 @@ export interface EventBus {
 // its own gets one with the limits from the environment.
 export function createEventBus(
   def: EventManagerDef,
-  ctx: Ctx,
+  initCtx: Ctx,
   initialStates: Record<string, unknown>,
   log: Logger,
   mailbox: Mailbox = new Mailbox(mailboxLimitsFromEnv(), log),
@@ -71,8 +70,9 @@ export function createEventBus(
   const states: Record<string, unknown> = { ...initialStates };
 
   const dispatch = async (ev: EventMsg, trace?: string): Promise<void> => {
-    ctx.trace = orNewTrace(trace);
-    setMessageDeadline(ctx, undefined); // an event is a cast: nobody waits for it
+    // One Ctx per event, shared by its handlers. An event is a notification, not a command, so it
+    // carries no message id, and it is a cast, so nobody waits for it.
+    const ctx = messageCtx(initCtx, { trace });
     log.debug("event", { op: ev.op, handlers: names.length, trace: ctx.trace });
     for (const name of names) {
       try {
@@ -123,21 +123,7 @@ export async function startEvent(def: EventManagerDef): Promise<void> {
   const nc: NatsConnection = await open(env);
   useConnection(nc);
   const log = newLogger({ component: "thrall", app: env.app, name });
-  const ctx: Ctx = {
-    nats: nc,
-    name,
-    app: env.app,
-    log,
-    trace: "",
-    msgId: "", // gen_event is fan-out notification, not command handling; no per-event id is threaded
-    singletonEpoch: fenceConfigFromEnv()?.epoch ?? 0,
-    call: (target, op, payload = {}, opts = {}) => ctxCall(ctx, target, op, payload, opts),
-    cast: (target, op, payload = {}, opts = {}) => cast(target, op, payload, { ...opts, trace: ctx.trace }),
-    castConfirmed: (target, op, payload = {}, opts = {}) => castConfirmed(target, op, payload, { ...opts, trace: ctx.trace }),
-    append: (event, opts) => appendEvent(nc, env.app, name, event, opts),
-    startChild: (spec, opts) => startChild(nc, spec, opts),
-    stopChild: (childName, opts) => stopChild(nc, childName, opts),
-  };
+  const ctx = newCtx(nc, env.app, name, log);
 
   const initialStates: Record<string, unknown> = {};
   for (const hn of handlerNames) {

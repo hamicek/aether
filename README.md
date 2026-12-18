@@ -347,9 +347,17 @@ same "no responders" error as without the option. The notification may be async 
 is awaited, and what it throws ends the call. The same option works from a handler (`ctx`), where
 the wait also ends at the deadline of the message being handled. **A handler that waits blocks its
 thrall's mailbox**: the thrall handles no other message meanwhile, and a drain waits for it too, so
-keep the wait short there, or call from `init` or outside the handler. Across a leaf node and a hub a missing target may surface as a timeout
-rather than as "no responders"; such a call is not retried (the safe direction). A cast takes no
-such option: a publish never learns whether anybody received it. The C# client does not have it.
+keep the wait short there, or call from `init` or outside the handler. Across a leaf node and a hub
+a missing target may surface as a timeout rather than as "no responders"; such a call is not retried
+(the safe direction). A cast takes no such option: a publish never learns whether anybody received
+it. The C# client does not have it.
+
+**Work in the background.** A goroutine, a timer or a task that a thrall runs beside its handlers
+calls through the `Ctx` that `init` got: keep it for the thrall's whole life, it belongs to no
+message. Every call or cast through it starts a trace of its own, and a wait for a target lasts as
+long as it was asked to. A handler's `ctx` belongs to the one message it handles, so use it for work
+that is part of that message: it keeps the message's trace even after the handler has returned, but a
+wait for a target through it ends at that message's deadline.
 
 ## State machine (FSM) behaviour
 
