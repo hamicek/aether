@@ -1818,6 +1818,134 @@ class _DeliveryLedger:
                            "until it works again", bucket=_DELIVERY_BUCKET, err=repr(ex))
 
 
+# --- reading a stream (mirrors the Go SDK's pull.go) ---
+
+# What the server says in the Status header when a request ends without a message.
+_STATUS_NO_MESSAGES = "404"
+_STATUS_TIMEOUT = "408"  # expired, or other requests of the consumer wait for what there is
+
+# The limit of a batch in bytes. A server disconnects a client to which it has more to send than its
+# max_pending, 64 MB by default, and what was on the way is then lost: an event of a replay for good,
+# a cast until its ack wait is over.
+_PULL_MAX_BYTES = 8 * 1024 * 1024
+
+# Room for what the server counts into a message's size besides its headers and data: the subject and
+# the ack subject.
+_PULL_OVERHEAD = 8 * 1024
+
+
+class _Puller:
+    """Fetches the messages of one pull consumer, in place of nats-py's PullSubscription.fetch, which
+    cannot limit a batch in bytes. It is for one reader: a fetch must end before the next begins.
+
+    Its inbox has a random name. Any thrall may publish into any inbox, and the name nats-py gives one
+    can be computed from another."""
+
+    def __init__(self, nc: Any, stream: str, consumer: str) -> None:
+        self._nc = nc
+        self._next = f"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"  # takes requests for messages
+        self._inbox = f"{nc.new_inbox()}.{secrets.token_hex(16)}."  # the subject prefix of the answers
+        self._arrived: deque = deque()  # everything that came to the inbox and no fetch has read, in order
+        self._news = asyncio.Event()  # set whenever something arrives
+        self._requests = 0  # made so far; numbers the subject of each one's answers
+        self._sub: Any = None
+
+    async def open(self) -> "_Puller":
+        # Only what was asked for arrives, so the requests are the limit. One of its own the
+        # subscription would keep by dropping messages.
+        self._sub = await self._nc.subscribe(
+            self._inbox + "*", cb=self._receive, pending_msgs_limit=-1, pending_bytes_limit=-1)
+        return self
+
+    async def close(self) -> None:
+        """End the subscription. The consumer stays; what it has handed out and nobody acknowledged is
+        delivered again."""
+        if not self._nc.is_closed:
+            await self._sub.unsubscribe()
+
+    async def fetch(self, batch: int, timeout: float) -> list:
+        """What the consumer has to deliver, at most batch messages. Waits up to timeout seconds for the
+        first one and returns an empty list when none came. It does not wait for the batch to fill up,
+        and large messages come in batches of fewer. Raises when the server refuses to deliver."""
+        # The previous fetch may have given up while its messages were on the way.
+        msgs = self._take(batch)
+        if msgs:
+            return msgs
+        deadline = time.monotonic() + timeout
+        request, expires = await self._request(batch, timeout, no_wait=True)
+        asked_again = False
+        while len(msgs) < batch:
+            m = await self._next_answer(deadline)
+            if m is None:
+                break
+            if not _is_status(m):
+                msgs.append(m)
+                continue
+            if m.subject != request:
+                continue  # the end of a request that an earlier fetch did not wait for
+            if msgs:
+                break  # that was all there is, or all that fits
+            headers = m.headers or {}
+            status = headers.get("Status")
+            if status not in (_STATUS_NO_MESSAGES, _STATUS_TIMEOUT):
+                raise RuntimeError(f"the server refused to deliver: {status} {headers.get('Description', '')}".rstrip())
+            now = time.monotonic()
+            if now >= expires:
+                break
+            if asked_again:
+                continue  # asking over and over would not bring a message any sooner
+            # Turned away before its time: there is nothing, or other requests wait for what there is.
+            # One that waits is answered only once it has been filled, so it asks for a single message.
+            asked_again, batch = True, 1
+            request, expires = await self._request(batch, deadline - now, no_wait=False)
+        return msgs
+
+    async def _receive(self, msg: Any) -> None:
+        self._arrived.append(msg)
+        self._news.set()
+
+    def _take(self, batch: int) -> list:
+        """The messages that are here already, at most batch of them."""
+        msgs: list = []
+        while self._arrived and len(msgs) < batch:
+            m = self._arrived.popleft()
+            if not _is_status(m):
+                msgs.append(m)
+        return msgs
+
+    async def _next_answer(self, deadline: float) -> Any:
+        """The next message or word of the server's, or None when none comes before the deadline."""
+        while not self._arrived:
+            self._news.clear()
+            try:
+                await asyncio.wait_for(self._news.wait(), deadline - time.monotonic())
+            except asyncio.TimeoutError:
+                return None
+        return self._arrived.popleft()
+
+    async def _request(self, batch: int, timeout: float, no_wait: bool) -> tuple[str, float]:
+        """Ask the consumer for messages. Returns the subject under which the server reports on the
+        request and the time when the request expires: a little before the timeout, so that the server
+        does not deliver to a fetch that has just given up."""
+        wait = timeout * 0.9
+        body = {"batch": batch, "max_bytes": self._max_bytes(), "expires": int(wait * 1_000_000_000), "no_wait": no_wait}
+        self._requests += 1
+        subject = f"{self._inbox}{self._requests}"
+        expires = time.monotonic() + wait
+        await self._nc.publish(self._next, json.dumps(body).encode(), reply=subject)
+        return subject, expires
+
+    def _max_bytes(self) -> int:
+        """The limit of a batch in bytes. A single message always fits, or it would never come."""
+        return max(_PULL_MAX_BYTES, self._nc.max_payload + _PULL_OVERHEAD)
+
+
+def _is_status(msg: Any) -> bool:
+    """Tell a word of the server's about a request from a message of the stream. Each of them may carry
+    a Status header and no data, but only a message of the stream says where it is to be acknowledged."""
+    return not msg.reply
+
+
 # Durable consumer tuning (mirrors the Go/TS SDKs). Fetching a batch amortizes the per-message
 # server round-trip a fetch(1) loop pays per cast; the batch is processed and acked in arrival
 # order, so FIFO holds in the happy path. A batch is never larger than the room left in the
