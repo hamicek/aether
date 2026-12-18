@@ -96,8 +96,15 @@ func (a Addressed) Is(op string) bool { return a.opTok == OpToken(op) }
 
 // ParseFrom reads the subject of an identified call or cast. ok is false for any other subject.
 func ParseFrom(subject string) (a Addressed, ok bool) {
-	tokens := strings.Split(subject, ".")
-	if len(tokens) != 6 || tokens[0] != "aether" || (tokens[3] != "call" && tokens[3] != "cast") {
+	var tokens [6]string // on the path of every message, hence no slice
+	for i := range tokens {
+		var more bool
+		tokens[i], subject, more = strings.Cut(subject, ".")
+		if more != (i < len(tokens)-1) {
+			return Addressed{}, false
+		}
+	}
+	if tokens[0] != "aether" || (tokens[3] != "call" && tokens[3] != "cast") {
 		return Addressed{}, false
 	}
 	return Addressed{Verb: tokens[3], Caller: tokens[4], opTok: tokens[5]}, true
@@ -109,6 +116,9 @@ func ParseFrom(subject string) (a Addressed, ok bool) {
 func OpToken(op string) string {
 	if op == "" {
 		return "="
+	}
+	if IsToken(op) {
+		return op
 	}
 	var b strings.Builder
 	for i := 0; i < len(op); i++ {

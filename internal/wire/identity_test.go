@@ -20,7 +20,7 @@ func TestParseFrom(t *testing.T) {
 	if a, ok = ParseFrom(CastFrom("app", "memory", "runner", "")); !ok || a.Verb != "cast" || !a.Is("") {
 		t.Fatalf("parsed %+v, %v", a, ok)
 	}
-	for _, s := range []string{Call("app", "memory"), Cast("app", "memory"), EventLog("app", "memory"), "aether.app.memory.evt.x.y", "x.app.memory.call.a.b", ""} {
+	for _, s := range []string{Call("app", "memory"), Cast("app", "memory"), EventLog("app", "memory"), "aether.app.memory.evt.x.y", "x.app.memory.call.a.b", "aether.app.memory.call.a", "aether.app.memory.call.a.b.c", ""} {
 		if _, ok := ParseFrom(s); ok {
 			t.Errorf("%q passed for an identified message", s)
 		}
