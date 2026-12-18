@@ -169,6 +169,9 @@ func runIdentityProbe() {
 				}
 				return string(data), s, nil
 			},
+			"epoch": func(_ json.RawMessage, s notes, ctx *thrall.Ctx) (any, notes, error) {
+				return ctx.SingletonEpoch, s, nil
+			},
 			// keyInChild says whether a program the thrall starts gets the thrall's key.
 			"keyInChild": func(_ json.RawMessage, s notes, _ *thrall.Ctx) (any, notes, error) {
 				out, err := exec.Command("env").Output()
@@ -178,6 +181,16 @@ func runIdentityProbe() {
 		HandleCast: map[string]thrall.CastFn[notes]{
 			"note": func(_ json.RawMessage, s notes, ctx *thrall.Ctx) (notes, error) {
 				return append(s, "note from "+ctx.Caller().String()), nil
+			},
+			"die": func(json.RawMessage, notes, *thrall.Ctx) (notes, error) {
+				os.Exit(1)
+				return nil, nil
+			},
+			// report notes what another thrall has to say.
+			"report": func(p json.RawMessage, s notes, _ *thrall.Ctx) (notes, error) {
+				var what string
+				err := json.Unmarshal(p, &what)
+				return append(s, what), err
 			},
 		},
 	}
@@ -209,6 +222,19 @@ func serverVerdict(nc *nats.Conn, send func() error) string {
 // identityTestLauncher is the launcher startIdentified puts in front of the thralls; nil = none.
 var identityTestLauncher []string
 
+// identityProbe is the command line of the program every thrall of these tests runs: the probe below in
+// Go, unless a test put another one in its place (identity_crosslang_test.go).
+var identityProbe = goIdentityProbe
+
+func goIdentityProbe(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return identityProbeEnv + "=1 exec " + exe
+}
+
 // identified is a running node with identities, as the operator sees it.
 type identified struct {
 	t   *testing.T
@@ -219,14 +245,12 @@ type identified struct {
 
 func startIdentified(t *testing.T, app string, specs ...ThrallSpec) *identified {
 	t.Helper()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	m := &Manifest{App: app, Strategy: "one_for_one", Identity: Identity{Enabled: true}, Thralls: specs, Launcher: identityTestLauncher}
 	for i := range m.Thralls {
-		m.Thralls[i].Cmd = identityProbeEnv + "=1 exec " + exe
-		m.Thralls[i].Restart, m.Thralls[i].Scope = "permanent", "local"
+		if m.Thralls[i].Cmd == "" {
+			m.Thralls[i].Cmd = identityProbe(t)
+		}
+		m.Thralls[i].Restart = "permanent"
 	}
 	m.applyDefaults()
 	if err := m.validate(); err != nil {
@@ -531,14 +555,10 @@ func TestIdentityLordAnswersOnlyTheSender(t *testing.T) {
 }
 
 func TestIdentityRuntimeChild(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	specs := append(graph(), ThrallSpec{Name: "parent", Grants: []string{"spawn"}, Calls: []string{"memory:whoami", "kid"}})
 	n := startIdentified(t, "idchild", specs...)
 	child := func(name string, calls, grants []string) wire.SpawnSpec {
-		return wire.SpawnSpec{Name: name, Cmd: identityProbeEnv + "=1 exec " + exe, Calls: calls, Grants: grants}
+		return wire.SpawnSpec{Name: name, Cmd: identityProbe(t), Calls: calls, Grants: grants}
 	}
 	if got := n.must("parent", "spawn", child("kid", []string{"memory:whoami", "parent"}, nil)); got != "kid" {
 		t.Fatalf("started %q", got)
@@ -570,13 +590,9 @@ func TestIdentityRuntimeChild(t *testing.T) {
 
 // A runtime child says what its event log is for just as a manifest entry does.
 func TestIdentityRuntimeChildReadsItsLog(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	n := startIdentified(t, "idchildlog", ThrallSpec{Name: "parent", Grants: []string{"spawn"}})
 	for use, mayReplay := range map[string]bool{"rebuild": true, "audit": false} {
-		n.must("parent", "spawn", wire.SpawnSpec{Name: use, Cmd: identityProbeEnv + "=1 exec " + exe, EventLog: true, EventLogUse: use})
+		n.must("parent", "spawn", wire.SpawnSpec{Name: use, Cmd: identityProbe(t), EventLog: true, EventLogUse: use})
 		n.must(use, "append", json.RawMessage(`{}`))
 		raw, err := n.ask(use, "replay", nil)
 		if mayReplay && (err != nil || string(raw) != "1") {
@@ -591,10 +607,6 @@ func TestIdentityRuntimeChildReadsItsLog(t *testing.T) {
 // A key is good for as long as its child is: whoever kept a copy has nothing once the child is gone,
 // be it stopped by its parent or ended on its own.
 func TestIdentityEndsWithItsChild(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	n := startIdentified(t, "idgone", ThrallSpec{Name: "parent", Grants: []string{"spawn"}})
 	for name, end := range map[string]func(){
 		"stopped": func() { n.must("parent", "stop", "stopped") },
@@ -610,7 +622,7 @@ func TestIdentityEndsWithItsChild(t *testing.T) {
 	} {
 		kept := filepath.Join(t.TempDir(), "seed")
 		n.must("parent", "spawn", wire.SpawnSpec{Name: name, Restart: "temporary",
-			Cmd: fmt.Sprintf(`printf %%s "$%s" > '%s'; %s=1 exec '%s'`, wire.EnvNkey, kept, identityProbeEnv, exe)})
+			Cmd: fmt.Sprintf(`printf %%s "$%s" > '%s'; %s`, wire.EnvNkey, kept, identityProbe(t))})
 		waitReady(t, n.eth, name)
 		seed, err := os.ReadFile(kept)
 		if err != nil {
@@ -665,4 +677,88 @@ func TestIdentitySurvivesRestart(t *testing.T) {
 		raw, err := n.ask("runner", "call", probeCall{Target: "memory", Op: "whoami"})
 		return err == nil && string(raw) == `"runner"`
 	})
+}
+
+// comesBackSoon shortens the ack wait of a durable thrall, so that a cast handed to a process that
+// crashed comes back within the test.
+func comesBackSoon(t *testing.T, n *identified, name string) {
+	t.Helper()
+	js, err := n.eth.Conn().JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := wire.Stream(n.app, name)
+	var ci *nats.ConsumerInfo
+	waitFor(t, 5*time.Second, "the consumer of "+name, func() bool {
+		ci, err = js.ConsumerInfo(stream, name)
+		return err == nil
+	})
+	cfg := ci.Config
+	cfg.AckWait = time.Second
+	if _, err := js.UpdateConsumer(stream, &cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// What a durable thrall stored is there for it after a crash: its log and the casts it has not seen.
+func TestIdentityDurableState(t *testing.T) {
+	n := startIdentified(t, "idstate", ThrallSpec{Name: "store", Durable: true, EventLog: true, EventLogUse: "rebuild"},
+		ThrallSpec{Name: "sender", Calls: []string{"store"}})
+	for range 3 {
+		n.must("store", "append", json.RawMessage(`{"n":1}`))
+	}
+	comesBackSoon(t, n, "store")
+	before, ok := registryPID(t, n.eth, "store")
+	if !ok {
+		t.Fatal("no pid of the store")
+	}
+	if err := syscall.Kill(before, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	n.must("sender", "cast_confirmed", probeCall{Target: "store", Op: "note"})
+	waitFor(t, 15*time.Second, "the cast sent while it was down", func() bool {
+		raw, err := n.ask("store", "notes", nil)
+		return err == nil && string(raw) == `["note from sender"]`
+	})
+	if got := n.must("store", "replay", nil); got != "3" {
+		t.Errorf("replayed %s events, want 3", got)
+	}
+}
+
+// A durable cast that crashes its thrall is given up, which takes the thrall's right to count its
+// deliveries.
+func TestIdentityPoisonCast(t *testing.T) {
+	const maxDeliver = 2
+	n := startIdentified(t, "idpoison", ThrallSpec{Name: "fragile", Durable: true, MaxDeliver: maxDeliver},
+		ThrallSpec{Name: "sender", Calls: []string{"fragile"}})
+	comesBackSoon(t, n, "fragile")
+
+	n.must("sender", "cast", probeCall{Target: "fragile", Op: "die"})
+	reg, err := registry.Open(n.eth.Conn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 30*time.Second, "the cast to be given up", func() bool {
+		e, ok, err := reg.Get("fragile")
+		return err == nil && ok && e.PoisonTotal == 1
+	})
+	n.must("sender", "cast", probeCall{Target: "fragile", Op: "note"})
+	waitFor(t, 10*time.Second, "the cast after it", func() bool { return len(n.notes("fragile")) == 1 })
+}
+
+// A singleton watches its lock and every thrall the lease of its lord; a thrall that could not read them
+// would stop itself.
+func TestIdentitySingleton(t *testing.T) {
+	n := startIdentified(t, "idsingle", ThrallSpec{Name: "only", Scope: "singleton"})
+	if got := n.must("only", "epoch", nil); got == "0" || got == "" {
+		t.Errorf("the singleton has the epoch %q", got)
+	}
+	before, _ := registryPID(t, n.eth, "only")
+	time.Sleep(8 * time.Second) // longer than either may go unread
+	if after, ok := registryPID(t, n.eth, "only"); !ok || after != before {
+		t.Errorf("the singleton was restarted (pid %d, then %d)", before, after)
+	}
+	if _, err := n.ask("only", "call", probeCall{Target: "only", Op: "whoami"}); thrall.RefusalCode(err) != "not_allowed" {
+		t.Errorf("a call nobody allowed: %v", err)
+	}
 }

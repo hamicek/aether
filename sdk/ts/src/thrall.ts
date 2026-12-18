@@ -2,6 +2,7 @@ import { ErrorCode, type NatsConnection, type NatsError, type Subscription } fro
 import { decode, encode, ErrorType, type Envelope, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv, type Env } from "./connection";
+import { receiveOn, scopeKey, unknownCaller, type Identity } from "./identity";
 import { useConnection, type SpawnSpec, type CallOpts, type CastOpts, type CastConfirmedOpts } from "./client";
 import { messageCtx, newCtx } from "./ctx";
 import { newLogger, type Logger } from "./log";
@@ -186,6 +187,12 @@ export interface Ctx {
   // Unlike trace (which spans a whole operation), it is unique per message, so a handler can pass it
   // as the append dedup key to make a redelivered command idempotent - see the command-key pattern.
   msgId: string;
+  // caller is who sent the message being handled, as the bus enforced it: caller.is("runner"),
+  // caller.name, caller.operator, or String(caller) for a log. It is unknown on the Ctx from init, for a
+  // timer of the thrall's own, and whenever identities are off; never is it a name the sender merely
+  // claimed. The limits are in the manifest: a thrall with a right that makes it a trusted one (durable,
+  // a rebuilt event log, the grants kv and spawn) could still send under a foreign name.
+  caller: Identity;
   // singletonEpoch is this thrall's fencing epoch when it is a singleton (0 otherwise), constant
   // for the process lifetime. Singleton fencing only bounds liveness overlap, not write access; for
   // strict single-writer against an external resource, send this epoch with every write and have the
@@ -279,7 +286,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   const name = def.name || env.name;
   if (typeof def.init !== "function") throw new Error(`thrall ${name}: init is required`);
   const durable = process.env.AETHER_DURABLE === "1";
-  const nc = await open(env);
+  const nc = await open(env, name);
   useConnection(nc); // so this thrall can call()/cast() other thralls
   const log = newLogger({ component: "thrall", app: env.app, name });
   const ctx = newCtx(nc, env.app, name, log);
@@ -394,15 +401,15 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     return mailbox.enqueue(async () => {
       if (gate.drop(e, slot, send)) return;
       mailbox.started();
-      const callCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id, deadline: e.deadline });
+      const callCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id, deadline: e.deadline, caller: slot.caller });
       log.debug("handling call", { op: e.op, trace: callCtx.trace });
       try {
-        const handler = def.handleCall?.[e.op ?? ""];
+        const handler = handlerOf(def.handleCall, e.op ?? "");
         if (!handler) {
           send(errReply(e, ErrorType.unknownOp, `unknown call op: ${e.op}`));
           return;
         }
-        const dkey = dedup ? dedupKey(e) : ""; // empty (no idem and no id) -> not deduped
+        const dkey = dedup ? scopeKey(slot.caller ?? unknownCaller, dedupKey(e)) : ""; // empty (no idem and no id) -> not deduped
         if (dkey) {
           const [cached, seen] = dedup!.get(dkey);
           if (seen) {
@@ -442,9 +449,9 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     onCall = (e, respond, slot) => {
       const send = replier(e, respond);
       const served = calls.submit(e, slot, send, async () => {
-        const reqCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id, deadline: e.deadline });
+        const reqCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id, deadline: e.deadline, caller: slot.caller });
         log.debug("handling call", { op: e.op, trace: reqCtx.trace });
-        const handler = def.handleCall?.[e.op ?? ""];
+        const handler = handlerOf(def.handleCall, e.op ?? "");
         if (!handler) {
           send(errReply(e, ErrorType.unknownOp, `unknown call op: ${e.op}`));
           return;
@@ -471,12 +478,12 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   const onCast = (e: Envelope, slot: Slot, ackDurable?: () => Promise<void>): Promise<void> => {
     return mailbox.enqueue(async () => {
       mailbox.started();
-      const castCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id }); // no deadline: nobody waits for a cast
+      const castCtx = messageCtx(ctx, { trace: e.trace, msgId: e.id, caller: slot.caller }); // no deadline: nobody waits for a cast
       log.debug("handling cast", { op: e.op, trace: castCtx.trace });
       try {
-        const handler = def.handleCast?.[e.op ?? ""];
+        const handler = handlerOf(def.handleCast, e.op ?? "");
         if (!handler) return;
-        const dkey = dedup ? dedupKey(e) : ""; // empty (no idem and no id) -> not deduped
+        const dkey = dedup ? scopeKey(slot.caller ?? unknownCaller, dedupKey(e)) : ""; // empty (no idem and no id) -> not deduped
         if (dkey) {
           const [, seen] = dedup!.get(dkey);
           if (seen) return; // already processed; a durable cast is acked by the durable reader
@@ -524,12 +531,12 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     // Durable thrall: call/info over core (synchronous), cast via JetStream (survives a crash). The
     // reader takes casts from the stream into the mailbox's room, each already holding its
     // place, so no admission rule applies to them.
-    inbound.push(subscribeMailbox(nc, subjects.call(env.app, name), mailbox, routes, log));
+    inbound.push(subscribeMailbox(nc, receiveOn.calls(nc, env.app, name), mailbox, routes, log));
     inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // TODO handleInfo
     durableCasts = readDurableCasts(nc, env.app, name, mailbox, log, onCast);
   } else {
     // Non-durable thrall: a single wildcard subscription over call/cast/info (FIFO).
-    inbound.push(subscribeMailbox(nc, subjects.data(env.app, name), mailbox, routes, log));
+    inbound.push(subscribeMailbox(nc, receiveOn.data(nc, env.app, name), mailbox, routes, log));
   }
 
   // ctl: controlled shutdown from the lord (drain / shutdown)
@@ -574,6 +581,14 @@ export function subscribeVerb(
     }
   })();
   return sub;
+}
+
+// handlerOf looks up what a thrall has for an operation. The name comes from whoever sent the message,
+// and "constructor" or "toString" would find what every object inherits: Object(payload) as a handler
+// answers with the payload and makes it the thrall's state.
+export function handlerOf<H>(handlers: Record<string, H> | undefined, op: string): H | undefined {
+  if (!handlers || (op in Object.prototype && !Object.hasOwn(handlers, op))) return undefined;
+  return handlers[op];
 }
 
 // DeadlineGate stands in front of a thrall's call handlers and turns away calls whose caller has

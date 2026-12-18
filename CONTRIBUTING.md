@@ -8,7 +8,7 @@ still open.
 
 - **Go** 1.23+ (the runtime, lord, CLI, embedded NATS server)
 - **Bun** (the TypeScript SDK and example thralls)
-- **Python** 3.10+ with `nats-py` (the Python SDK)
+- **Python** 3.10+ with `nats-py` (the Python SDK), and `nkeys` for the tests of thrall identities
 - **.NET** 10+ (the thin C# client, `sdk/csharp`) - `mise use dotnet@latest` if you use mise
 
 ## Build

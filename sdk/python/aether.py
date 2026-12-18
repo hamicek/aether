@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import ssl
 import sys
 import time
@@ -29,7 +30,9 @@ from typing import Any, Awaitable, Callable, Optional
 
 import nats
 from nats.aio.subscription import DEFAULT_SUB_PENDING_MSGS_LIMIT
-from nats.errors import MaxPayloadError, NoRespondersError, SlowConsumerError
+from nats.errors import (
+    ConnectionClosedError, MaxPayloadError, NoRespondersError, SlowConsumerError, TimeoutError as NatsTimeoutError,
+)
 from nats.js.errors import BucketNotFoundError, KeyNotFoundError, NotFoundError
 
 
@@ -250,21 +253,71 @@ def _exit_on_lost(label: str, name: str, log: Any) -> Callable[[str], None]:
 
 def _connect_kwargs(
     name: str, ca: Optional[str] = None, nkey_seed: Optional[str] = None,
-    error_cb: Optional[Callable[[Exception], Any]] = None,
+    error_cb: Optional[Callable[[Exception], Any]] = None, own: Optional["_OwnIdentity"] = None,
 ) -> dict:
     """Build the kwargs for nats.connect: the thrall name plus, when the bus is
     secured, a TLS context (server verification) and the nkey seed path. Absent
     fields leave the connection unsecured, exactly as before. error_cb, when given,
-    receives the connection's asynchronous errors (see _nats_error_cb)."""
+    receives the connection's asynchronous errors (see _nats_error_cb). A thrall with an
+    identity signs in with the key the lord gave it and receives every reply in inboxes
+    of its own."""
     kwargs: dict[str, Any] = {"name": name}
     if ca:
         kwargs["tls"] = ssl.create_default_context(cafile=ca)
-    if nkey_seed:
+    if own is not None:
+        kwargs.update(own.connect_kwargs())
+    elif nkey_seed:
         kwargs["nkeys_seed"] = nkey_seed
     if error_cb is not None:
         kwargs["error_cb"] = error_cb
     return kwargs
 from nats.js.api import AckPolicy, ConsumerConfig, ConsumerInfo, DeliverPolicy, KeyValueConfig, StorageType
+
+
+class _Connection(nats.NATS):
+    """The nats-py client, except that a message it cannot read does not end it. The library reads the
+    headers, the subject and the reply of a message inside its reading loop, where an exception stops the
+    loop: the thrall would hear nothing more, its heartbeat going on all the same. Anyone who may send the
+    thrall a message could do that to it, and one stored in a durable mailbox would do it again after
+    every restart.
+
+    What is wrong is left out instead and the message goes on, as in Go: whoever reads the mailbox then
+    drops it, and acknowledges it if it was stored."""
+
+    async def _process_msg(self, sid: int, subject: bytes, reply: bytes, data: bytes, headers: bytes) -> None:
+        await super()._process_msg(sid, _as_utf8(subject), _as_utf8(reply), data, headers)
+
+    async def _process_headers(self, headers: Any) -> Optional[dict]:
+        try:
+            return await super()._process_headers(headers)
+        except (IndexError, ValueError) as ex:
+            await self._error_cb(ex)
+            return None
+
+    def _build_message(self, sid: int, subject: bytes, reply: bytes, data: bytes, headers: Optional[dict]) -> Any:
+        # A status is how the server says that a fetch found nothing. On a message out of a stream it is
+        # what the sender put there, and a fetch that took it for its own would never hand that message
+        # over: it would stay unacknowledged and, with enough of them, keep every other cast out.
+        if headers and reply.startswith(b"$JS.ACK."):
+            headers.pop("Status", None)
+        return super()._build_message(sid, subject, reply, data, headers)
+
+
+def _as_utf8(token: bytes) -> bytes:
+    return token if not token or token.isascii() else token.decode("utf-8", "replace").encode()
+
+
+async def _connect(url: str, name: str, error_cb: Optional[Callable[[Exception], Any]] = None) -> Any:
+    """Connect the thrall that calls itself name, the way the lord's environment says."""
+    own = _take_identity()
+    if own is not None and own.name != name:
+        raise RuntimeError(f'the thrall calls itself "{name}" but the lord gave it the identity of "{own.name}"')
+    nc = _Connection()
+    await nc.connect(url, **_connect_kwargs(
+        name, os.environ.get("AETHER_NATS_CA"), os.environ.get("AETHER_NATS_NKEY_SEED"), error_cb, own))
+    if own is not None:
+        _owners[nc] = own
+    return nc
 
 
 # --- subjects (must match the Go and TS sides) ---
@@ -328,6 +381,369 @@ def _encode(e: dict) -> bytes:
 
 def _decode(data: bytes) -> dict:
     return json.loads(data)
+
+
+# --- identities (mirrors sdk/go/thrall/identity.go, internal/identity and the TS identity.ts) ---
+#
+# With [identity] in the manifest every thrall has a key of its own and may send only what the manifest
+# lets it. A call or cast then carries its caller and its operation in the subject:
+#
+#   aether.<app>.<target>.call.<caller>.<op>
+#
+# The server checks the subject against the key of whoever publishes it, so the receiver reads the
+# caller from something the caller could not choose. The addressing is pinned by testdata/wire/identity.
+# With identities off nothing here changes what the SDK does.
+
+_ENV_NKEY = "AETHER_NATS_NKEY"  # the thrall's own nkey seed: the seed itself, not a path
+_ENV_RIGHTS = "AETHER_RIGHTS"  # what the manifest lets the thrall do, as JSON
+_OPERATOR = "_operator"  # the caller of the operator CLI; no thrall can have this name
+_INBOX = "_INBOX.id."
+_TOKEN = re.compile(r"[A-Za-z0-9_-]+")
+
+
+@dataclass(frozen=True)
+class Identity:
+    """Who sent a message, as the bus enforced it: the sender had no say in it."""
+
+    # The sending thrall's name in the manifest, or the name a runtime child was started under; empty
+    # for an unknown sender and for the operator.
+    name: str = ""
+    # Set for a message from the operator CLI.
+    operator: bool = False
+
+    @property
+    def known(self) -> bool:
+        """Whether the bus vouches for the sender."""
+        return self.operator or self.name != ""
+
+    def is_(self, name: str) -> bool:
+        """Whether the sender is the thrall `name`. False for an unknown sender and for the operator, so
+        a check written with it refuses everyone while identities are off."""
+        return name != "" and self.name == name
+
+    def __str__(self) -> str:
+        """The sender for a log or an audit record. No thrall can have the operator's name, so the two
+        are never mixed up."""
+        return _OPERATOR if self.operator else self.name or "unknown"
+
+
+# The sender of every message while identities are off, and of what nobody sent.
+UNKNOWN_CALLER = Identity()
+
+
+def _identity_of(caller: str) -> Identity:
+    return Identity(operator=True) if caller == _OPERATOR else Identity(caller)
+
+
+def _scope_key(caller: Identity, key: str) -> str:
+    """Make an idempotency key the caller's own: two callers that use the same key are two operations,
+    and the cached reply to one must not reach the other."""
+    return f"{caller}/{key}" if key and caller.known else key  # no name contains a slash
+
+
+def _op_token(op: str) -> str:
+    """Write an operation's name as one subject token. Letters, digits, "_" and "-" stay as they are;
+    every other byte becomes "=" and two hex digits, so distinct names stay distinct and none can add a
+    token or a wildcard. The empty name is a lone "="."""
+    if op == "":
+        return "="
+    if _TOKEN.fullmatch(op):
+        return op
+    # Half of a surrogate pair, which JSON can carry and UTF-8 cannot, counts as U+FFFD, as it does in
+    # Go and TS.
+    whole = op.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return "".join(chr(b) if _TOKEN.fullmatch(chr(b)) else f"={b:02X}" for b in whole.encode())
+
+
+def _call_from(app: str, target: str, caller: str, op: str) -> str:
+    return f"{_sub_call(app, target)}.{caller}.{_op_token(op)}"
+
+
+def _cast_from(app: str, target: str, caller: str, op: str) -> str:
+    return f"{_sub_cast(app, target)}.{caller}.{_op_token(op)}"
+
+
+def _from_anyone(subject: str) -> str:
+    """The subject an identified thrall receives on in place of subject (_sub_call, _sub_cast or
+    _sub_data): whoever sends whichever operation."""
+    return f"{subject}.*.*"
+
+
+def _lord_ctl_from(caller: str) -> str:
+    return f"{_sub_lord_ctl()}.{caller}"
+
+
+def _identity_inbox(caller: str) -> str:
+    """The prefix of the inboxes an identity receives its replies on. Each has its own, because a shared
+    one would let every thrall read the replies to all the others."""
+    return f"{_INBOX}{caller}"
+
+
+def _is_inbox_of(caller: str, subject: str) -> bool:
+    """Whether subject is a concrete inbox of the identity caller."""
+    prefix = f"{_identity_inbox(caller)}."
+    return caller != "" and subject.startswith(prefix) and len(subject) > len(prefix)
+
+
+@dataclass(frozen=True)
+class _Addressed:
+    """What the subject of an identified message says about it."""
+
+    verb: str  # "call" or "cast"
+    caller: str  # who sent it, as the server let it through
+    op: str  # the operation, as _op_token writes it
+
+
+def _parse_from(subject: str) -> Optional[_Addressed]:
+    """Read the subject of an identified call or cast; None for any other subject."""
+    tokens = subject.split(".")
+    if len(tokens) != 6 or tokens[0] != "aether" or tokens[3] not in ("call", "cast"):
+        return None
+    return _Addressed(*tokens[3:])
+
+
+class NotAllowedError(Exception):
+    """Raised at once for what the manifest does not allow this thrall: a call or cast outside its calls
+    list, start_child and stop_child without the spawn grant, rebuild of a log that is not declared
+    event_log_use = "rebuild". It exists only with identities on."""
+
+    def __init__(self, what: str) -> None:
+        super().__init__(f"{what}: not allowed by the manifest")
+
+
+@dataclass(frozen=True)
+class _Rule:
+    """One entry of a calls list: a target ("*" for every thrall of the app) and optionally a single
+    operation of it (empty = every one)."""
+
+    target: str
+    op: str
+
+
+def _parse_rule(entry: str) -> _Rule:
+    """Read an entry of a calls list: "memory", "registry:describe" or "*"."""
+    target, colon, op = entry.partition(":")
+    if target != "*" and not _TOKEN.fullmatch(target):
+        raise ValueError(f"calls: {entry!r} does not name a thrall")
+    if colon and not op:
+        raise ValueError(f"calls: {entry!r} names no operation after the colon")
+    return _Rule(target, op)
+
+
+def _covered(rules: list[_Rule], target: str, op: str) -> bool:
+    """Whether one of the rules allows op of target."""
+    return any(r.target in ("*", target) and r.op in ("", op) for r in rules)
+
+
+class _OwnIdentity:
+    """Who the lord made this process, and what it may do. The SDK knows the rights only to refuse the
+    rest at once: the server drops a message that is not allowed without a word, and the sender would
+    wait for its timeout. It is the server that enforces them."""
+
+    def __init__(self, app: str, name: str, seed: str, rights: dict) -> None:
+        self.app = app
+        self.name = name
+        self._seed = seed
+        self._calls = [_parse_rule(entry) for entry in rights.get("calls") or []]
+        self._may_spawn = rights.get("spawn") is True
+        self._may_replay = rights.get("replay") is True
+        self.replies = _Replies(name)
+
+    def connect_kwargs(self) -> dict:
+        try:
+            import nkeys  # noqa: F401  (nats-py signs with it, and reports its absence less clearly)
+        except ImportError as ex:
+            raise RuntimeError("a thrall with an identity needs the nkeys package: pip install 'nats-py[nkeys]'") from ex
+        return {"nkeys_seed_str": self._seed, "inbox_prefix": _identity_inbox(self.name), "closed_cb": self.replies.closed}
+
+    def check_call(self, what: str, app: str, target: str, op: str) -> None:
+        if app != self.app or not _covered(self._calls, target, op):
+            raise NotAllowedError(f"{what} {target}/{op}")
+
+    def check_spawn(self) -> None:
+        if not self._may_spawn:
+            raise NotAllowedError("starting and stopping children needs the spawn grant")
+
+    def check_replay(self) -> None:
+        if not self._may_replay:
+            raise NotAllowedError('replaying the event log needs event_log_use = "rebuild"')
+
+
+def _take_identity() -> Optional[_OwnIdentity]:
+    """The identity the lord gave this process, None when it gave none. It takes the key out of the
+    environment, so programs the thrall starts do not inherit it."""
+    seed = os.environ.pop(_ENV_NKEY, "")
+    if not seed:
+        return None
+    try:
+        rights = json.loads(os.environ.get(_ENV_RIGHTS, ""))
+        return _OwnIdentity(os.environ.get("AETHER_APP", ""), os.environ.get("AETHER_NAME", ""), seed, rights)
+    except (ValueError, AttributeError) as ex:
+        raise RuntimeError(f"identity: {_ENV_RIGHTS}: {ex}") from ex
+
+
+# The connections this process opened with its identity. Any other one sends and receives as if
+# identities were off: it has no name on the bus that the SDK could use.
+_owners: weakref.WeakKeyDictionary[Any, _OwnIdentity] = weakref.WeakKeyDictionary()
+
+
+def _call_subject(nc: Any, app: str, target: str, op: str) -> str:
+    """The subject a call of op goes out on over nc. Raises NotAllowedError when the manifest does not
+    allow the call."""
+    own = _owners.get(nc)
+    if own is None:
+        return _sub_call(app, target)
+    own.check_call("call", app, target, op)
+    return _call_from(app, target, own.name, op)
+
+
+def _cast_subject(nc: Any, app: str, target: str, op: str) -> str:
+    """_call_subject for a cast."""
+    own = _owners.get(nc)
+    if own is None:
+        return _sub_cast(app, target)
+    own.check_call("cast", app, target, op)
+    return _cast_from(app, target, own.name, op)
+
+
+def _lord_ctl_subject(nc: Any) -> str:
+    """Where this process asks the lord to start or stop a child."""
+    own = _owners.get(nc)
+    if own is None:
+        return _sub_lord_ctl()
+    own.check_spawn()
+    return _lord_ctl_from(own.name)
+
+
+def _receive_subject(nc: Any, subject: str) -> str:
+    """The subject a thrall receives on, given the one it receives on without an identity."""
+    return _from_anyone(subject) if nc in _owners else subject
+
+
+_NO_RESPONDERS = "503"  # the status the server answers with when nobody is subscribed to the subject
+
+
+async def _request(nc: Any, subject: str, data: bytes, timeout: float) -> Any:
+    """Send a request over nc and wait for the reply, as nc.request does. Every thrall may publish into
+    every inbox, since anybody may have called it, so what keeps a thrall from answering a question put
+    to another one is that it cannot know where the answer is expected. nc.request does not give that: it
+    tells the replies of a connection apart by tokens from a generator that is not made to be
+    unpredictable. With an identity the name under which a reply is expected is therefore a secret of its
+    own for each request."""
+    own = _owners.get(nc)
+    if own is None:
+        return await nc.request(subject, data, timeout=timeout)
+    msg = await own.replies.ask(nc, subject, data, timeout)
+    if not msg.data and msg.headers and msg.headers.get("Status") == _NO_RESPONDERS:
+        raise NoRespondersError
+    return msg
+
+
+class _Replies:
+    """Hands the replies that arrive on one connection to the requests waiting for them. They share a
+    subscription, because one for each request would make every call slower."""
+
+    def __init__(self, caller: str) -> None:
+        self._inbox = f"{_identity_inbox(caller)}.{secrets.token_hex(16)}."
+        self._waiting: dict[str, asyncio.Future] = {}  # by secret
+        self._subscribing: Optional[asyncio.Task] = None
+
+    async def ask(self, nc: Any, subject: str, data: bytes, timeout: float) -> Any:
+        if self._subscribing is None:
+            self._subscribing = asyncio.create_task(nc.subscribe(f"{self._inbox}*", cb=self._receive))
+        await asyncio.shield(self._subscribing)  # by whoever asks first; the others must not go out before it
+        secret = secrets.token_hex(16)
+        reply = asyncio.get_running_loop().create_future()
+        self._waiting[secret] = reply
+        try:
+            await nc.publish(subject, data, reply=self._inbox + secret)
+            return await asyncio.wait_for(reply, timeout)
+        except asyncio.TimeoutError as ex:
+            raise NatsTimeoutError from ex
+        finally:
+            del self._waiting[secret]
+
+    async def _receive(self, msg: Any) -> None:
+        """Pass a reply on. Only the first one to a request counts; one that nobody waits for any more is
+        dropped."""
+        reply = self._waiting.get(msg.subject[len(self._inbox):])
+        if reply is not None and not reply.done():
+            reply.set_result(msg)
+
+    async def closed(self) -> None:
+        """The connection is closed: nobody will be answered any more."""
+        for reply in self._waiting.values():
+            if not reply.done():
+                reply.set_exception(ConnectionClosedError())
+
+
+class _ForeignMessage(ValueError):
+    """A message that does not stand by its subject."""
+
+
+_STRING_FIELDS = ("id", "trace", "idem", "kind", "from", "to", "op", "status")
+_INTEGER_FIELDS = ("v", "ts", "deadline")
+
+
+def _no_constant(name: str) -> None:
+    raise ValueError(f"{name} is no JSON")
+
+
+def _decode_strictly(data: bytes) -> dict:
+    """An envelope as Go reads it: UTF-8 without a byte order mark, no NaN, and the fields of the types
+    Go decodes them as, those that are null left out. A handler gets the trace and the id as they came and
+    passes the trace and the payload on, so what is wrong would not end here: the next thrall would
+    refuse the whole message."""
+    e = json.loads(data.decode("utf-8", "replace"), parse_constant=_no_constant)
+    if not isinstance(e, dict):
+        raise ValueError("not an object")
+    for field in (*_STRING_FIELDS, *_INTEGER_FIELDS, "error"):
+        if field in e and e[field] is None:
+            del e[field]
+    for field in _STRING_FIELDS:
+        if not isinstance(e.get(field, ""), str):
+            raise ValueError(f"{field} is not a string")
+    for field in _INTEGER_FIELDS:
+        value = e.get(field, 0)
+        if not isinstance(value, int) or isinstance(value, bool) or not -2 ** 63 <= value < 2 ** 63:
+            raise ValueError(f"{field} is not an integer")
+    error = e.get("error", {})
+    if not isinstance(error, dict) \
+            or not all(isinstance(error.get(field), (str, type(None))) for field in ("type", "code", "message")) \
+            or not isinstance(error.get("retryable"), (bool, type(None))):
+        raise ValueError("error is not an error")
+    return e
+
+
+def _open_message(identified: bool, subject: str, data: bytes) -> tuple[dict, Identity]:
+    """Read the envelope of a message that came on subject, and who sent it. Raises ValueError for a
+    message no handler may see: one that is not an envelope, and with identities on one that does not
+    stand by its subject. The subject is what the server checked, so the kind and the operation of the
+    envelope must be the ones it names; otherwise a thrall allowed one operation could run another
+    through it, and an answer of the server's that someone had delivered here could pass for a message of
+    theirs."""
+    try:
+        e = _decode_strictly(data) if identified else _decode(data)
+    except RecursionError as ex:  # nested too deep to be read; not a ValueError, but no envelope either
+        raise ValueError("nested too deep") from ex
+    if not isinstance(e, dict):
+        raise ValueError("not an object")
+    if not identified:
+        return e, UNKNOWN_CALLER
+    sent = _parse_from(subject)
+    if sent is None or e.get("kind") != sent.verb or _op_token(e.get("op", "")) != sent.op:
+        raise _ForeignMessage("the envelope is not what its subject says")
+    return e, _identity_of(sent.caller)
+
+
+def _may_answer(msg: Any) -> bool:
+    """Whether a message's reply goes to an inbox of whoever sent it. The server checks only that this
+    thrall may publish where it answers, so without this a caller could have the answer sent on as a call
+    of this thrall's, or to somebody who waits for another answer."""
+    if not msg.reply:
+        return True
+    sent = _parse_from(msg.subject)
+    return sent is not None and _is_inbox_of(sent.caller, msg.reply)
 
 
 def _cast_envelope(trace: str, target: str, op: str, payload: Any,
@@ -643,13 +1059,14 @@ class _MailboxLimits:
 
 class _Letter:
     """One message the mailbox holds, as it accounts for it: its size in bytes and the moment it
-    was admitted, which is where its latency starts."""
+    was admitted, which is where its latency starts. Once the message has been read, also who sent it."""
 
-    __slots__ = ("size", "received")
+    __slots__ = ("size", "received", "caller")
 
     def __init__(self, size: int) -> None:
         self.size = size
         self.received = time.perf_counter()
+        self.caller = UNKNOWN_CALLER
 
 
 class _Mailbox:
@@ -945,69 +1362,77 @@ async def _subscribe_mailbox(nc: Any, subject: str, mailbox: _Mailbox) -> Any:
     return sub
 
 
-def _envelope(data: bytes) -> Optional[dict]:
-    """Decode a received message, or None for one that is not an envelope."""
+def _open_or_warn(identified: bool, subject: str, data: bytes, log: Any) -> Optional[tuple[dict, Identity]]:
+    """_open_message, or log and return None for a message no handler may see."""
     try:
-        e = _decode(data)
+        return _open_message(identified, subject, data)
+    except _ForeignMessage:
+        log.warn("message dropped: it is not what its subject says", subject=subject)
     except ValueError:
-        return None
-    return e if isinstance(e, dict) else None
-
-
-def _as_envelope(data: bytes, log: Any, subject: str) -> Optional[dict]:
-    """Decode a received message, or log and return None for one that is not an envelope."""
-    e = _envelope(data)
-    if e is None:
         log.warn("dropping a message that is not an envelope", subject=subject)
-    return e
+    return None
 
 
 async def _read_mailbox(sub: Any, mailbox: _Mailbox, log: Any,
                         on_call: Callable[[dict, Any, _Letter], Any],
-                        on_cast: Callable[[dict, _Letter], Any]) -> None:
+                        on_cast: Callable[[dict, _Letter], Any], identified: bool = False) -> None:
     """The reading task of a mailbox subscription: every call and cast is admitted or turned away
     the moment it is read, before it is decoded. An admitted one goes to on_call / on_cast (which
     queue it, or answer it at once and release it); a call that does not fit is answered
     "overloaded" right here, a cast is dropped - neither reaches a handler. Anything else on the
-    subject (info) is out of band and ignored. Reading stops when the mailbox closes."""
+    subject (info) is out of band and ignored. Reading stops when the mailbox closes.
+
+    With identities on the verb is followed by the caller and the operation, and a message that does not
+    stand by them, or wants its reply anywhere but in an inbox of its caller, is dropped unanswered."""
     async for msg in sub.messages:
         if mailbox.closed:
             return
-        verb = msg.subject.rsplit(".", 1)[-1]
+        if identified:
+            sent = _parse_from(msg.subject)
+            verb = sent.verb if sent is not None else ""
+            if not _may_answer(msg):
+                log.warn("message dropped: it wants its reply elsewhere than in an inbox of its sender",
+                         subject=msg.subject)
+                continue
+        else:
+            verb = msg.subject.rsplit(".", 1)[-1]
         size = len(msg.data)
         if verb == "call":
             letter = mailbox.admit(size)
             if letter is None:
                 if msg.reply:
                     mailbox.refuse_call()
-                    await _answer_overloaded(msg, mailbox, log)
+                    await _answer_overloaded(msg, mailbox, log, identified)
                 else:
                     mailbox.drop_cast()  # nobody waits for the answer: it goes as a cast does
                 continue
-            e = _as_envelope(msg.data, log, msg.subject)
-            if e is None:
+            opened = _open_or_warn(identified, msg.subject, msg.data, log)
+            if opened is None:
                 mailbox.release(letter)
                 continue
+            e, letter.caller = opened
             await _maybe(on_call(e, msg, letter))
         elif verb == "cast":
             letter = mailbox.admit(size)
             if letter is None:
                 mailbox.drop_cast()  # not even decoded: under a flood this is the cheap path
                 continue
-            e = _as_envelope(msg.data, log, msg.subject)
-            if e is None:
+            opened = _open_or_warn(identified, msg.subject, msg.data, log)
+            if opened is None:
                 mailbox.release(letter)
                 continue
+            e, letter.caller = opened
             await _maybe(on_cast(e, letter))
 
 
-async def _answer_overloaded(msg: Any, mailbox: _Mailbox, log: Any) -> None:
-    """Answer a call the mailbox refused (it is counted already). A payload that is not an envelope
+async def _answer_overloaded(msg: Any, mailbox: _Mailbox, log: Any, identified: bool = False) -> None:
+    """Answer a call the mailbox refused (it is counted already). A message no handler may see
     is not answered, as an admitted one would not be either. An answer that cannot be sent - the
     connection is reconnecting with its buffer full, or closed - is only logged: the caller times
     out instead, and the reading task must go on, or the thrall would heartbeat on while deaf."""
-    e = _envelope(msg.data)
-    if e is None:
+    try:
+        e, _ = _open_message(identified, msg.subject, msg.data)
+    except ValueError:
         return
     try:
         await msg.respond(_encode(_overloaded_reply(e, mailbox.limits.max, mailbox.limits.max_bytes)))
@@ -1218,13 +1643,18 @@ _known_mailboxes: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDict
 
 async def _send_confirmed_cast(nc: Any, app: str, trace: str, target: str, op: str, payload: Any,
                                timeout: float, idempotency_key: str | None) -> None:
+    subject = _cast_subject(nc, app, target, op)
+    own = _owners.get(nc)
     deadline = time.monotonic() + timeout
     stream = _stream(app, target)
     await _ensure_mailbox(nc, stream, target, deadline)
     e = _cast_envelope(trace, target, op, payload, idempotency_key)
-    headers = {_DEDUP_HEADER: idempotency_key} if idempotency_key else None
+    # The stream drops a second message with the same id, whoever sent it, so the key has to be the
+    # sender's own here as well.
+    msg_id = _scope_key(Identity(own.name) if own is not None else UNKNOWN_CALLER, idempotency_key or "")
+    headers = {_DEDUP_HEADER: msg_id} if msg_id else None
     # stream= makes the server reject the write unless the target's mailbox is the one storing it.
-    await nc.jetstream().publish(_sub_cast(app, target), _encode(e), timeout=_remaining(deadline),
+    await nc.jetstream().publish(subject, _encode(e), timeout=_remaining(deadline),
                                  stream=stream, headers=headers)
 
 
@@ -1480,7 +1910,7 @@ class _DurableConsumer:
         """Create the durable consumer, or attach to the one that exists; None when neither works."""
         try:
             return await self._nc.jetstream().pull_subscribe(
-                _sub_cast(self._app, self._name),
+                _receive_subject(self._nc, _sub_cast(self._app, self._name)),
                 durable=self._name,
                 stream=_stream(self._app, self._name),
                 config=ConsumerConfig(
@@ -1523,11 +1953,12 @@ class _DurableConsumer:
     async def _take_turn(self, m: Any, letter: _Letter) -> None:
         """Handle the cast m, whose turn has come, and settle it: acked once its handler is done,
         or terminated without one when it is poison. Ends its letter either way."""
-        e = _as_envelope(m.data, self._log, m.subject)
-        if e is None:
+        opened = _open_or_warn(self._nc in _owners, m.subject, m.data, self._log)
+        if opened is None:
             self._mailbox.release(letter)  # acked all the same, or it would come back forever
             await self._ack(m)
             return
+        e, letter.caller = opened
 
         # A redelivered cast's handler may have crashed the thrall: count this start, or give up.
         meta = m.metadata
@@ -1758,11 +2189,19 @@ class SpawnSpec:
     # The other way to start: an argv run directly, without a shell, so its arguments reach the program
     # as written. Last, so that the fields before it keep their positions for positional callers.
     exec: list[str] = field(default_factory=list)
+    # With identities on (the lord refuses them otherwise). calls and grants cannot exceed those of the
+    # parent, except that the child may call its parent.
+    calls: list[str] = field(default_factory=list)  # whom the child may call: "memory", "registry:describe", "*"
+    grants: list[str] = field(default_factory=list)  # "kv" and "spawn"
+    event_log_use: str = ""  # required with event_log: "audit" writes it, "rebuild" also reads it back
 
     def __post_init__(self) -> None:
         # A string is a sequence too: it would go out as an argv of single characters.
         if isinstance(self.exec, (str, bytes)):
             raise TypeError("SpawnSpec.exec must be a list of arguments, not a string; use cmd for a shell command line")
+        for what in ("calls", "grants"):
+            if isinstance(getattr(self, what), (str, bytes)):
+                raise TypeError(f"SpawnSpec.{what} must be a list, not a string")
 
     def _payload(self) -> dict:
         # Omit empty optional fields for wire parity with the Go/TS json (omitempty).
@@ -1783,6 +2222,12 @@ class SpawnSpec:
             p["mailbox_max_bytes"] = self.mailbox_max_bytes
         if self.max_deliver:
             p["max_deliver"] = self.max_deliver
+        if self.calls:
+            p["calls"] = list(self.calls)
+        if self.grants:
+            p["grants"] = list(self.grants)
+        if self.event_log_use:
+            p["event_log_use"] = self.event_log_use
         return p
 
 
@@ -1791,7 +2236,7 @@ async def _lord_control(nc: Any, op: str, payload: Any, timeout: float) -> Any:
     # or raise RuntimeError with the lord's refusal.
     req = {"v": 1, "id": _next_id(), "kind": "ctl", "op": op, "payload": payload,
            "ts": int(time.time() * 1000)}
-    msg = await nc.request(_sub_lord_ctl(), _encode(req), timeout=timeout)
+    msg = await _request(nc, _lord_ctl_subject(nc), _encode(req), timeout)
     reply = _decode(msg.data)
     if reply.get("status") == "error":
         raise CallError(reply.get("error"))
@@ -1856,7 +2301,7 @@ class Client:
                     not_after_ms: Optional[float]) -> Any:
         """call, with the wait for the target also ending at not_after_ms: the deadline of the
         message a handler is handling (Ctx.call)."""
-        subject = _sub_call(app or self.app, target)
+        subject = _call_subject(self._nc, app or self.app, target, op)
         call_trace = _or_new_trace(trace or self._trace)  # one trace for every attempt: one operation
         body = payload if payload is not None else {}
 
@@ -1869,7 +2314,7 @@ class Client:
             deadline = _deadline_after(now_ms, timeout)
             if deadline is not None:
                 req["deadline"] = deadline
-            msg = await self._nc.request(subject, _encode(req), timeout=timeout)
+            msg = await _request(self._nc, subject, _encode(req), timeout)
             reply = _decode(msg.data)
             if reply.get("status") == "error":
                 raise CallError(reply.get("error"))
@@ -1886,8 +2331,9 @@ class Client:
         """Fire-and-forget (GenServer.cast): it says nothing about whether the target received or
         handled the message. idempotency_key: on an idempotent thrall a duplicate cast with the
         same key is skipped. See AE-077."""
+        subject = _cast_subject(self._nc, app or self.app, target, op)
         e = _cast_envelope(_or_new_trace(trace or self._trace), target, op, payload, idempotency_key)
-        await self._nc.publish(_sub_cast(app or self.app, target), _encode(e))
+        await self._nc.publish(subject, _encode(e))
 
     async def cast_confirmed(self, target: str, op: str, payload: Any = None, timeout: float = 5.0,
                              idempotency_key: str | None = None, app: str | None = None,
@@ -1935,6 +2381,12 @@ class Ctx:
     # for strict single-writer against an external resource, send this epoch with every write and
     # have the resource reject a lower one - the write-side fencing token pattern (DESIGN §14).
     singleton_epoch: int = 0
+    # caller is who sent the message being handled, as the bus enforced it: caller.is_("runner"),
+    # caller.name, caller.operator, or str(caller) for a log. It is unknown on the Ctx from init, for a
+    # timer of the thrall's own, and whenever identities are off; never is it a name the sender merely
+    # claimed. The limits are in the manifest: a thrall with a right that makes it a trusted one (durable,
+    # a rebuilt event log, the grants kv and spawn) could still send under a foreign name.
+    caller: Identity = UNKNOWN_CALLER
     # _deadline is the instant (Unix ms) the sender of the message being handled stops waiting for
     # it: the deadline of a call, None for anything else (a cast, a timer, an event, the Ctx from
     # init). It bounds how long ctx.call may wait for a target to come up (wait_for_target). Mirrors
@@ -1942,14 +2394,15 @@ class Ctx:
     _deadline: Optional[float] = field(default=None, repr=False)
 
     def _for_message(self, trace: Optional[str], msg_id: Optional[str] = None,
-                     deadline: Optional[float] = None) -> "Ctx":
+                     deadline: Optional[float] = None, caller: Identity = UNKNOWN_CALLER) -> "Ctx":
         """The Ctx for the handler of one message: a copy carrying the message's trace (a fresh one
-        when it has none), its id and its deadline. The copy is what keeps messages apart from each
+        when it has none), its id, its deadline and who sent it. The copy is what keeps messages apart from each
         other and from the Ctx that init may have kept. It takes along attributes init added."""
         ctx = copy.copy(self)
         ctx.trace = _or_new_trace(trace or "")
         ctx.msg_id = msg_id or ""
         ctx._deadline = deadline
+        ctx.caller = caller
         return ctx
 
     def _client(self) -> Client:
@@ -2089,12 +2542,10 @@ async def start(defn: ThrallDef) -> None:
     if defn.init is None:
         raise RuntimeError(f"thrall {name}: init is required")
     durable = os.environ.get("AETHER_DURABLE") == "1"
-    ca = os.environ.get("AETHER_NATS_CA")
-    nkey_seed = os.environ.get("AETHER_NATS_NKEY_SEED")
 
     log = new_logger(component="thrall", app=app, name=name)
     mailbox = _Mailbox(_MailboxLimits.from_env(), log)
-    nc = await nats.connect(url, **_connect_kwargs(name, ca, nkey_seed, _nats_error_cb(mailbox)))
+    nc = await _connect(url, name, _nats_error_cb(mailbox))
     ctx = Ctx(nats=nc, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
     state = await _maybe(defn.init(ctx))
 
@@ -2188,13 +2639,13 @@ async def start(defn: ThrallDef) -> None:
                     return
                 mailbox.started()
                 ran = True
-                msg_ctx = ctx._for_message(e.get("trace"), e.get("id"), _call_deadline(e))
+                msg_ctx = ctx._for_message(e.get("trace"), e.get("id"), _call_deadline(e), letter.caller)
                 ctx.log.debug("handling call", op=e.get("op"), trace=msg_ctx.trace)
                 handler = defn.handle_call.get(e.get("op"))
                 if handler is None:
                     await respond(msg, e, _err_reply(e, ERR_UNKNOWN_OP, f"unknown call op: {e.get('op')}"))
                     return
-                dkey = _dedup_key(e) if dedup is not None else ""  # empty -> not deduped
+                dkey = _scope_key(letter.caller, _dedup_key(e)) if dedup is not None else ""  # empty -> not deduped
                 if dkey:
                     cached, seen = dedup.get(dkey)
                     if seen:
@@ -2227,7 +2678,7 @@ async def start(defn: ThrallDef) -> None:
 
     def pooled_call(e: dict, msg, letter: _Letter) -> None:
         async def handle() -> None:
-            req_ctx = ctx._for_message(e.get("trace"), e.get("id"), _call_deadline(e))
+            req_ctx = ctx._for_message(e.get("trace"), e.get("id"), _call_deadline(e), letter.caller)
             ctx.log.debug("handling call", op=e.get("op"), trace=req_ctx.trace)
             handler = defn.handle_call.get(e.get("op"))
             if handler is None:
@@ -2263,11 +2714,11 @@ async def start(defn: ThrallDef) -> None:
             async with lock:
                 mailbox.started()
                 ran = True
-                msg_ctx = ctx._for_message(e.get("trace"), e.get("id"))  # no deadline: nobody waits for a cast
+                msg_ctx = ctx._for_message(e.get("trace"), e.get("id"), caller=letter.caller)  # no deadline: nobody waits for a cast
                 ctx.log.debug("handling cast", op=e.get("op"), trace=msg_ctx.trace)
                 handler = defn.handle_cast.get(e.get("op"))
                 if handler is not None:
-                    dkey = _dedup_key(e) if dedup is not None else ""  # empty -> not deduped
+                    dkey = _scope_key(letter.caller, _dedup_key(e)) if dedup is not None else ""  # empty -> not deduped
                     if dkey:
                         _, seen = dedup.get(dkey)
                         if seen:
@@ -2307,7 +2758,7 @@ async def start(defn: ThrallDef) -> None:
 
     if durable:
         # Durable: call/info over core, cast via a durable JetStream consumer.
-        call_sub = await _subscribe_mailbox(nc, _sub_call(app, name), mailbox)
+        call_sub = await _subscribe_mailbox(nc, _receive_subject(nc, _sub_call(app, name)), mailbox)
         info_sub = await nc.subscribe(_sub_info(app, name))
         inbound += [call_sub, info_sub]
 
@@ -2316,14 +2767,14 @@ async def start(defn: ThrallDef) -> None:
                 pass  # TODO handle_info
 
         consumer = asyncio.create_task(_DurableConsumer(nc, app, name, mailbox, log, process_cast).run())
-        tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast)))
+        tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast, nc in _owners)))
         tasks.append(asyncio.create_task(info_loop()))
         tasks.append(consumer)
     else:
         # Non-durable: a single wildcard subscription (call/cast/info) -> FIFO.
-        data_sub = await _subscribe_mailbox(nc, _sub_data(app, name), mailbox)
+        data_sub = await _subscribe_mailbox(nc, _receive_subject(nc, _sub_data(app, name)), mailbox)
         inbound.append(data_sub)
-        tasks.append(asyncio.create_task(_read_mailbox(data_sub, mailbox, log, on_call, on_cast)))
+        tasks.append(asyncio.create_task(_read_mailbox(data_sub, mailbox, log, on_call, on_cast, nc in _owners)))
 
     # ctl: controlled shutdown from the lord (drain / shutdown)
     ctl_sub = await nc.subscribe(_sub_ctl(name))
@@ -2744,20 +3195,21 @@ class _Machine:
                 ran = True
                 if gen is not None and gen != self._timeout_gen:
                     return  # superseded timeout
-                await self._dispatch(ev, req, respond)
+                await self._dispatch(ev, req, respond, letter.caller)
         finally:
             if ran:
                 self.mailbox.finish(letter)
             else:  # dropped past its deadline, or cancelled while it waited for the lock
                 self.mailbox.release(letter)
 
-    async def _dispatch(self, ev: Event, req, respond) -> None:
+    async def _dispatch(self, ev: Event, req, respond, caller: Identity) -> None:
         envelope = req or {}
         ctx = self.ctx._for_message(
             None if ev.kind == "timeout" else envelope.get("trace"),
             envelope.get("id"),
             # Only a call has a caller waiting for it; a cast and a timeout event have none.
             _call_deadline(envelope) if ev.kind == "call" else None,
+            caller,
         )
         self.log.debug("fsm event", state=self.cur, op=ev.op, kind=ev.kind, trace=ctx.trace)
 
@@ -2860,12 +3312,10 @@ async def start_fsm(defn: FSM) -> None:
     if defn.initial not in defn.states:
         raise RuntimeError(f"fsm {name}: initial state {defn.initial} is not in states")
     durable = os.environ.get("AETHER_DURABLE") == "1"
-    ca = os.environ.get("AETHER_NATS_CA")
-    nkey_seed = os.environ.get("AETHER_NATS_NKEY_SEED")
 
     log = new_logger(component="thrall", app=app, name=name)
     mailbox = _Mailbox(_MailboxLimits.from_env(), log)
-    nc = await nats.connect(url, **_connect_kwargs(name, ca, nkey_seed, _nats_error_cb(mailbox)))
+    nc = await _connect(url, name, _nats_error_cb(mailbox))
     ctx = Ctx(nats=nc, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
     data = await _maybe(defn.init(ctx))
     m = _Machine(defn, ctx, data, log, mailbox)
@@ -2900,7 +3350,7 @@ async def start_fsm(defn: FSM) -> None:
     consumer: Optional[asyncio.Task] = None  # the durable consumer's task; a drain waits for it
 
     if durable:
-        call_sub = await _subscribe_mailbox(nc, _sub_call(app, name), mailbox)
+        call_sub = await _subscribe_mailbox(nc, _receive_subject(nc, _sub_call(app, name)), mailbox)
         info_sub = await nc.subscribe(_sub_info(app, name))
         inbound += [call_sub, info_sub]
 
@@ -2909,13 +3359,13 @@ async def start_fsm(defn: FSM) -> None:
                 pass  # info is out-of-band; not an FSM event yet
 
         consumer = asyncio.create_task(_DurableConsumer(nc, app, name, mailbox, log, durable_cast).run())
-        tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast)))
+        tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast, nc in _owners)))
         tasks.append(asyncio.create_task(info_loop()))
         tasks.append(consumer)
     else:
-        data_sub = await _subscribe_mailbox(nc, _sub_data(app, name), mailbox)
+        data_sub = await _subscribe_mailbox(nc, _receive_subject(nc, _sub_data(app, name)), mailbox)
         inbound.append(data_sub)
-        tasks.append(asyncio.create_task(_read_mailbox(data_sub, mailbox, log, on_call, on_cast)))
+        tasks.append(asyncio.create_task(_read_mailbox(data_sub, mailbox, log, on_call, on_cast, nc in _owners)))
 
     ctl_sub = await nc.subscribe(_sub_ctl(name))
 
@@ -3022,17 +3472,17 @@ class _EventBus:
             async with self._lock:
                 self.mailbox.started()
                 ran = True
-                await self._dispatch(ev, trace)
+                await self._dispatch(ev, trace, letter.caller)
         finally:
             if ran:
                 self.mailbox.finish(letter)
             else:  # cancelled while it waited for the lock
                 self.mailbox.release(letter)
 
-    async def _dispatch(self, ev: Event, trace: str) -> None:
+    async def _dispatch(self, ev: Event, trace: str, caller: Identity) -> None:
         # One Ctx per event, shared by its handlers. An event is a notification, not a command, so it
         # carries no message id, and it is a cast, so nobody waits for it.
-        ctx = self.ctx._for_message(trace)
+        ctx = self.ctx._for_message(trace, caller=caller)
         self.log.debug("event", op=ev.op, handlers=len(self.defn.handlers), trace=ctx.trace)
         for hname, h in self.defn.handlers.items():
             try:
@@ -3057,12 +3507,10 @@ async def start_event(defn: EventManager) -> None:
         if not callable(getattr(h, "handle_event", None)):
             raise RuntimeError(f"event manager {name}: handler {hname} has no handle_event")
     durable = os.environ.get("AETHER_DURABLE") == "1"
-    ca = os.environ.get("AETHER_NATS_CA")
-    nkey_seed = os.environ.get("AETHER_NATS_NKEY_SEED")
 
     log = new_logger(component="thrall", app=app, name=name)
     mailbox = _Mailbox(_MailboxLimits.from_env(), log)
-    nc = await nats.connect(url, **_connect_kwargs(name, ca, nkey_seed, _nats_error_cb(mailbox)))
+    nc = await _connect(url, name, _nats_error_cb(mailbox))
     ctx = Ctx(nats=nc, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
     states: dict = {}
     for hname, h in defn.handlers.items():
@@ -3099,7 +3547,7 @@ async def start_event(defn: EventManager) -> None:
     consumer: Optional[asyncio.Task] = None  # the durable consumer's task; a drain waits for it
 
     if durable:
-        call_sub = await _subscribe_mailbox(nc, _sub_call(app, name), mailbox)
+        call_sub = await _subscribe_mailbox(nc, _receive_subject(nc, _sub_call(app, name)), mailbox)
         info_sub = await nc.subscribe(_sub_info(app, name))
         inbound += [call_sub, info_sub]
 
@@ -3108,13 +3556,13 @@ async def start_event(defn: EventManager) -> None:
                 pass  # info is out-of-band; not an event yet
 
         consumer = asyncio.create_task(_DurableConsumer(nc, app, name, mailbox, log, durable_cast).run())
-        tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast)))
+        tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast, nc in _owners)))
         tasks.append(asyncio.create_task(info_loop()))
         tasks.append(consumer)
     else:
-        data_sub = await _subscribe_mailbox(nc, _sub_data(app, name), mailbox)
+        data_sub = await _subscribe_mailbox(nc, _receive_subject(nc, _sub_data(app, name)), mailbox)
         inbound.append(data_sub)
-        tasks.append(asyncio.create_task(_read_mailbox(data_sub, mailbox, log, on_call, on_cast)))
+        tasks.append(asyncio.create_task(_read_mailbox(data_sub, mailbox, log, on_call, on_cast, nc in _owners)))
 
     ctl_sub = await nc.subscribe(_sub_ctl(name))
 
@@ -3198,6 +3646,9 @@ async def rebuild(ctx: "Ctx", initial: Any, fold: Callable) -> Any:
 async def _replay_event_log(ctx: "Ctx", initial: Any, fold: Callable, fetch_timeout: float) -> Any:
     """rebuild with the fetch timeout as a parameter, so tests of a stalled or cut-short replay
     need not sit out the production wait."""
+    own = _owners.get(ctx.nats)
+    if own is not None:
+        own.check_replay()
     js = ctx.nats.jetstream()
     stream = _stream_evt(ctx.app, ctx.name)
     try:
@@ -3318,10 +3769,8 @@ async def start_edge(defn: EdgeDef) -> None:
     name = defn.name or env_name
     if defn.run is None:
         raise RuntimeError(f"edge {name}: run is required")
-    ca = os.environ.get("AETHER_NATS_CA")
-    nkey_seed = os.environ.get("AETHER_NATS_NKEY_SEED")
 
-    nc = await nats.connect(url, **_connect_kwargs(name, ca, nkey_seed))
+    nc = await _connect(url, name)
     ctx = Ctx(nats=nc, name=name, app=app, log=new_logger(component="thrall", app=app, name=name), singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
 
     if defn.init is not None:

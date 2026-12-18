@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { unknownCaller } from "./identity";
 import { createEventBus, startEvent, type EventManagerDef, type EventBus } from "./event";
 import { newLogger } from "./log";
 import { type Ctx } from "./thrall";
@@ -12,6 +13,7 @@ function testCtx(): Ctx {
     log: newLogger({ component: "test" }, { level: "error", format: "json", write: () => {} }),
     trace: "",
     msgId: "",
+    caller: unknownCaller,
     singletonEpoch: 0,
     call: (() => Promise.resolve(undefined)) as Ctx["call"],
     cast: () => {},

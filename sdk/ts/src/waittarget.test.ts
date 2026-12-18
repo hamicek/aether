@@ -90,6 +90,8 @@ const ok = (req: Envelope): Envelope => ({ v: 1, id: req.id, kind: "reply", stat
 // TIMING_SLACK_MS is what a timing assertion allows on top of the ideal: timers overrun, and a
 // loaded CI runner overruns them more.
 const TIMING_SLACK_MS = 300;
+// A timer may fire a moment early by the clock the tests measure with, which counts whole milliseconds.
+const TIMER_EARLY_MS = 10;
 
 const noResponders = () => Object.assign(new Error("503"), { code: ErrorCode.NoResponders });
 
@@ -102,7 +104,7 @@ test("a target that comes up a second later is reached, and the caller is told i
   try {
     const got = await new Client(nc!, "os").call<string>("registry", "lookup", {}, { waitForTargetMs: 3000, trace: "boot-1", ...told });
     expect(got).toBe("up");
-    expect(Date.now() - start).toBeGreaterThanOrEqual(1000);
+    expect(Date.now() - start).toBeGreaterThanOrEqual(1000 - TIMER_EARLY_MS);
     expect(told.seen.length).toBeGreaterThan(0);
     expect(target!.received.map((r) => r.trace)).toEqual(["boot-1"]); // the call that got through carries the caller's trace
   } finally {
@@ -134,7 +136,7 @@ test("a target that never comes up: after the wait, the same no responders as wi
   const waited = Date.now() - start;
   expect(err).not.toBeInstanceOf(CallError);
   expect(err.code).toBe(ErrorCode.NoResponders);
-  expect(waited).toBeGreaterThanOrEqual(maxWait);
+  expect(waited).toBeGreaterThanOrEqual(maxWait - TIMER_EARLY_MS);
   expect(waited).toBeLessThanOrEqual(maxWait + TIMING_SLACK_MS);
   expect(told.seen.length).toBeGreaterThan(0);
 });

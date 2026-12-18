@@ -1,0 +1,724 @@
+{
+  "op_tokens": [
+    {
+      "op": "search",
+      "token": "search"
+    },
+    {
+      "op": "get_all-2",
+      "token": "get_all-2"
+    },
+    {
+      "op": "",
+      "token": "="
+    },
+    {
+      "op": "a.b",
+      "token": "a=2Eb"
+    },
+    {
+      "op": "*",
+      "token": "=2A"
+    },
+    {
+      "op": ">",
+      "token": "=3E"
+    },
+    {
+      "op": "a=b",
+      "token": "a=3Db"
+    },
+    {
+      "op": "č",
+      "token": "=C4=8D"
+    },
+    {
+      "op": "a b",
+      "token": "a=20b"
+    },
+    {
+      "op": "=",
+      "token": "=3D"
+    },
+    {
+      "op": "=2E",
+      "token": "=3D2E"
+    },
+    {
+      "op": "\u0000",
+      "token": "=00"
+    },
+    {
+      "op": "\n",
+      "token": "=0A"
+    },
+    {
+      "op": "😀",
+      "token": "=F0=9F=98=80"
+    },
+    {
+      "op": "�",
+      "token": "=EF=BF=BD"
+    },
+    {
+      "op": "A/z:0",
+      "token": "A=2Fz=3A0"
+    }
+  ],
+  "addressed": [
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "search",
+      "call": "aether.demo.counter.call.runner.search",
+      "cast": "aether.demo.counter.cast.runner.search"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "get_all-2",
+      "call": "aether.demo.counter.call.runner.get_all-2",
+      "cast": "aether.demo.counter.cast.runner.get_all-2"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "",
+      "call": "aether.demo.counter.call.runner.=",
+      "cast": "aether.demo.counter.cast.runner.="
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "a.b",
+      "call": "aether.demo.counter.call.runner.a=2Eb",
+      "cast": "aether.demo.counter.cast.runner.a=2Eb"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "*",
+      "call": "aether.demo.counter.call.runner.=2A",
+      "cast": "aether.demo.counter.cast.runner.=2A"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": ">",
+      "call": "aether.demo.counter.call.runner.=3E",
+      "cast": "aether.demo.counter.cast.runner.=3E"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "a=b",
+      "call": "aether.demo.counter.call.runner.a=3Db",
+      "cast": "aether.demo.counter.cast.runner.a=3Db"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "č",
+      "call": "aether.demo.counter.call.runner.=C4=8D",
+      "cast": "aether.demo.counter.cast.runner.=C4=8D"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "a b",
+      "call": "aether.demo.counter.call.runner.a=20b",
+      "cast": "aether.demo.counter.cast.runner.a=20b"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "=",
+      "call": "aether.demo.counter.call.runner.=3D",
+      "cast": "aether.demo.counter.cast.runner.=3D"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "=2E",
+      "call": "aether.demo.counter.call.runner.=3D2E",
+      "cast": "aether.demo.counter.cast.runner.=3D2E"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "\u0000",
+      "call": "aether.demo.counter.call.runner.=00",
+      "cast": "aether.demo.counter.cast.runner.=00"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "\n",
+      "call": "aether.demo.counter.call.runner.=0A",
+      "cast": "aether.demo.counter.cast.runner.=0A"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "😀",
+      "call": "aether.demo.counter.call.runner.=F0=9F=98=80",
+      "cast": "aether.demo.counter.cast.runner.=F0=9F=98=80"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "�",
+      "call": "aether.demo.counter.call.runner.=EF=BF=BD",
+      "cast": "aether.demo.counter.cast.runner.=EF=BF=BD"
+    },
+    {
+      "target": "counter",
+      "caller": "runner",
+      "op": "A/z:0",
+      "call": "aether.demo.counter.call.runner.A=2Fz=3A0",
+      "cast": "aether.demo.counter.cast.runner.A=2Fz=3A0"
+    }
+  ],
+  "received": {
+    "data": "aether.demo.counter.*.*.*",
+    "calls": "aether.demo.counter.call.*.*",
+    "casts": "aether.demo.counter.cast.*.*",
+    "lord_ctl": "aether._lord.ctl.counter",
+    "inbox": "_INBOX.id.counter"
+  },
+  "parsed": [
+    {
+      "subject": "aether.demo.counter.call.runner.get",
+      "verb": "call",
+      "caller": "runner",
+      "op": "get",
+      "is_op": true
+    },
+    {
+      "subject": "aether.demo.counter.call.runner.get",
+      "verb": "call",
+      "caller": "runner",
+      "op": "set",
+      "is_op": false
+    },
+    {
+      "subject": "aether.demo.counter.cast._operator.a=2Eb",
+      "verb": "cast",
+      "caller": "_operator",
+      "op": "a.b",
+      "is_op": true
+    },
+    {
+      "subject": "aether.demo.counter.cast.runner.a=2Eb",
+      "verb": "cast",
+      "caller": "runner",
+      "op": "a=2Eb",
+      "is_op": false
+    },
+    {
+      "subject": "aether.demo.counter.cast.runner.=",
+      "verb": "cast",
+      "caller": "runner",
+      "op": "",
+      "is_op": true
+    },
+    {
+      "subject": "aether.demo.counter.call",
+      "op": "",
+      "is_op": false
+    },
+    {
+      "subject": "aether.demo.counter.evt",
+      "op": "",
+      "is_op": false
+    },
+    {
+      "subject": "aether.demo.counter.evt.x.y",
+      "op": "y",
+      "is_op": false
+    },
+    {
+      "subject": "aether.demo.counter.info.runner.get",
+      "op": "get",
+      "is_op": false
+    },
+    {
+      "subject": "x.demo.counter.call.runner.get",
+      "op": "get",
+      "is_op": false
+    },
+    {
+      "subject": "aether.demo.counter.call.runner",
+      "op": "runner",
+      "is_op": false
+    },
+    {
+      "subject": "aether.demo.counter.call.runner.get.x",
+      "op": "get",
+      "is_op": false
+    },
+    {
+      "subject": "",
+      "op": "",
+      "is_op": false
+    }
+  ],
+  "inboxes": [
+    {
+      "caller": "runner",
+      "subject": "_INBOX.id.runner.x",
+      "own": true
+    },
+    {
+      "caller": "runner",
+      "subject": "_INBOX.id.runner.x.y",
+      "own": true
+    },
+    {
+      "caller": "runner",
+      "subject": "_INBOX.id.runner",
+      "own": false
+    },
+    {
+      "caller": "runner",
+      "subject": "_INBOX.id.runner.",
+      "own": false
+    },
+    {
+      "caller": "runner",
+      "subject": "_INBOX.id.runner2.x",
+      "own": false
+    },
+    {
+      "caller": "runner",
+      "subject": "_INBOX.id.memory.x",
+      "own": false
+    },
+    {
+      "caller": "runner",
+      "subject": "_INBOX.x",
+      "own": false
+    },
+    {
+      "caller": "runner",
+      "subject": "aether.demo.counter.call.runner.get",
+      "own": false
+    },
+    {
+      "caller": "runner",
+      "subject": "",
+      "own": false
+    }
+  ],
+  "rules": [
+    {
+      "calls": [],
+      "target": "memory",
+      "op": "find",
+      "allowed": false
+    },
+    {
+      "calls": [
+        "memory"
+      ],
+      "target": "memory",
+      "op": "find",
+      "allowed": true
+    },
+    {
+      "calls": [
+        "memory"
+      ],
+      "target": "memory",
+      "op": "",
+      "allowed": true
+    },
+    {
+      "calls": [
+        "memory"
+      ],
+      "target": "memory2",
+      "op": "find",
+      "allowed": false
+    },
+    {
+      "calls": [
+        "registry:describe",
+        "memory"
+      ],
+      "target": "registry",
+      "op": "describe",
+      "allowed": true
+    },
+    {
+      "calls": [
+        "registry:describe"
+      ],
+      "target": "registry",
+      "op": "unregister",
+      "allowed": false
+    },
+    {
+      "calls": [
+        "registry:describe"
+      ],
+      "target": "registry",
+      "op": "",
+      "allowed": false
+    },
+    {
+      "calls": [
+        "registry:a:b"
+      ],
+      "target": "registry",
+      "op": "a:b",
+      "allowed": true
+    },
+    {
+      "calls": [
+        "*"
+      ],
+      "target": "anything",
+      "op": "at all",
+      "allowed": true
+    },
+    {
+      "calls": [
+        "*:ping"
+      ],
+      "target": "anything",
+      "op": "ping",
+      "allowed": true
+    },
+    {
+      "calls": [
+        "*:ping"
+      ],
+      "target": "anything",
+      "op": "pong",
+      "allowed": false
+    }
+  ],
+  "bad_rules": [
+    "",
+    ":op",
+    "memory:",
+    "a.b",
+    ">",
+    "mem*",
+    "a b",
+    "č"
+  ],
+  "identities": [
+    {
+      "caller": "runner",
+      "name": "runner",
+      "operator": false,
+      "known": true,
+      "text": "runner",
+      "key": "order-42",
+      "scoped": "runner/order-42"
+    },
+    {
+      "caller": "runner",
+      "name": "runner",
+      "operator": false,
+      "known": true,
+      "text": "runner",
+      "key": "",
+      "scoped": ""
+    },
+    {
+      "caller": "_operator",
+      "name": "",
+      "operator": true,
+      "known": true,
+      "text": "_operator",
+      "key": "order-42",
+      "scoped": "_operator/order-42"
+    },
+    {
+      "caller": "",
+      "name": "",
+      "operator": false,
+      "known": false,
+      "text": "unknown",
+      "key": "order-42",
+      "scoped": "order-42"
+    }
+  ],
+  "environment": [
+    "AETHER_NATS_NKEY",
+    "AETHER_RIGHTS"
+  ],
+  "envelopes": [
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\"}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":1}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":-1}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":\"1\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":1.5}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":true}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":[1]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"v\":1e400}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"id\":\"x\"}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"id\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"id\":1}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"id\":{\"a\":1}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"trace\":\"t\"}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"trace\":[\"a\"]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"trace\":false}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"idem\":\"\"}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"idem\":0}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"idem\":{}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"from\":[]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"from\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"to\":7}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"status\":{}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"status\":\"odd\"}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"ts\":1700000000000}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"ts\":\"now\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"ts\":false}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":0}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":9007199254740993}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":{\"toString\":1}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":\"5\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":0.5}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"deadline\":[]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":{}}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":{\"type\":\"a\",\"code\":null,\"message\":\"m\",\"retryable\":true}}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":\"e\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":0}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":[]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":{\"type\":0}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":{\"message\":[]}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"error\":{\"retryable\":0}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"payload\":null}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"payload\":[{\"a\":\"\\ud800\"}]}",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"payload\":NaN}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"payload\":[-Infinity]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"payload\":'a'}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",\"unknown\":[1]}",
+      "ok": true
+    },
+    {
+      "data": "",
+      "ok": false
+    },
+    {
+      "data": " ",
+      "ok": false
+    },
+    {
+      "data": "null",
+      "ok": false
+    },
+    {
+      "data": "5",
+      "ok": false
+    },
+    {
+      "data": "\"get\"",
+      "ok": false
+    },
+    {
+      "data": "[]",
+      "ok": false
+    },
+    {
+      "data": "{}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":null}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"set\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"cast\",\"op\":\"get\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":null,\"op\":\"get\"}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":[\"get\"]}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":[\"call\"],\"op\":\"get\"}",
+      "ok": false
+    },
+    {
+      "data": "﻿{\"kind\":\"call\",\"op\":\"get\"}",
+      "ok": false
+    },
+    {
+      "data": " {\"kind\":\"call\",\"op\":\"get\"}\n",
+      "ok": true
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\"}}",
+      "ok": false
+    },
+    {
+      "data": "{\"kind\":\"call\",\"op\":\"get\",}",
+      "ok": false
+    }
+  ]
+}

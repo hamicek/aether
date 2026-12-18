@@ -7,7 +7,9 @@
 // the casts behind it outlive their AckWait and be delivered a second time.
 
 import { AckPolicy, DeliverPolicy, millis, nanos, type Consumer, type ConsumerMessages, type JsMsg, type NatsConnection } from "nats";
-import { decode, type Envelope } from "./envelope";
+import { jetstreamManagerOf, jetstreamOf } from "./connection";
+import type { Envelope } from "./envelope";
+import { ForeignMessageError, openMessage, ownerOf, parseFrom, receiveOn, type Opened } from "./identity";
 import { subjects } from "./subjects";
 import { maxDeliverFromEnv, openDeliveryLedger } from "./deliveries";
 import type { Logger } from "./log";
@@ -74,6 +76,7 @@ export async function consumeDurableCast(
   const consumer = await attachConsumer(nc, app, name);
   const ledger = await openDeliveryLedger(nc, app, name, maxDeliver, log);
   const taken = new TakenCasts(mailbox, log, await ackWaitMs(consumer, log));
+  const identified = ownerOf(nc) !== undefined;
   const stopping = () => mailbox.closed || nc.isClosed();
 
   // A fetch in progress is cut short the moment the loop is to stop, so an idle durable thrall
@@ -128,16 +131,20 @@ export async function consumeDurableCast(
   // handle runs one cast and only then acknowledges it (at-least-once, in delivery order), unless
   // the ledger finds it poison.
   const handle = async ({ msg, slot }: TakenCast): Promise<void> => {
-    let e: Envelope;
+    let opened: Opened;
     try {
-      e = decode(msg.data);
+      opened = openMessage(identified, parseFrom(msg.subject), msg.data);
     } catch (err) {
-      // Not an envelope: no handler can ever take it, so it is acknowledged rather than redelivered.
-      log.warn("ignoring a durable cast that is not an envelope", { seq: msg.seq, bytes: msg.data.length, err: String(err) });
+      // Not an envelope, or not what its subject says: no handler can ever take it, so it is
+      // acknowledged rather than redelivered.
+      const why = err instanceof ForeignMessageError ? "message dropped: it is not what its subject says" : "ignoring a durable cast that is not an envelope";
+      log.warn(why, { seq: msg.seq, bytes: msg.data.length, err: String(err) });
       mailbox.release(slot);
       acknowledge(msg);
       return;
     }
+    const { e } = opened;
+    slot.caller = opened.caller;
     const attempt = await ledger.begin(msg);
     if (attempt.poison) {
       await giveUp(msg, e, slot, attempt.starts, attempt.end);
@@ -217,12 +224,12 @@ export function readDurableCasts(
 // (it survived the thrall's crash) with its config as it is.
 async function attachConsumer(nc: NatsConnection, app: string, name: string): Promise<Consumer> {
   const stream = subjects.stream(app, name);
-  const jsm = await nc.jetstreamManager();
+  const jsm = await jetstreamManagerOf(nc);
   try {
     await jsm.consumers.add(stream, {
       durable_name: name,
       ack_policy: AckPolicy.Explicit,
-      filter_subject: subjects.cast(app, name),
+      filter_subject: receiveOn.casts(nc, app, name),
       deliver_policy: DeliverPolicy.All,
       ack_wait: nanos(durableAckWaitMs),
       max_ack_pending: durableMaxAckPending,
@@ -230,7 +237,7 @@ async function attachConsumer(nc: NatsConnection, app: string, name: string): Pr
   } catch {
     // the durable consumer already exists - attach to it as it is
   }
-  return nc.jetstream().consumers.get(stream, name);
+  return jetstreamOf(nc).consumers.get(stream, name);
 }
 
 // ackWaitMs is the consumer's own AckWait: the one it was created with, which need not be ours.

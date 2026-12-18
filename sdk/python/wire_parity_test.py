@@ -203,5 +203,70 @@ class WireParity(unittest.TestCase):
         self.assertEqual(aether._DELIVERY_BUCKET, "aether_deliveries")
 
 
+class IdentityParityTest(unittest.TestCase):
+    """What identities mean on the wire, from the cases the Go SDK generates
+    (`go test ./sdk/go/thrall -run TestIdentityGolden -update`)."""
+
+    def setUp(self):
+        self.cases = json.loads(golden("identity/cases"))
+
+    def test_subjects(self):
+        g, app, name = self.cases, "demo", "counter"
+        self.assertGreater(len(g["op_tokens"]), 10)
+        for c in g["op_tokens"]:
+            self.assertEqual(aether._op_token(c["op"]), c["token"], c["op"])
+        for c in g["addressed"]:
+            self.assertEqual(aether._call_from(app, c["target"], c["caller"], c["op"]), c["call"])
+            self.assertEqual(aether._cast_from(app, c["target"], c["caller"], c["op"]), c["cast"])
+        self.assertEqual({
+            "data": aether._from_anyone(aether._sub_data(app, name)),
+            "calls": aether._from_anyone(aether._sub_call(app, name)),
+            "casts": aether._from_anyone(aether._sub_cast(app, name)),
+            "lord_ctl": aether._lord_ctl_from(name),
+            "inbox": aether._identity_inbox(name),
+        }, g["received"])
+
+    def test_envelopes(self):
+        for c in self.cases["envelopes"]:
+            with self.subTest(c["data"]):
+                try:
+                    e, _ = aether._open_message(True, aether._call_from("demo", "counter", "runner", "get"), c["data"].encode())
+                except ValueError:
+                    self.assertFalse(c["ok"])
+                else:
+                    self.assertTrue(c["ok"])
+                    self.assertEqual([f for f, v in e.items() if v is None and f != "payload"], [])
+
+    def test_parsed(self):
+        for c in self.cases["parsed"]:
+            with self.subTest(c["subject"]):
+                sent = aether._parse_from(c["subject"])
+                self.assertEqual(sent is not None, "verb" in c)
+                if sent is not None:
+                    self.assertEqual((sent.verb, sent.caller), (c["verb"], c["caller"]))
+                    self.assertEqual(sent.op == aether._op_token(c["op"]), c["is_op"])
+
+    def test_inboxes(self):
+        for c in self.cases["inboxes"]:
+            self.assertEqual(aether._is_inbox_of(c["caller"], c["subject"]), c["own"], c["subject"])
+        self.assertFalse(aether._is_inbox_of("", "_INBOX.id..x"))
+
+    def test_rules(self):
+        for c in self.cases["rules"]:
+            rules = [aether._parse_rule(entry) for entry in c["calls"]]
+            self.assertEqual(aether._covered(rules, c["target"], c["op"]), c["allowed"], c)
+        for bad in self.cases["bad_rules"]:
+            with self.assertRaises(ValueError, msg=bad):
+                aether._parse_rule(bad)
+
+    def test_callers(self):
+        for c in self.cases["identities"]:
+            who = aether._identity_of(c["caller"])
+            self.assertEqual((who.name, who.operator, who.known, str(who)),
+                             (c["name"], c["operator"], c["known"], c["text"]))
+            self.assertEqual(aether._scope_key(who, c["key"]), c["scoped"])
+        self.assertEqual([aether._ENV_NKEY, aether._ENV_RIGHTS], self.cases["environment"])
+
+
 if __name__ == "__main__":
     unittest.main()

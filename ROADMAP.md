@@ -117,9 +117,9 @@ Still open:
 
 - **Mutual TLS.** The server authenticates clients by nkey over server-side TLS; a
   client-certificate (mTLS) identity is a later opt-in.
-- **Thrall identities beyond the Go SDK and the local bus.** `[identity]` gives every thrall a key of
+- **Thrall identities beyond the local bus, and in C#.** `[identity]` gives every thrall a key of
   its own, rights from the manifest and a verified `ctx.Caller()` (README, "Thrall identities"). The
-  TypeScript, Python and C# SDKs do not support it yet, and it does not combine with an external bus,
+  C# SDK does not support it yet, and it does not combine with an external bus,
   a leaf or `[nats.security]`, whose roles still share one thrall identity.
 - **Deny-based, not an allow-list.** The role permissions allow everything and subtract the
   dangerous subjects (so JetStream and KV keep working); a stricter allow-list is not attempted.

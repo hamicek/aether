@@ -9,6 +9,7 @@ import type { NatsConnection, Subscription } from "nats";
 import { decode, encode, ErrorType, type Envelope, type HeartbeatMetrics, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv } from "./connection";
+import { receiveOn, type Identity } from "./identity";
 import { useConnection } from "./client";
 import { messageCtx, newCtx } from "./ctx";
 import { newLogger, type Logger } from "./log";
@@ -16,14 +17,15 @@ import { startFencingIfSingleton, startLordLivenessFencing } from "./fencing";
 import { Mailbox, mailboxLimitsFromEnv, subscribeMailbox, type MailboxRoutes, type Slot } from "./mailbox";
 import { readDurableCasts } from "./durable";
 import {
-  subscribeVerb,
-  startHeartbeat,
-  okReply,
-  errReply,
   asRefuse,
-  refusedReply,
-  DeadlineGate,
   type Ctx,
+  DeadlineGate,
+  errReply,
+  handlerOf,
+  okReply,
+  refusedReply,
+  startHeartbeat,
+  subscribeVerb,
 } from "./thrall";
 
 // FSM_STATE_OP is a reserved call op the machine answers itself with the current state, so it
@@ -156,11 +158,13 @@ export function createMachine<D>(
     ev: Event,
     req: Envelope | undefined,
     respond: ((reply: Envelope) => void) | undefined,
+    caller: Identity | undefined,
   ): Promise<void> => {
     const ctx = messageCtx(initCtx, {
       trace: ev.kind === "timeout" ? undefined : req?.trace,
       msgId: req?.id,
       deadline: ev.kind === "call" ? req?.deadline : undefined, // nobody waits for a cast or a timeout
+      caller,
     });
     log.debug("fsm event", { state: current, op: ev.op, kind: ev.kind, trace: ctx.trace });
 
@@ -169,7 +173,7 @@ export function createMachine<D>(
       return;
     }
 
-    const r = def.states[current]?.on[ev.op];
+    const r = handlerOf(def.states[current]?.on, ev.op);
     if (!r) {
       unhandled(ev, req, respond, "no_transition", `no transition for op ${ev.op} in state ${current}`);
       return;
@@ -216,7 +220,7 @@ export function createMachine<D>(
       mailbox.started();
       try {
         if (gen !== undefined && gen !== timeoutGen) return; // superseded timeout
-        await dispatch(ev, req, respond);
+        await dispatch(ev, req, respond, slot.caller);
       } finally {
         mailbox.finish(slot);
       }
@@ -253,7 +257,7 @@ export async function startFSM<D>(def: FSMDef<D>): Promise<void> {
   if (typeof def.init !== "function") throw new Error(`fsm ${name}: init is required`);
   if (!def.states[def.initial]) throw new Error(`fsm ${name}: initial state ${def.initial} is not in states`);
   const durable = process.env.AETHER_DURABLE === "1";
-  const nc: NatsConnection = await open(env);
+  const nc: NatsConnection = await open(env, name);
   useConnection(nc);
   const log = newLogger({ component: "thrall", app: env.app, name });
   const ctx = newCtx(nc, env.app, name, log);
@@ -279,13 +283,13 @@ export async function startFSM<D>(def: FSMDef<D>): Promise<void> {
   const inbound: Subscription[] = [];
   let durableCasts: Promise<void> | undefined;
   if (durable) {
-    inbound.push(subscribeMailbox(nc, subjects.call(env.app, name), mailbox, routes, log));
+    inbound.push(subscribeMailbox(nc, receiveOn.calls(nc, env.app, name), mailbox, routes, log));
     inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // info is out-of-band; not an FSM event yet
     // awaits onCast -> processes before ack; a durable cast already holds its place in the mailbox
     // from the moment the reader took it, so no admission rule applies to it
     durableCasts = readDurableCasts(nc, env.app, name, mailbox, log, (e, slot) => onCast(e, slot));
   } else {
-    inbound.push(subscribeMailbox(nc, subjects.data(env.app, name), mailbox, routes, log));
+    inbound.push(subscribeMailbox(nc, receiveOn.data(nc, env.app, name), mailbox, routes, log));
   }
 
   const ctlSub = nc.subscribe(subjects.ctl(name));

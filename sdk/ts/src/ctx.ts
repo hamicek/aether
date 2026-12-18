@@ -5,6 +5,7 @@ import type { NatsConnection } from "nats";
 import { cast, castConfirmed, ctxCall, orNewTrace, startChild, stopChild } from "./client";
 import { setMessageDeadline } from "./deadline";
 import { fenceConfigFromEnv } from "./fencing";
+import { unknownCaller, type Identity } from "./identity";
 import type { Logger } from "./log";
 import { appendEvent } from "./rebuild";
 import type { Ctx } from "./thrall";
@@ -34,6 +35,7 @@ export function newCtx(nc: NatsConnection, app: string, name: string, log: Logge
     log,
     trace: "",
     msgId: "",
+    caller: unknownCaller,
     singletonEpoch: fenceConfigFromEnv()?.epoch ?? 0,
     append: (event, opts) => appendEvent(nc, app, name, event, opts),
     startChild: (spec, opts) => startChild(nc, spec, opts),
@@ -50,6 +52,7 @@ export interface MessageInfo {
   trace?: string; // absent or empty: a fresh one is minted
   msgId?: string; // absent for what is not a command: a timer, an event
   deadline?: number; // of a call only; nobody waits for anything else
+  caller?: Identity; // absent for what nobody sent: a timer
 }
 
 // messageCtx returns the Ctx for the handler of one message: a copy of base that describes the
@@ -63,6 +66,7 @@ export function messageCtx(base: Ctx, message: MessageInfo): Ctx {
   const ctx = own ? { ...base } : base;
   ctx.trace = orNewTrace(message.trace);
   ctx.msgId = message.msgId ?? "";
+  ctx.caller = message.caller ?? unknownCaller;
   setMessageDeadline(ctx, message.deadline);
   if (own) {
     const senders = sendersFor(ctx);

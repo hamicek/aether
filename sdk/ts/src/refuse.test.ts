@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { unknownCaller } from "./identity";
 import { createMachine, type FSMDef } from "./fsm";
 import { newLogger } from "./log";
 import { asRefuse, DeadlineGate, refuse, RefuseError, refusedReply, UNSPECIFIED_REFUSAL, type Ctx } from "./thrall";
@@ -131,6 +132,7 @@ function testCtx(log = capturingLogger().log): Ctx {
     log,
     trace: "",
     msgId: "",
+    caller: unknownCaller,
     singletonEpoch: 0,
     call: (() => Promise.resolve(undefined)) as Ctx["call"],
     cast: () => {},

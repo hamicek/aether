@@ -1,5 +1,8 @@
 import type { NatsConnection, NatsError } from "nats";
+import { jetstreamManagerOf, jetstreamOf } from "./connection";
 import { decode, encode, ErrorType, type Envelope, type WireError } from "./envelope";
+import { callSubject, castSubject, identityOf, lordCtlSubject, ownerOf, scopeKey } from "./identity";
+import { request } from "./request";
 import { subjects } from "./subjects";
 import { deadlineAfter, messageDeadline } from "./deadline";
 import { callWaitingForTarget } from "./waittarget";
@@ -135,7 +138,7 @@ export class Client {
   // cast = fire-and-forget (GenServer.cast): it says nothing about whether the target received
   // or handled the message.
   cast(target: string, op: string, payload: unknown = {}, opts: CastOpts = {}): void {
-    this.nc.publish(subjects.cast(opts.app || this.app, target), encode(castEnvelope(target, op, payload, this.sendOpts(opts))));
+    this.nc.publish(castSubject(this.nc, opts.app || this.app, target, op), encode(castEnvelope(target, op, payload, this.sendOpts(opts))));
   }
 
   // castConfirmed = a cast to a durable thrall that resolves only once the message is durably
@@ -162,6 +165,7 @@ async function sendCall<R>(
   opts: CallOpts,
   notAfterMs?: number,
 ): Promise<R> {
+  const subject = callSubject(nc, appName, target, op);
   const timeoutMs = opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   const trace = orNewTrace(opts.trace); // one trace for every attempt: they are one operation
   const attempt = async (): Promise<R> => {
@@ -178,7 +182,7 @@ async function sendCall<R>(
       ts: now,
       deadline: deadlineAfter(now, timeoutMs),
     };
-    const msg = await nc.request(subjects.call(appName, target), encode(req), { timeout: timeoutMs });
+    const msg = await request(nc, subject, encode(req), timeoutMs);
     const reply = decode(msg.data);
     if (reply.status === "error") throw new CallError(reply.error);
     return reply.payload as R;
@@ -309,20 +313,23 @@ export async function sendConfirmedCast(
   payload: unknown,
   opts: CastConfirmedOpts,
 ): Promise<void> {
+  const subject = castSubject(nc, appName, target, op);
   const deadline = Date.now() + (opts.timeoutMs ?? 5000);
   const stream = subjects.stream(appName, target);
   await ensureMailbox(nc, stream, target, deadline);
-  await nc.jetstream().publish(subjects.cast(appName, target), encode(castEnvelope(target, op, payload, opts)), {
+  await jetstreamOf(nc).publish(subject, encode(castEnvelope(target, op, payload, opts)), {
     // Only the target's mailbox may acknowledge the write, never another stream on the subject.
     expect: { streamName: stream },
     timeout: remainingMs(deadline),
-    ...(opts.idempotencyKey ? { msgID: opts.idempotencyKey } : {}),
+    // The stream drops a second message with the same id, whoever sent it, so the key has to be the
+    // sender's own here as well.
+    ...(opts.idempotencyKey ? { msgID: scopeKey(identityOf(ownerOf(nc)?.name ?? ""), opts.idempotencyKey) } : {}),
   });
 }
 
 async function ensureMailbox(nc: NatsConnection, stream: string, target: string, deadline: number): Promise<void> {
   if (knownMailboxes.get(nc)?.has(stream)) return;
-  const jsm = await nc.jetstreamManager({ timeout: remainingMs(deadline) });
+  const jsm = await jetstreamManagerOf(nc, { timeout: remainingMs(deadline) });
   try {
     await jsm.streams.info(stream);
   } catch (err) {
@@ -360,6 +367,11 @@ export interface SpawnOptions {
   mailboxMax?: number; // mailbox limit in messages (default DEFAULT_MAILBOX_MAX)
   mailboxMaxBytes?: number; // mailbox limit in bytes (default DEFAULT_MAILBOX_MAX_BYTES)
   maxDeliver?: number; // handler starts a durable cast gets before it is poison (default DEFAULT_MAX_DELIVER)
+  // With identities on (the lord refuses them otherwise). calls and grants cannot exceed those of the
+  // parent, except that the child may call its parent.
+  calls?: string[]; // whom the child may call: "memory", "registry:describe", "*"; none = nobody
+  grants?: string[]; // "kv" and "spawn"
+  eventLogUse?: "audit" | "rebuild"; // required with eventLog: "audit" writes it, "rebuild" also reads it back
 }
 
 // lordControl sends a spawn/stop request on the lord's control channel and returns the
@@ -372,7 +384,7 @@ async function lordControl(
   opts: CallOpts = {},
 ): Promise<unknown> {
   const req: Envelope = { v: 1, id: nextId(), kind: "ctl", op, payload, ts: Date.now() };
-  const msg = await nc.request(subjects.lordCtl(), encode(req), { timeout: opts.timeoutMs ?? 5000 });
+  const msg = await request(nc, lordCtlSubject(nc), encode(req), opts.timeoutMs ?? 5000);
   const reply = decode(msg.data);
   if (reply.status === "error") throw new CallError(reply.error);
   return reply.payload;
@@ -393,6 +405,9 @@ export async function startChild(nc: NatsConnection, spec: SpawnSpec, opts: Call
     mailbox_max: spec.mailboxMax,
     mailbox_max_bytes: spec.mailboxMaxBytes,
     max_deliver: spec.maxDeliver,
+    calls: spec.calls,
+    grants: spec.grants,
+    event_log_use: spec.eventLogUse,
   };
   const reply = (await lordControl(nc, "spawn", payload, opts)) as { name: string };
   return reply.name;

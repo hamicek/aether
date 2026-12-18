@@ -39,3 +39,16 @@ A peer takes its limits from the environment like any other thrall: start it wit
 Used by `sdk/go/thrall/crosslang_test.go` (which has a Go flavour of the peer, `goPeerDef`, with the
 operations its tests need), `sdk/ts/src/dispatch.test.ts` and `sdk/python/dispatch_test.py`. They
 are started with the environment a lord injects (`AETHER_NATS_URL`, `AETHER_APP`, `AETHER_NAME`).
+
+## The identity probe
+
+`identity.ts` and `identity.py` are the TypeScript and Python flavours of the program that
+`internal/lord/identity_e2e_test.go` runs as every thrall of a node with identities. They do as they are
+told, including what a hostile thrall would do past the SDK, straight on its connection: `raw` publishes
+any bytes on any subject with any reply, `listen` subscribes anywhere, and both answer what the server had
+to say. `internal/lord/identity_crosslang_test.go` runs the Go suite with each of them, and one node where
+all three languages call each other.
+
+`PROBE_KIND=fsm` makes the probe a state machine (`whoami`, `note`, `notes`) and `PROBE_KIND=event` an
+event manager, which reports whom it heard to the thrall `log`. They need bun and a python with nats-py
+and nkeys.

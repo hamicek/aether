@@ -2089,7 +2089,7 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   consumer or drain a mailbox), against mistakes rather than a deliberate misuse of a role identity
   (see the account boundary below). The role boundary is lord / thrall / operator; a shared thrall
   identity does not isolate one thrall from another. `[identity]` does (§11b), so far only on the plain
-  embedded bus, without these roles, and in the Go SDK.
+  embedded bus, without these roles, and not in the C# SDK.
   Credentials rotate without downtime: replacing a cert/key (or nkey) file in place and sending
   `SIGHUP` makes the embedded server reload it via `ReloadOptions` - a TLS rotation keeps live
   connections up, an nkey rotation closes a connection using the removed key (it reconnects with the

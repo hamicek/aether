@@ -5,6 +5,8 @@
 // + replay -> the fold must be idempotent.
 
 import { type NatsConnection, type JsMsg, type ConsumerInfo, JSONCodec, AckPolicy, DeliverPolicy } from "nats";
+import { jetstreamManagerOf, jetstreamOf } from "./connection";
+import { checkReplay } from "./identity";
 import { subjects } from "./subjects";
 import type { Ctx } from "./thrall";
 
@@ -70,7 +72,7 @@ export async function appendEvent(
   event: unknown,
   opts?: AppendOpts,
 ): Promise<void> {
-  const js = nc.jetstream();
+  const js = jetstreamOf(nc);
   const dedupKey = opts?.dedupKey;
   const ack = await js.publish(subjects.eventLog(app, name), jc.encode(event), dedupKey ? { msgID: dedupKey } : undefined);
   if (dedupKey && opts?.rejectDuplicate && ack.duplicate) {
@@ -107,8 +109,9 @@ export async function replayEventLog<S>(
   idleTimeoutMs: number,
 ): Promise<S> {
   const nc = ctx.nats;
+  checkReplay(nc);
   const stream = subjects.eventLogStream(ctx.app, ctx.name);
-  const jsm = await nc.jetstreamManager();
+  const jsm = await jetstreamManagerOf(nc);
   let last = 0;
   let stored = 0;
   try {
@@ -129,7 +132,7 @@ export async function replayEventLog<S>(
   });
   // The log emptied between the stream info and the consumer (purged or deleted meanwhile).
   if (replayDrained(ci, 0)) return initial;
-  const js = nc.jetstream();
+  const js = jetstreamOf(nc);
   const consumer = await js.consumers.get(stream, ci.name);
 
   // consume() delivers available messages as they arrive (no waiting for a batch count, unlike

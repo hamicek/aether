@@ -28,6 +28,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/hamicek/aether/internal/crosslang"
 	"github.com/hamicek/aether/internal/ether"
 	"github.com/hamicek/aether/internal/obs"
 	"github.com/hamicek/aether/internal/wire"
@@ -37,56 +38,6 @@ const (
 	crossLangApp     = "xl"
 	crossLangTimeout = 5 * time.Second
 )
-
-// crossLangTools locates what the foreign peers need, or skips (fails, when required) the test.
-func crossLangTools(t *testing.T) (bun string, python []string, peers string) {
-	t.Helper()
-	missing := func(what string) {
-		if os.Getenv("AETHER_CROSSLANG") == "require" {
-			t.Fatalf("cross-language test required but %s", what)
-		}
-		t.Skipf("cross-language test skipped: %s", what)
-	}
-
-	repo, err := filepath.Abs(filepath.Join("..", "..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	peers = filepath.Join(repo, "testdata", "crosslang")
-
-	bun, err = exec.LookPath("bun")
-	if err != nil {
-		missing("bun is not on PATH")
-	}
-	if _, err := os.Stat(filepath.Join(repo, "node_modules", "nats")); err != nil {
-		if _, err := os.Stat(filepath.Join(repo, "sdk", "ts", "node_modules", "nats")); err != nil {
-			missing("the TS workspace is not installed (run `bun install`)")
-		}
-	}
-
-	python = pythonWithNATS()
-	if python == nil {
-		missing("no python that can import nats (pip install nats-py, or install uv)")
-	}
-	return bun, python, peers
-}
-
-// pythonWithNATS returns the command that runs a python able to import the nats client:
-// AETHER_TEST_PYTHON when set, a python on PATH that has it, or uv providing it on the fly.
-func pythonWithNATS() []string {
-	if v := strings.Fields(os.Getenv("AETHER_TEST_PYTHON")); len(v) > 0 {
-		return v
-	}
-	for _, bin := range []string{"python3", "python"} {
-		if exec.Command(bin, "-c", "import nats").Run() == nil {
-			return []string{bin}
-		}
-	}
-	if _, err := exec.LookPath("uv"); err == nil {
-		return []string{"uv", "run", "--quiet", "--with", "nats-py", "python"}
-	}
-	return nil
-}
 
 // syncBuffer collects a peer process's stderr for the failure message.
 type syncBuffer struct {
@@ -284,7 +235,7 @@ func callFrom(t *testing.T, client *Client, caller, target, op string, payload a
 }
 
 func TestCrossLanguageRefusalAndDeadline(t *testing.T) {
-	bun, python, peers := crossLangTools(t)
+	bun, python, peers := crosslang.Tools(t, "nats")
 	eth := dispatchEther(t)
 	nc := eth.Conn()
 	client := NewClient(nc, crossLangApp)
@@ -471,7 +422,7 @@ func TestCrossLanguageOverload(t *testing.T) {
 		spilled = 10        // casts sent into the full mailbox
 		sent    = queued + spilled
 	)
-	bun, python, peers := crossLangTools(t)
+	bun, python, peers := crosslang.Tools(t, "nats")
 	eth := dispatchEther(t)
 	nc := eth.Conn()
 	client := NewClient(nc, crossLangApp)
