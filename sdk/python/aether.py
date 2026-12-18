@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import copy
 import json
 import logging
@@ -296,8 +297,8 @@ class _Connection(nats.NATS):
 
     def _build_message(self, sid: int, subject: bytes, reply: bytes, data: bytes, headers: Optional[dict]) -> Any:
         # A status is how the server says that a fetch found nothing. On a message out of a stream it is
-        # what the sender put there, and a fetch that took it for its own would never hand that message
-        # over: it would stay unacknowledged and, with enough of them, keep every other cast out.
+        # what the sender put there, and a fetch of the library's (the SDK has its own, _Puller) would
+        # take it for a status and never hand that message over.
         if headers and reply.startswith(b"$JS.ACK."):
             headers.pop("Status", None)
         return super()._build_message(sid, subject, reply, data, headers)
@@ -1860,7 +1861,7 @@ class _Puller:
     async def close(self) -> None:
         """End the subscription. The consumer stays; what it has handed out and nobody acknowledged is
         delivered again."""
-        if not self._nc.is_closed:
+        with contextlib.suppress(nats.errors.Error):  # a connection that is closing ends it as well
             await self._sub.unsubscribe()
 
     async def fetch(self, batch: int, timeout: float) -> list:
@@ -2014,6 +2015,7 @@ class _DurableConsumer:
         # A cast is not reported until its fetch returns: a fetch as long as the ack wait would let
         # the first casts of a batch expire on their way in.
         fetch_timeout = min(_DURABLE_FETCH_TIMEOUT, ack_wait / 3)
+        casts = await _Puller(self._nc, _stream(self._app, self._name), self._name).open()
         try:
             while not self._mailbox.closed:
                 n, released = self._mailbox.vacancy(_DURABLE_BATCH, self._largest)
@@ -2021,11 +2023,9 @@ class _DurableConsumer:
                     await released  # the next release, or the mailbox closing
                     continue
                 try:
-                    msgs = await self._unless_closed(psub.fetch(n, timeout=fetch_timeout))
-                except asyncio.TimeoutError:
-                    continue  # nothing to fetch
-                except Exception as ex:  # noqa: BLE001  (the bus is away; try again shortly)
-                    self._log.debug("durable fetch failed", err=repr(ex))
+                    msgs = await self._unless_closed(casts.fetch(n, fetch_timeout))
+                except Exception as ex:  # noqa: BLE001  (refused, or the bus is away; try again shortly)
+                    self._log.warn("fetching durable casts failed; retrying", err=repr(ex))
                     await self._unless_closed(asyncio.sleep(fetch_timeout))
                     continue
                 if msgs:
@@ -2033,6 +2033,7 @@ class _DurableConsumer:
                     await self._handle(msgs)
         finally:
             reporter.cancel()
+            await casts.close()
 
     async def _subscribe(self) -> Any:
         """Create the durable consumer, or attach to the one that exists; None when neither works."""
@@ -2173,8 +2174,8 @@ class _DurableConsumer:
             closing.cancel()
             if not work.done():
                 work.cancel()
-                # nats-py turns the cancel of a fetch into ConnectionClosedError when the connection
-                # closes under it (a drain, a crash); nobody waits for that outcome any more.
+                # A fetch may fail before the cancel reaches it, when the connection closes under it (a
+                # drain, a crash); nobody waits for that outcome any more.
                 work.add_done_callback(_discard_outcome)
         return work.result() if work in done else None
 
@@ -3766,8 +3767,8 @@ async def rebuild(ctx: "Ctx", initial: Any, fold: Callable) -> Any:
     is left to deliver, so a log whose tail was deleted ends at once instead of waiting for a
     fetch to time out. When no event arrives for 5 s, rebuild asks the replay consumer whether
     anything is left: a log purged (or cut short) during the replay has nothing left and the
-    replay is complete. Otherwise, or when reading fails, rebuild raises ReplayIncomplete rather
-    than returning partial state."""
+    replay is complete. Otherwise, when events got lost on the way because the connection broke, or
+    when reading fails, rebuild raises ReplayIncomplete rather than returning partial state."""
     return await _replay_event_log(ctx, initial, fold, _REPLAY_FETCH_TIMEOUT)
 
 
@@ -3798,46 +3799,56 @@ async def _replay_event_log(ctx: "Ctx", initial: Any, fold: Callable, fetch_time
             inactive_threshold=_REPLAY_INACTIVE_THRESHOLD,
         ),
     )
+    consumer = await psub.consumer_info()
+    events = await _Puller(ctx.nats, stream, consumer.name).open()
     try:
         # The log emptied between the stream info and the consumer (purged or deleted meanwhile).
-        if _replay_drained(await psub.consumer_info(), 0):
+        if _replay_drained(consumer, 0):
             return initial
         state = initial
         seq = 0  # stream sequence of the last folded event
         delivered = 0  # consumer (delivery) sequence of the last folded event
         while True:
             try:
-                msgs = await psub.fetch(_REPLAY_BATCH, timeout=fetch_timeout)
-            except asyncio.TimeoutError as ex:
+                msgs = await events.fetch(_REPLAY_BATCH, fetch_timeout)
+            except Exception as ex:  # noqa: BLE001  (deleted consumer, lost connection)
+                raise ReplayIncomplete(stream, seq, last, f"fetch: {ex!r}") from ex
+            if not msgs:
                 # Nothing arrived in time. A log purged, or whose remaining tail was deleted,
                 # during the replay has nothing left to deliver, although the num_pending of the
                 # events already fetched still counted the removed ones: the consumer knows.
                 waited = f"no event for {fetch_timeout} s"
                 try:
                     consumer = await psub.consumer_info()
-                except Exception as info_ex:  # noqa: BLE001  (consumer gone, lost connection)
+                except Exception as ex:  # noqa: BLE001  (consumer gone, lost connection)
                     raise ReplayIncomplete(
-                        stream, seq, last, f"{waited}, and the replay consumer could not be checked: {info_ex!r}"
-                    ) from info_ex
+                        stream, seq, last, f"{waited}, and the replay consumer could not be checked: {ex!r}"
+                    ) from ex
                 if _replay_drained(consumer, delivered):
                     return state
+                lost = consumer.delivered.consumer_seq - delivered
                 raise ReplayIncomplete(
-                    stream, seq, last, f"{waited}, with {consumer.num_pending} events still to deliver"
-                ) from ex
-            except Exception as ex:  # noqa: BLE001  (deleted consumer, lost connection)
-                raise ReplayIncomplete(stream, seq, last, f"fetch: {ex!r}") from ex
+                    stream, seq, last,
+                    f"{waited}, with {consumer.num_pending} events still to deliver and {lost} that did not arrive")
             for msg in msgs:
+                meta = msg.metadata
+                # The consumer numbers what it delivers, and delivers nothing twice (it expects no acks).
+                # An event that got lost on the way, as when the connection broke, never comes.
+                if meta.sequence.consumer != delivered + 1:
+                    raise ReplayIncomplete(
+                        stream, seq, last, f"{meta.sequence.consumer - delivered - 1} delivered events did not arrive")
                 state = await _maybe(fold(json.loads(msg.data), state))
-                seq = msg.metadata.sequence.stream
-                delivered = msg.metadata.sequence.consumer
+                seq, delivered = meta.sequence.stream, meta.sequence.consumer
                 # num_pending counts only events still stored after this one, so a deleted tail
                 # ends the replay here rather than at `last`, which will never be delivered.
-                if seq >= last or msg.metadata.num_pending == 0:
+                if seq >= last or meta.num_pending == 0:
                     return state
     finally:
         # Stop receiving; the server deletes the ephemeral consumer once it has been inactive
         # for _REPLAY_INACTIVE_THRESHOLD.
-        await psub.unsubscribe()
+        await events.close()
+        with contextlib.suppress(nats.errors.Error):  # as in close: the outcome of the replay counts
+            await psub.unsubscribe()
 
 
 def _replay_drained(consumer: ConsumerInfo, delivered: int) -> bool:

@@ -239,8 +239,8 @@ class DurableConsumerTest(_JetStreamTest):
         self.assertEqual(await self._stored("tight"), 0)
 
     async def test_a_backlog_of_large_casts_stays_within_the_byte_limit(self):
-        # nats-py fetches by count; the consumer sizes a batch by the bytes too, at the size of the
-        # largest cast of its previous batch. The first batch, of a size not known yet, may overshoot.
+        # The consumer sizes a batch by the bytes left too, at the size of the largest cast of its
+        # previous batch. The first batch, of a size not known yet, may overshoot.
         total = 400
         await self._provision("large", total, LARGE)
         cast_size = max(len(_cast(n, LARGE)) for n in range(total))
@@ -279,6 +279,49 @@ class DurableConsumerTest(_JetStreamTest):
         self.assertEqual(handled, list(range(total)), "an empty mailbox takes one cast however large")
         self.assertEqual({held[n] for n in range(aether._DURABLE_BATCH, total)}, {1}, "one at a time")
         self.assertEqual(await self._stored("huge"), 0)
+
+    async def test_casts_of_a_megabyte_arrive_once_and_in_order(self):
+        # A batch of 128 such casts is more than the server's max_pending. While the handlers keep the
+        # process from reading, the server would disconnect it, and the casts on the way would come
+        # again only after the ack wait, behind later ones.
+        total = 150
+        await self._provision("megabytes", total, 900_000)
+        box, handled = _mailbox(), []
+
+        async def block(_n):
+            time.sleep(0.005)
+
+        task = self._consume("megabytes", box, _recording(box, handled, block))
+        try:
+            await _until(lambda: len(handled) >= total)
+            info = await self._consumer_info("megabytes")
+        finally:
+            box.close()
+            await asyncio.wait_for(task, timeout=5)
+
+        self.assertEqual(handled, list(range(total)))
+        self.assertEqual(info.delivered.consumer_seq, total, "delivered once each")
+
+    async def test_a_refused_fetch_is_logged_and_repeated_after_a_pause(self):
+        # A consumer that serves requests of at most 10 casts refuses the SDK's.
+        await self._provision("refused", 1)
+        stream = aether._stream(APP, "refused")
+        config = {"durable_name": "refused", "ack_policy": "explicit", "ack_wait": 1_000_000_000, "max_batch": 10}
+        created = await self.nc.request(f"$JS.API.CONSUMER.DURABLE.CREATE.{stream}.refused",
+                                        json.dumps({"stream_name": stream, "config": config}).encode())
+        self.assertNotIn("error", json.loads(created.data))
+        box, handled, lines = _mailbox(), [], []
+        task = self._consume("refused", box, _recording(box, handled), lines)
+        await asyncio.sleep(1)
+        box.close()
+        await asyncio.wait_for(task, timeout=5)
+
+        self.assertEqual(handled, [])
+        logged = [json.loads(line) for line in lines]
+        self.assertEqual({(line["level"], line["msg"]) for line in logged},
+                         {("WARN", "fetching durable casts failed; retrying")})
+        self.assertIn("409", logged[0]["err"])
+        self.assertLessEqual(len(logged), 4, "a pause of a third of the ack wait between two attempts")
 
     async def test_a_consumer_without_room_by_bytes_waits_for_a_release(self):
         # A message held elsewhere (a call, say) leaves no room for another large cast, though the
