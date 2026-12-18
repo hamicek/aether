@@ -78,15 +78,16 @@ export function expiredReply(req: Envelope, overdue: number): Envelope {
 
 // The deadline of the message a handler's Ctx is handling: the instant the caller of a call stops
 // waiting, undefined for anything else (a cast, a timer, an event, a call from an older caller, the
-// Ctx from init). It is kept off the public Ctx; messageCtx sets it on the Ctx it makes for a
-// message, and ctx.call reads it to end a wait for the target (waitForTargetMs) no later than that.
+// Ctx from init). It is kept off the public Ctx; messageCtx sets it on the Ctx of a message,
+// and ctx.call reads it to end a wait for the target (waitForTargetMs) no later than that.
 // Mirrors the unexported Ctx.deadline of the Go SDK.
 const messageDeadlines = new WeakMap<object, number>();
 
 // setMessageDeadline records the deadline of the message ctx is for: a call's envelope deadline, or
-// undefined for none.
+// undefined for none (which clears an earlier one on a Ctx the SDK did not build and so reuses).
 export function setMessageDeadline(ctx: object, deadline: number | undefined): void {
   if (deadline !== undefined && deadline > 0) messageDeadlines.set(ctx, deadline);
+  else messageDeadlines.delete(ctx);
 }
 
 // messageDeadline is the deadline of the message ctx is handling, if it has one.

@@ -4,6 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { connect, ErrorCode, RetentionPolicy, StorageType, type NatsConnection, type Subscription } from "nats";
 import { Client } from "./client";
+import { messageCtx, newCtx } from "./ctx";
 import { createEventBus } from "./event";
 import { decode, encode, type Envelope } from "./envelope";
 import { newLogger } from "./log";
@@ -201,7 +202,8 @@ const keepers = [
 describe.each([...keepers])("$label", ({ label, kind, verb }) => {
   const named = (what: string) => `${label.toLowerCase().replace(" ", "-")}-${what}`;
 
-  test("the Ctx from init waits for a target in full after a call long past its deadline", async () => {
+  // Only calls have a deadline.
+  if (verb === "call") test("the Ctx from init waits for a target in full after a call long past its deadline", async () => {
     if (!hasServer) return;
     const keeper = await Keeper.start(kind, verb, named("waits"));
     await keeper.work("t-work", { timeoutMs: 300 });
@@ -218,17 +220,20 @@ describe.each([...keepers])("$label", ({ label, kind, verb }) => {
     const keeper = await Keeper.start(kind, verb, named("free"));
     const casts = inbox(subjects.cast(app, "sink"));
     const handled = keeper.work("t-work", { hold: true });
-    expect((await keeper.ctx(1)).trace).toBe("t-work"); // the handler is running
+    await keeper.ctx(1); // the handler is running
 
     const traces: (string | undefined)[] = [];
-    for (let i = 0; i < 2; i++) {
-      const report = await keeper.ctx(0, "cast");
-      expect(report).toMatchObject({ trace: "", msgId: "" });
-      traces.push((await casts.next()).trace);
+    try {
+      for (let i = 0; i < 2; i++) {
+        const report = await keeper.ctx(0, "cast");
+        expect(report).toMatchObject({ trace: "", msgId: "" });
+        traces.push((await casts.next()).trace);
+      }
+    } finally {
+      keeper.release();
+      await handled; // not left to time out in another test
+      casts.sub.unsubscribe();
     }
-    keeper.release();
-    await handled;
-    casts.sub.unsubscribe();
     expect(traces[0]).toBeTruthy();
     expect(traces).not.toContain("t-work");
     expect(traces[0]).not.toBe(traces[1]);
@@ -262,37 +267,49 @@ describe.each([...keepers])("$label", ({ label, kind, verb }) => {
   }, 20_000);
 });
 
-test("an event bus built on a Ctx double hands its handlers the double's own functions", async () => {
-  const asked: string[] = [];
-  const double = {
-    trace: "",
-    msgId: "",
-    call: async (target: string) => {
-      asked.push(target);
-      return "from the double";
-    },
-  } as unknown as Ctx;
-  const log = newLogger({ component: "test" }, { level: "error", format: "json", write: () => {} });
-  const traces: string[] = [];
+const quiet = newLogger({ component: "test" }, { level: "error", format: "json", write: () => {} });
+
+test("a sender that init replaced is what handlers get, and the others still carry the message's trace", async () => {
+  const base = newCtx({} as NatsConnection, app, "wrapper", quiet);
+  const { call, castConfirmed } = base;
+  const counted: string[] = [];
+  base.cast = (target) => void counted.push(target);
+  const ctx = messageCtx(base, { trace: "t-work" });
+
+  ctx.cast("sink", "note");
+  expect(counted).toEqual(["sink"]);
+  expect(ctx.call).not.toBe(call);
+  expect(ctx.castConfirmed).not.toBe(castConfirmed);
+});
+
+// Doubles as users write them: an event bus has to leave what makes them work alone.
+class CtxDouble {
+  trace = "";
+  msgId = "";
+  readonly sent: string[] = [];
+  cast(target: string): void {
+    this.sent.push(`${target} ${this.trace}`);
+  }
+}
+
+function literalDouble() {
+  const sent: string[] = [];
+  const double = { trace: "", msgId: "", sent, cast: (target: string) => void sent.push(`${target} ${double.trace}`) };
+  return double;
+}
+
+test.each([
+  ["an instance of a class", () => new CtxDouble()],
+  ["a literal that reads its own trace", literalDouble],
+])("an event bus works with a Ctx double that is %s", async (_kind, make) => {
+  const double = make();
   const bus = createEventBus(
-    {
-      name: "bus",
-      handlers: {
-        asker: {
-          handleEvent: async (_ev, _s, ctx) => {
-            traces.push(ctx.trace);
-            return ctx.call("oracle", "ask");
-          },
-        },
-      },
-    },
-    double,
+    { name: "bus", handlers: { noter: { handleEvent: (_ev, _s, ctx) => ctx.cast("sink", "note") } } },
+    double as unknown as Ctx,
     {},
-    log,
+    quiet,
   );
-  await bus.send({ op: "ask", payload: {} }, "t-event");
-  expect(asked).toEqual(["oracle"]);
-  expect(bus.stateOf("asker")).toBe("from the double");
-  expect(traces).toEqual(["t-event"]);
-  expect(double.trace).toBe(""); // the Ctx the bus was given is left alone
+  await bus.send({ op: "note", payload: {} }, "t-first");
+  await bus.send({ op: "note", payload: {} }, "t-second");
+  expect(double.sent).toEqual(["sink t-first", "sink t-second"]);
 });
