@@ -20,6 +20,10 @@ import (
 const runAsCLI = "AETHER_TEST_RUN_AS_CLI"
 
 func TestMain(m *testing.M) {
+	if os.Getenv(runAsWhoami) == "1" {
+		whoami()
+		return
+	}
 	if os.Getenv(runAsCLI) == "1" {
 		main() // os.Args is [binary, "up", "-f", manifest], exactly as for the real binary
 		return

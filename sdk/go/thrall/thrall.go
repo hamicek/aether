@@ -27,6 +27,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/hamicek/aether/internal/fencing"
+	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/lordlease"
 	"github.com/hamicek/aether/internal/obs"
 	"github.com/hamicek/aether/internal/singleton"
@@ -71,6 +72,8 @@ type Ctx struct {
 	// deadline of a call, the zero time for anything else (a cast, a timer, an event, the Ctx from
 	// Init). It bounds how long Ctx.Call may wait for a target to come up (WithWaitForTarget).
 	deadline time.Time
+	// caller is who sent the message being handled; see Caller.
+	caller Identity
 }
 
 // forMessage returns the Ctx for the handler of one message: a copy of c carrying the message's
@@ -151,6 +154,16 @@ func connectOptions(name string, log *slog.Logger) ([]nats.Option, error) {
 	})}
 	if ca := os.Getenv("AETHER_NATS_CA"); ca != "" {
 		opts = append(opts, nats.RootCAs(ca))
+	}
+	own, err := identity.FromEnv()
+	if err != nil {
+		return nil, err
+	}
+	if own != nil {
+		if injected := os.Getenv("AETHER_NAME"); name != injected {
+			return nil, fmt.Errorf("the thrall calls itself %q but the lord gave it the identity of %q", name, injected)
+		}
+		return append(opts, own...), nil
 	}
 	if seed := os.Getenv("AETHER_NATS_NKEY_SEED"); seed != "" {
 		opt, err := nats.NkeyOptionFromSeed(seed)
@@ -323,8 +336,8 @@ func run[S any](def Def[S], how dispatch) error {
 
 	processCall := func(l *letter) {
 		defer l.done()
-		var e wire.Envelope
-		if json.Unmarshal(l.data, &e) != nil {
+		e, readable := l.open()
+		if !readable {
 			return
 		}
 		respond := replier(nc, l.msg, e, lastErr, log)
@@ -335,7 +348,7 @@ func run[S any](def Def[S], how dispatch) error {
 		}
 		stats.started()
 		defer stats.end(l.received)
-		ctx := base.forMessage(e.Trace, e.ID, callDeadline(e))
+		ctx := base.forMessage(e.Trace, e.ID, callDeadline(e)).sentBy(l.caller)
 		log.Debug("handling call", slog.String("op", e.Op), slog.String("trace", ctx.Trace))
 		h, ok := def.HandleCall[e.Op]
 		if !ok {
@@ -344,7 +357,7 @@ func run[S any](def Def[S], how dispatch) error {
 		}
 		dkey := ""
 		if dedup != nil {
-			dkey = dedupKey(e) // empty (no idem and no ID) -> not deduped, never collide on ""
+			dkey = l.caller.scope(dedupKey(e)) // empty (no idem and no ID) -> not deduped, never collide on ""
 		}
 		if dkey != "" {
 			if cached, seen := dedup.get(dkey); seen {
@@ -383,14 +396,14 @@ func run[S any](def Def[S], how dispatch) error {
 		shared := state
 		pool := newCallPool(concurrency, gate, stats)
 		onCall = func(l *letter) {
-			var e wire.Envelope
-			if json.Unmarshal(l.data, &e) != nil {
+			e, readable := l.open()
+			if !readable {
 				l.done()
 				return
 			}
 			respond := replier(nc, l.msg, e, lastErr, log)
 			pool.submit(l, e, respond, func() {
-				ctx := base.forMessage(e.Trace, e.ID, callDeadline(e))
+				ctx := base.forMessage(e.Trace, e.ID, callDeadline(e)).sentBy(l.caller)
 				log.Debug("handling call", slog.String("op", e.Op), slog.String("trace", ctx.Trace))
 				h, ok := def.HandleCall[e.Op]
 				if !ok {
@@ -417,15 +430,15 @@ func run[S any](def Def[S], how dispatch) error {
 	// non-durable core cast, which needs no ack. On escalation the poison cast is acked before
 	// the crash, so it is not redelivered into a loop after the restart.
 	processCast := func(l *letter, ackDurable func()) {
-		var e wire.Envelope
-		if json.Unmarshal(l.data, &e) != nil {
+		e, readable := l.open()
+		if !readable {
 			return
 		}
 		defer stats.end(l.received)
 		mu.Lock()
 		defer mu.Unlock()
 		stats.started()
-		ctx := base.forMessage(e.Trace, e.ID, time.Time{}) // nobody waits for a cast
+		ctx := base.forMessage(e.Trace, e.ID, time.Time{}).sentBy(l.caller) // nobody waits for a cast
 		log.Debug("handling cast", slog.String("op", e.Op), slog.String("trace", ctx.Trace))
 		h, ok := def.HandleCast[e.Op]
 		if !ok {
@@ -433,7 +446,7 @@ func run[S any](def Def[S], how dispatch) error {
 		}
 		dkey := ""
 		if dedup != nil {
-			dkey = dedupKey(e) // empty (no idem and no ID) -> not deduped, never collide on ""
+			dkey = l.caller.scope(dedupKey(e)) // empty (no idem and no ID) -> not deduped, never collide on ""
 		}
 		if dkey != "" {
 			if _, seen := dedup.get(dkey); seen {
@@ -487,7 +500,7 @@ func run[S any](def Def[S], how dispatch) error {
 	// The mailbox hands each admitted message over in arrival order. A call goes to onCall, which
 	// owns it; a cast is handled right here, so the next message waits until it is done.
 	deliver := func(l *letter) {
-		if lastToken(l.msg.Subject) == "call" {
+		if l.verb() == "call" {
 			onCall(l)
 			return
 		}
@@ -651,7 +664,8 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 		log.Error("jetstream unavailable", slog.Any("err", err))
 		return
 	}
-	sub, err := js.PullSubscribe(wire.Cast(app, name), name,
+	casts := castSubject(nc, app, name)
+	sub, err := js.PullSubscribe(casts, name,
 		nats.BindStream(wire.Stream(app, name)), nats.DeliverAll(),
 		nats.AckWait(durableAckWait), nats.MaxAckPending(durableMaxAckPending))
 	if err != nil {
@@ -660,7 +674,7 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 		// to it as-is: draining continues (the batched fetch still applies; only the consumer's
 		// stored ack bounds keep their old values, which recreating the consumer would refresh).
 		// This mirrors the TS SDK's attach-if-exists behavior; a fresh deployment never hits it.
-		sub, err = js.PullSubscribe(wire.Cast(app, name), name,
+		sub, err = js.PullSubscribe(casts, name,
 			nats.BindStream(wire.Stream(app, name)), nats.DeliverAll())
 		if err != nil {
 			log.Error("durable consumer setup failed", slog.Any("err", err))
@@ -786,6 +800,7 @@ func (b *durableBatch) handle(msgs []*nats.Msg, mb *mailbox, stop <-chan struct{
 			return false
 		}
 		l := b.letters[i]
+		l.subject = m.Subject
 		turn := b.ledger.begin(m)
 		if turn.poison {
 			b.acked(m) // no progress report may follow the termination
@@ -903,8 +918,15 @@ func (c *Ctx) StopChild(name string, timeout time.Duration) error {
 // lordControl sends a spawn/stop request on the lord's control channel and returns the
 // reply payload, or an error carrying the lord's refusal.
 func (c *Ctx) lordControl(op string, payload any, timeout time.Duration) (json.RawMessage, error) {
+	if err := identity.MaySpawn(c.NATS); err != nil {
+		return nil, err
+	}
 	req := wire.Envelope{V: 1, ID: nats.NewInbox(), Kind: wire.KindCtl, Op: op, Payload: mustMarshal(payload), TS: time.Now().UnixMilli()}
-	msg, err := c.NATS.Request(wire.LordCtl(), mustJSON(req), timeout)
+	subject := wire.LordCtl()
+	if caller := identity.Of(c.NATS); caller != "" {
+		subject = wire.LordCtlFrom(caller)
+	}
+	msg, err := identity.Request(c.NATS, subject, mustJSON(req), timeout)
 	if err != nil {
 		return nil, err
 	}

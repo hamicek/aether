@@ -164,8 +164,8 @@ type eventRunner struct {
 // deliver takes one message the mailbox admitted; the next waits until it is done.
 func (m *eventRunner) deliver(l *letter) {
 	defer l.done()
-	if lastToken(l.msg.Subject) == "call" {
-		m.onCall(l.msg)
+	if l.verb() == "call" {
+		m.onCall(l)
 		return
 	}
 	m.onCast(l, nil)
@@ -173,23 +173,23 @@ func (m *eventRunner) deliver(l *letter) {
 
 // onCall answers a call to the event manager with an error: v1 events are async (cast). A
 // clear reply beats a silent timeout on the caller.
-func (m *eventRunner) onCall(msg *nats.Msg) {
-	var e wire.Envelope
-	if json.Unmarshal(msg.Data, &e) != nil {
+func (m *eventRunner) onCall(l *letter) {
+	e, ok := l.open()
+	if !ok {
 		return
 	}
-	_ = msg.Respond(mustJSON(errReply(e, "events_async", "event manager is async: use cast, not call")))
+	_ = l.msg.Respond(mustJSON(errReply(e, "events_async", "event manager is async: use cast, not call")))
 }
 
 // onCast turns a cast into an event and fans it out to every handler. The ackDurable hook
 // (used by the plain thrall's escalate-before-crash path) is unused here: gen_event dispatch
 // has no escalation, so a durable cast is always acked by the consume loop after this returns.
 func (m *eventRunner) onCast(l *letter, _ func()) {
-	var e wire.Envelope
-	if json.Unmarshal(l.data, &e) != nil {
+	e, ok := l.open()
+	if !ok {
 		return
 	}
-	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCast}, e.Trace, l.received)
+	m.dispatch(Event{Op: e.Op, Payload: e.Payload, Kind: wire.KindCast, caller: l.caller}, e.Trace, l.received)
 }
 
 // dispatch delivers one event to all handlers in registration order, under the serialized
@@ -202,7 +202,7 @@ func (m *eventRunner) dispatch(ev Event, trace string, received time.Time) {
 	m.stats.started()
 	// One Ctx per event, shared by its handlers. An event is a notification, not a command, so it
 	// carries no message id, and it is a cast, so nobody waits for it.
-	ctx := m.base.forMessage(trace, "", time.Time{})
+	ctx := m.base.forMessage(trace, "", time.Time{}).sentBy(ev.caller)
 	m.log.Debug("event", slog.String("op", ev.Op), slog.Int("handlers", len(m.def.Handlers)), slog.String("trace", ctx.Trace))
 	for i, h := range m.def.Handlers {
 		next, err := m.runHandler(h, ev, m.states[i], ctx)

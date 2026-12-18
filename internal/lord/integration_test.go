@@ -44,6 +44,14 @@ func TestMain(m *testing.M) {
 		runProbe()
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == uidLauncherArg {
+		runUIDLauncher()
+		return
+	}
+	if os.Getenv(identityProbeEnv) == "1" {
+		runIdentityProbe()
+		return
+	}
 	if soakDispatch != nil && soakDispatch() {
 		return
 	}

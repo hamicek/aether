@@ -1,0 +1,25 @@
+# Thrall identities: the vault opens for the clerk and for nobody else, and it knows who is asking.
+app = "identity"
+strategy = "one_for_one"
+
+[nats]
+mode = "embedded"
+
+# One switch for the whole app: every thrall gets a key of its own from the lord and may do on the bus
+# only what its entry below says.
+[identity]
+enabled = true
+
+[[thrall]]
+name = "vault"
+exec = ["../../bin/identity", "vault"]
+
+[[thrall]]
+name  = "clerk"
+exec  = ["../../bin/identity", "client"]
+calls = ["vault:open"] # this operation only; "vault" would allow all of them
+
+# No calls: it may call nobody.
+[[thrall]]
+name = "visitor"
+exec = ["../../bin/identity", "client"]

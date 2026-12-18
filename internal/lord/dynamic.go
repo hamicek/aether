@@ -15,6 +15,12 @@ import (
 // NATS callback goroutine; callbacks on a single subject are serialized, so spawn/stop
 // requests are handled one at a time. Every reply is a wire reply envelope.
 func (l *Lord) handleControl(m *nats.Msg) {
+	// The lord may publish anywhere, so it must not let a thrall choose where its answer goes.
+	if caller := controlCaller(m.Subject); caller != "" && m.Reply != "" && !wire.IsInboxOf(caller, m.Reply) {
+		l.log.Warn("control request dropped: it wants its reply elsewhere than in an inbox of its sender",
+			slog.String("name", caller), slog.String("reply", m.Reply))
+		return
+	}
 	var e wire.Envelope
 	if json.Unmarshal(m.Data, &e) != nil {
 		l.respondErr(m, e, "bad_envelope", "control message is not a valid envelope")
@@ -27,7 +33,7 @@ func (l *Lord) handleControl(m *nats.Msg) {
 			l.respondErr(m, e, "bad_payload", "spawn payload is not a valid SpawnSpec")
 			return
 		}
-		name, err := l.spawnChild(spec)
+		name, err := l.spawnChild(controlCaller(m.Subject), spec)
 		if err != nil {
 			l.respondErr(m, e, "spawn_failed", err.Error())
 			return
@@ -51,8 +57,9 @@ func (l *Lord) handleControl(m *nats.Msg) {
 
 // spawnChild starts a thrall at runtime (not from the manifest) and puts it under full
 // supervision. It is a local, one_for_one supervised child; it never joins a manifest
-// group strategy. Returns the child's name once the process is started.
-func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
+// group strategy. Returns the child's name once the process is started. parent is the thrall that
+// asked for it, known only with identities on.
+func (l *Lord) spawnChild(parent string, spec wire.SpawnSpec) (string, error) {
 	if l.stopping() {
 		return "", fmt.Errorf("lord is draining")
 	}
@@ -69,6 +76,9 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 	if err := validateMailboxLimits(spec.MailboxMax, spec.MailboxMaxBytes, spec.MaxDeliver); err != nil {
 		return "", err
 	}
+	if err := validateEventLogUse(spec.EventLog, spec.EventLogUse); err != nil {
+		return "", err
+	}
 	restart := spec.Restart
 	if restart == "" {
 		restart = "permanent"
@@ -83,11 +93,15 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 			Durable:  spec.Durable,
 			EventLog: spec.EventLog,
 
+			EventLogUse:           spec.EventLogUse,
 			EventLogDedupWindowMs: spec.EventLogDedupWindowMs,
 
 			MailboxMax:      spec.MailboxMax,
 			MailboxMaxBytes: spec.MailboxMaxBytes,
 			MaxDeliver:      spec.MaxDeliver,
+
+			Calls:  spec.Calls,
+			Grants: spec.Grants,
 		},
 		launcher:     l.manifest.Launcher, // the deployment's, never the request's: no way around it
 		natsURL:      l.ether.URL(),
@@ -98,6 +112,10 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 		lordKey:      l.manifest.App,
 		lordEpoch:    l.lordEpoch, // same lord-liveness fencing as static children
 		dynamic:      true,
+	}
+
+	if err := l.checkChildRights(parent, ch.spec); err != nil {
+		return "", err
 	}
 
 	// Reserve the name and append atomically. A repeat spawn of a name already under
@@ -127,9 +145,14 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 		// Drop the dead entry and fall through to spawn a fresh child in its place. A restart of the
 		// dead one may still be pending (its backoff), so retire it or both would run.
 		c.retired.Store(true)
+		l.withdrawIdentity(c)
 		l.children = append(l.children[:i], l.children[i+1:]...)
 		l.log.Info("re-spawning a dead dynamic child", slog.String("name", spec.Name))
 		break
+	}
+	if err := l.issueIdentity(ch); err != nil {
+		l.childrenMu.Unlock()
+		return "", err
 	}
 	l.children = append(l.children, ch)
 	l.childrenMu.Unlock()
@@ -172,6 +195,7 @@ func (l *Lord) stopChild(name string) error {
 	l.childrenMu.Unlock()
 
 	target.requestDrain(l.ether.Conn(), defaultGrace)
+	l.withdrawIdentity(target)
 	l.setStatus(name, 0, "down")
 	l.emit("stopped", name, 0)
 	l.forgetThrall(name)
@@ -207,6 +231,7 @@ func (l *Lord) removeChild(ch *child) bool {
 	for i, c := range l.children {
 		if c == ch {
 			l.children = append(l.children[:i], l.children[i+1:]...)
+			l.withdrawIdentity(ch)
 			return true
 		}
 	}

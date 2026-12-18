@@ -40,8 +40,8 @@ import (
 //
 // Boundary this draws, within that limit: lord vs thrall vs operator. It does NOT isolate one thrall
 // from another - a single shared thrall identity cannot be scoped per thrall name, so name-scoped
-// channels (aether._lord.<name>.hb/ctl) stay open across thralls. Per-thrall isolation would need
-// per-thrall identities, a separate future step.
+// channels (aether._lord.<name>.hb/ctl) stay open across thralls. Isolating thralls from each other is
+// the job of Identities, which do not combine with these roles yet.
 func rolePermissions(role Role) *natsserver.Permissions {
 	// KV write subjects for buckets a client must not forge. KV reads (direct get) go through
 	// $JS.API and stay allowed; only the write path publishes to $KV.<bucket>.>.

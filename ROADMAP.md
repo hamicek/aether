@@ -117,16 +117,19 @@ Still open:
 
 - **Mutual TLS.** The server authenticates clients by nkey over server-side TLS; a
   client-certificate (mTLS) identity is a later opt-in.
-- **Per-thrall identities.** A single shared thrall identity does not isolate one thrall from
-  another (name-scoped channels stay open across thralls); the roles isolate the lord / thrall /
-  operator boundaries. Per-thrall identities would be a separate step.
+- **Thrall identities beyond the Go SDK and the local bus.** `[identity]` gives every thrall a key of
+  its own, rights from the manifest and a verified `ctx.Caller()` (README, "Thrall identities"). The
+  TypeScript, Python and C# SDKs do not support it yet, and it does not combine with an external bus,
+  a leaf or `[nats.security]`, whose roles still share one thrall identity.
 - **Deny-based, not an allow-list.** The role permissions allow everything and subtract the
   dangerous subjects (so JetStream and KV keep working); a stricter allow-list is not attempted.
+  (Thrall identities do use one.)
 - **An account boundary for runtime state.** The server never checks a request's reply subject
   against publish permissions, and JetStream answers every request (API response, PubAck, direct
   get) from its internal client onto it, so an operator or a thrall can still have server-generated
   content or a message it stored published onto the lord's control subjects, a runtime KV bucket or
-  an event log. Subject permissions cannot close this; a separate NATS account for the runtime state
+  an event log, or delivered to the JetStream API as a command that deletes a stream. That holds for
+  thrall identities too: they protect names, not state. Subject permissions cannot close this; a separate NATS account for the runtime state
   and the lord's control subjects can. Until it exists the role tier guards against mistakes, not
   against a deliberate misuse of the operator or thrall identity.
 - **nats-server reload-under-load race.** Reloading credentials while heavy traffic flows trips a

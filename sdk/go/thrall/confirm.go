@@ -9,6 +9,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/wire"
 )
 
@@ -43,6 +44,10 @@ func doCastConfirmed(nc *nats.Conn, app, trace, target, op string, payload any, 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	subject, err := identity.CastSubject(nc, app, target, op)
+	if err != nil {
+		return fmt.Errorf("confirmed cast %w", err)
+	}
 	js, err := nc.JetStream()
 	if err != nil {
 		return fmt.Errorf("confirmed cast to %q: %w", target, err)
@@ -54,13 +59,15 @@ func doCastConfirmed(nc *nats.Conn, app, trace, target, op string, payload any, 
 
 	pubOpts := []nats.PubOpt{nats.Context(ctx), nats.ExpectStream(stream)}
 	if idem != "" {
-		pubOpts = append(pubOpts, nats.MsgId(idem))
+		// The stream drops a second message with the same id, whoever sent it, so the key has to be the
+		// sender's own here as well.
+		pubOpts = append(pubOpts, nats.MsgId(identityOf(identity.Of(nc)).scope(idem)))
 	}
 	e, err := newCastEnvelope(trace, target, op, payload, idem)
 	if err != nil {
 		return fmt.Errorf("confirmed cast to %q: %w", target, err)
 	}
-	if _, err := js.Publish(wire.Cast(app, target), mustJSON(e), pubOpts...); err != nil {
+	if _, err := js.Publish(subject, mustJSON(e), pubOpts...); err != nil {
 		return fmt.Errorf("confirmed cast to %q: %w", target, err)
 	}
 	return nil

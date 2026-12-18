@@ -25,6 +25,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/wire"
 )
 
@@ -128,6 +129,8 @@ type letter struct {
 	data     []byte
 	size     int64
 	received time.Time
+	subject  string   // the subject of a message held by hold that has one (a durable cast)
+	caller   Identity // who sent it, once open has read it; unknown while identities are off
 }
 
 // done releases the message from the mailbox once it has been dealt with - handled, refused by its
@@ -153,6 +156,8 @@ type mailbox struct {
 	limits mailboxLimits
 	stats  *mailboxStats
 	log    *slog.Logger
+
+	identified bool // the bus runs with identities; set before the mailbox runs
 
 	mu     sync.Mutex
 	ready  sync.Cond // signalled when a letter is queued or the mailbox closes
@@ -231,8 +236,12 @@ func libraryPendingBytes(maxBytes, maxPayload int64) int {
 // always was. A call the mailbox cannot hold is answered at once; nothing about it runs - no
 // handler, no idempotency cache, no deadline gate.
 func (mb *mailbox) receive(msg *nats.Msg) {
-	verb := lastToken(msg.Subject)
+	verb := mb.verbOf(msg.Subject)
 	if verb != "call" && verb != "cast" {
+		return
+	}
+	if mb.identified && !mayAnswer(msg) {
+		mb.logForeign(msg.Subject, "it wants its reply elsewhere than in an inbox of its sender")
 		return
 	}
 	// A call without a reply subject has nobody to answer, so if it cannot be held it goes the
@@ -489,11 +498,12 @@ func listen(nc *nats.Conn, app, name string, durable bool, mb *mailbox, deliver 
 		mb.wait()
 	}
 
+	mb.identified = identity.Of(nc) != ""
 	mb.run(deliver)
 	if !durable {
-		return finish, mb.subscribe(nc, wire.Data(app, name))
+		return finish, mb.subscribe(nc, dataSubject(nc, app, name))
 	}
-	if err := mb.subscribe(nc, wire.Call(app, name)); err != nil {
+	if err := mb.subscribe(nc, callSubject(nc, app, name)); err != nil {
 		return finish, err
 	}
 	infoSub, err := nc.SubscribeSync(wire.Info(app, name))

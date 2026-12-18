@@ -72,6 +72,7 @@ Everything below is implemented and exercised for real (see the manifests in `ex
 | **Spawn** | ✅ | The lord starts thralls as OS processes, injects the `AETHER_*` env, watches their exit code |
 | **Polyglot SDK** | ✅ | **TS/Bun**, **Python**, **Go** - the same wire contract, indistinguishable to the lord. A thin **C#** client (consume + cast + durable mailbox) for data-processing thralls - see `sdk/csharp` and `examples/csharp-consumer` |
 | **Messaging** | ✅ | `call` (sync request/reply), `cast` (fire-and-forget), a serialized mailbox |
+| **Thrall identities** | ✅ | opt-in for the whole app -> each thrall has a key of its own, may call only what the manifest lists, and a handler knows for certain who is calling (`ctx.Caller()`). Embedded bus, Go SDK - see [Thrall identities](#thrall-identities) |
 | **Bounded mailbox** | ✅ | every thrall's mailbox is bounded by a count and bytes (default 10,000 messages, 64 MiB, per thrall in the manifest): a call to a full mailbox is refused at once with the retryable `overloaded` error (503 at the ingress), a cast is dropped and counted; visible in `ps`, `describe`, metrics, fleet health and the dashboard. Go + TS + Python - see [Overload](#overload-bounded-mailbox) |
 | **Client** | ✅ | calling a thrall needs only a NATS connection: `thrall.NewClient` / `new Client` / `aether.Client` work outside a handler, address a thrall in another app, carry a trace and an idempotency key; Go adds the typed `CallInto[T]`. Go + TS + Python - see [Calling a thrall](#calling-a-thrall-the-client) |
 | **Typed refusals** | ✅ | `Refuse(code, message)` from a handler -> the caller gets a typed error with a stable machine code, told apart from a failure by type, not by message text; a refusal is not the thrall's last error. Go + TS + Python - see [Refusing a request](#refusing-a-request) |
@@ -123,6 +124,7 @@ internal/
   fleet/              fleet health payload + aggregator (network-wide runtime view across lords)
   obs/                structured logging + the metric registry (Prometheus exposition)
   soak/               bounded latency/leak metric primitives for the soak suite
+  identity/           thrall identities, client side: the rules of `calls`, the key from the environment
   wire/               envelope + subject/stream conventions (Go side, shared with the SDKs)
 sdk/ts/               @hamicek/aether (Bun/TS): defThrall/start + defFSM/startFSM + defEvent/startEvent, call, cast, Client (calling from anywhere)
 sdk/python/           aether.py: def_thrall/start/run + FSM/start_fsm/run_fsm + def_event/start_event/run_event, Client
@@ -140,6 +142,7 @@ examples/webserver-custom/ custom edge via the SDK helper (StartEdge), alongside
 examples/http-ingress/ a web thrall (blog) behind cmd/http-ingress - "a thrall is the web server"
 examples/live-dashboard/ live push to the browser over SSE, subject-scoped per client
 examples/tracing/     trace propagation across call/cast hops
+examples/identity/    thrall identities: who may call whom, and who is calling
 examples/fencing-token/ write-side fencing token (ctx.SingletonEpoch) against a resource
 examples/hub-spoke-spike/ multi-node hub + isolated sites (leaf nodes) - see Multi-node below
 examples/nats-leaf/    embedded spoke joined to a hub via [nats.leaf] - single-binary site
@@ -162,6 +165,10 @@ aether._fleet.<app>.<lord>   # curated fleet health summary a lord publishes abo
 aether_<app>_<name>          # JetStream stream for the durable mailbox (dots -> underscores)
 ```
 
+With [thrall identities](#thrall-identities) on, the subjects also name the caller and the operation,
+so the server can check both: `aether.<app>.<name>.call.<caller>.<op>` (the same for `cast`) and
+`aether._lord.ctl.<caller>`.
+
 ## CLI
 
 ```bash
@@ -180,7 +187,9 @@ In embedded mode `ps`/`events`/`cast`/`call` connect via `.aether-endpoint`
 external bus (server TLS + nkeys) pass `--ca <file>` / `--nkey <seed>` (or the
 `AETHER_NATS_CA` / `AETHER_NATS_NKEY_SEED` env); each layers flag > `.aether-endpoint`
 > env. Against a secured cluster `aether up` writes the credential paths into
-`.aether-endpoint`, so the other tools pick them up automatically.
+`.aether-endpoint`, so the other tools pick them up automatically. On a node with
+[thrall identities](#thrall-identities) they connect as the operator, with the key `aether up` left
+beside the endpoint file; they have to run in the node's directory as a user who may read it.
 
 `ps`, `describe`, `fleet`, `events` and the error of a failed `call` print what thralls report
 (names, versions, op names, metadata, the last error, the error reply) with every control character
@@ -467,6 +476,8 @@ durable = false                          # true -> cast over JetStream
 # mailbox_max = 10000                    # mailbox bound in messages (default 10000)
 # mailbox_max_bytes = 67108864           # ... and in bytes (default 64 MiB)
 # max_deliver = 5                        # durable only: handler starts before a cast is given up as poison
+# calls  = ["ledger:append", "audit"]    # with [identity] on: whom it may call (see Thrall identities)
+# grants = ["kv", "spawn"]               # with [identity] on: JetStream/KV of its own, children
 ```
 
 **When the lord gives up.** A thrall started more than `max` times within `within_ms` is not
@@ -1346,7 +1357,8 @@ Four honest limits:
   JetStream and KV keep working - it is not a strict allow-list.
 - A single shared thrall identity does **not** isolate one thrall from another (name-scoped channels
   stay open across thralls); the roles isolate the lord / thrall / operator boundaries, not
-  thrall-vs-thrall.
+  thrall-vs-thrall. That is what [thrall identities](#thrall-identities) are for, which do not combine
+  with `[nats.security]` yet.
 - The operator has no KV `Keys()` or `Watch()`: nats.go runs both over a consumer, which the
   operator may not create. The `aether` CLI needs neither; an operator tool that does runs with the
   lord identity.
@@ -1417,6 +1429,88 @@ scenario for `default`/`overnight`). The suite measures:
 - **Graceful drain** - a durable thrall is drained mid-stream and restarted; bar: no work lost.
 
 It ends with a structured report and a **non-zero exit on any bar breach**.
+
+### Thrall identities
+
+The tiers above protect the bus from outside and the runtime from its clients, but all thralls share
+one identity (on the default loopback bus they have none), so any thrall can call any other and write
+any name into `from`. When a thrall has to know who is calling, or must not be callable by everyone,
+turn identities on. It is one switch for the whole app:
+
+```toml
+[identity]
+enabled = true
+
+[[thrall]]
+name = "memory"
+exec = ["./memory"]
+event_log = true
+event_log_use = "audit"              # required with event_log here: "audit" writes, "rebuild" also reads back
+
+[[thrall]]
+name  = "runner"
+exec  = ["./runner"]
+calls = ["memory:append", "registry"]  # one operation of memory, all of registry; "*" = everyone
+
+[[thrall]]
+name   = "scheduler"
+exec   = ["./scheduler"]
+grants = ["kv", "spawn"]             # JetStream and KV of its own; starting and stopping children
+```
+
+The lord then gives every process it starts a key of its own (nkey), and the server admits nobody else
+and lets each do only what its manifest entry says:
+
+- **Who may call whom.** `calls` covers calls and casts. Without it a thrall may call nobody; it still
+  answers whoever calls it. A `[[edge.http]]` server may call what its routes lead to.
+- **Who is calling.** The caller's name is part of the subject, which the server checks against the
+  key. A handler reads it from `ctx.Caller()`: `Is("runner")`, `Name`, `Operator`, or `String()` for a
+  log. `from` in the envelope stays what the sender claims; never decide by it. An idempotency key
+  belongs to its caller: two callers with the same key do not get each other's reply, and a confirmed
+  cast of one does not swallow that of the other.
+- **Who is answering.** Every request waits in an inbox of its own whose name nobody can guess, so only
+  the thrall that was called can answer. This holds for `ctx.Call` and the thrall client; a request of
+  your own through `ctx.NATS.Request` does not have it.
+- **Refusals are immediate.** A call outside `calls`, `StartChild` without `spawn` and `Rebuild` of a log
+  without `event_log_use = "rebuild"` return `thrall.ErrNotAllowed` at once. What goes past the SDK the
+  server drops, and reports on the connection.
+- **Runtime children** get a key too. `SpawnSpec` carries `Calls`, `Grants` and `EventLogUse`; the calls
+  and grants cannot exceed those of the parent, except that the child may call its parent. Once a child is
+  stopped or gone, its key opens nothing and every connection made with it is closed.
+- **The operator CLI** has an identity of its own, `_operator`. `aether up` keeps its key in
+  `.aether-operator.nk` (mode 0600, removed when the node ends) next to `.aether-endpoint`: whoever can read that
+  file may call every thrall.
+
+What this does not give you:
+
+- **It protects names, not the runtime's state.** The server does not check where the answer to a request
+  is sent, and JetStream sends its answers wherever the request says. So any thrall, even one with no
+  rights at all, can have such an answer delivered as a command to JetStream itself: delete or purge a
+  stream (an event log, a mailbox, the lord's lease, which brings the whole app down), or put a
+  meaningless record into one. The operator can do the same. It cannot choose the content, so it cannot
+  make another thrall carry out a call or pass for somebody in one; it can fake a heartbeat. Closing this takes a NATS account of its own for the
+  runtime's state ([ROADMAP.md](./ROADMAP.md)); until then run only code you trust not to sabotage the
+  node, and keep an audit trail that has to survive it elsewhere too.
+- **Some rights make a thrall trusted.** `grants` of either kind, `durable` and `event_log_use =
+  "rebuild"` all need JetStream requests that answer with content the thrall can choose, and the server
+  does not check where such an answer is sent. A thrall with one of them could have a message delivered
+  under the name of another. The lord logs which thralls are trusted at start; give these rights only to
+  code you would trust with every name in the app.
+- **A confirmed cast can be blocked on purpose.** A mailbox drops a second message with the same id, and
+  a thrall that may cast to it can send one with the id another sender is about to use. Keys nobody can
+  guess prevent that.
+- **Keys travel in the environment.** A process of the same OS user can read another's environment, so
+  thralls that must not trust each other need an OS user each, which a
+  [launcher](#starting-a-thrall-without-a-shell) can give them. The SDK removes the key from its own
+  environment, so programs a thrall starts do not inherit it.
+- **The Go SDK only, for now.** The server refuses a TypeScript, Python or C# thrall on a bus with
+  identities. They are also for the default embedded bus only: not with `mode = "external"`,
+  `[nats.leaf]` or `[nats.security]`.
+- **Names are stricter**: letters, digits, `_` and `-` in the names of the app and the thralls.
+
+Turning identities on or off changes the subject a durable mailbox listens on. The lord replaces an
+empty mailbox on its own. One that still holds casts it keeps and refuses to start, because they would
+be lost: run the app under the old setting until they are handled. A runnable example is [`examples/identity/`](./examples/identity/).
 
 ## Deliberately deferred
 

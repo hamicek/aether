@@ -5,13 +5,17 @@ package ether
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"time"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+
+	"github.com/hamicek/aether/internal/obs"
 )
 
 // Config corresponds to the [nats] section in the manifest.
@@ -282,6 +286,8 @@ type Ether struct {
 	url       string
 	storeDir  string // JetStream storage (embedded)
 	ephemeral bool   // true -> storeDir is a temp dir we own and remove on Stop
+
+	identities *Identities // nil unless the bus was started WithIdentities
 }
 
 // StartOption tunes how the bus is brought up. Options carry runtime context the [nats]
@@ -289,7 +295,8 @@ type Ether struct {
 type StartOption func(*startOptions)
 
 type startOptions struct {
-	app string // the manifest's app namespace; exported over the leaf as aether.<app>.>
+	app        string // the manifest's app namespace; exported over the leaf as aether.<app>.>
+	identities bool   // every client needs an identity issued by this process
 }
 
 // WithApp supplies the manifest's app name. It is required for an embedded leaf spoke (the
@@ -298,11 +305,21 @@ func WithApp(app string) StartOption {
 	return func(o *startOptions) { o.app = app }
 }
 
+// WithIdentities admits only clients that hold an identity issued by this process (see Identities).
+// It takes the plain embedded server: an external bus is not ours to guard, and a secured or leaf one
+// is not supported yet.
+func WithIdentities() StartOption {
+	return func(o *startOptions) { o.identities = true }
+}
+
 // Start brings up an embedded NATS server (default), or connects to an external URL.
 func Start(ctx context.Context, cfg Config, opts ...StartOption) (*Ether, error) {
 	var so startOptions
 	for _, opt := range opts {
 		opt(&so)
+	}
+	if so.identities && (cfg.Mode == "external" || cfg.Leaf != nil || cfg.Security != nil) {
+		return nil, errors.New("identities need the plain embedded bus")
 	}
 	switch cfg.Mode {
 	case "", "embedded":
@@ -369,10 +386,18 @@ func startEmbedded(_ context.Context, cfg Config, so startOptions) (*Ether, erro
 		cleanup()
 		return nil, err
 	}
+	var identities *Identities
+	if so.identities {
+		identities = newIdentities(obs.NewLogger().With(slog.String("component", "identities")))
+		identities.secure(opts)
+	}
 	srv, err := natsserver.NewServer(opts)
 	if err != nil {
 		cleanup()
 		return nil, err
+	}
+	if identities != nil {
+		identities.srv = srv
 	}
 	go srv.Start()
 	if !srv.ReadyForConnections(5 * time.Second) {
@@ -396,13 +421,22 @@ func startEmbedded(_ context.Context, cfg Config, so startOptions) (*Ether, erro
 		}
 		connOpts = append(connOpts, secure...)
 	}
+	if identities != nil {
+		own, err := identities.lordOptions()
+		if err != nil {
+			srv.Shutdown()
+			cleanup()
+			return nil, err
+		}
+		connOpts = append(connOpts, own...)
+	}
 	nc, err := nats.Connect(url, connOpts...)
 	if err != nil {
 		srv.Shutdown()
 		cleanup()
 		return nil, err
 	}
-	return &Ether{mode: "embedded", srv: srv, nc: nc, url: url, storeDir: storeDir, ephemeral: ephemeral}, nil
+	return &Ether{mode: "embedded", srv: srv, nc: nc, url: url, storeDir: storeDir, ephemeral: ephemeral, identities: identities}, nil
 }
 
 func startExternal(_ context.Context, cfg Config) (*Ether, error) {
@@ -425,6 +459,9 @@ func startExternal(_ context.Context, cfg Config) (*Ether, error) {
 
 // Conn returns the system NATS connection (lord, registry, observability).
 func (e *Ether) Conn() *nats.Conn { return e.nc }
+
+// Identities returns the issuer of this bus's identities, nil when they are off.
+func (e *Ether) Identities() *Identities { return e.identities }
 
 // URL returns the bus address; injected into thralls as AETHER_NATS_URL.
 func (e *Ether) URL() string { return e.url }

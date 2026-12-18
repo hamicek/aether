@@ -19,6 +19,7 @@ import (
 
 	"github.com/hamicek/aether/internal/edge"
 	"github.com/hamicek/aether/internal/fencing"
+	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/lordlease"
 	"github.com/hamicek/aether/internal/obs"
 	"github.com/hamicek/aether/internal/singleton"
@@ -45,7 +46,15 @@ func edgeCmd(argv []string) {
 	logger = logger.With(slog.String("edge", spec.Name))
 
 	ep := resolveEndpoint("", "", "", "")
-	nc := connect(ep)
+	own, err := identity.FromEnv()
+	if err != nil {
+		log.Fatalf("edge %q: %v", spec.Name, err)
+	}
+	if own != nil {
+		// The endpoint file the CLI reads lies in the node's directory too; its key is the operator's.
+		ep.NkeySeed, ep.Operator = "", false
+	}
+	nc := connect(ep, own...)
 	defer nc.Close()
 
 	// Bind the port synchronously so a bad address fails loudly (the lord sees the crash), mirroring
@@ -163,7 +172,11 @@ func edgeHandler(nc *nats.Conn, app string, router *edge.Router, timeout time.Du
 
 		// cast: hand the message to the ether and acknowledge acceptance without waiting.
 		if route.Kind == "cast" {
-			if err := nc.Publish(wire.Cast(app, route.Thrall), data); err != nil {
+			subject, err := identity.CastSubject(nc, app, route.Thrall, route.Op)
+			if err == nil {
+				err = nc.Publish(subject, data)
+			}
+			if err != nil {
 				logger.Error("edge: publishing cast", slog.String("thrall", route.Thrall), slog.String("err", err.Error()))
 				http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
 				return
@@ -174,7 +187,11 @@ func edgeHandler(nc *nats.Conn, app string, router *edge.Router, timeout time.Du
 		}
 
 		// call: wait for the thrall's reply and return it.
-		msg, err := nc.Request(wire.Call(app, route.Thrall), data, timeout)
+		subject, err := identity.CallSubject(nc, app, route.Thrall, route.Op)
+		var msg *nats.Msg
+		if err == nil {
+			msg, err = identity.Request(nc, subject, data, timeout)
+		}
 		if err != nil {
 			status := edge.StatusForError(err)
 			logger.Warn("edge: call failed", slog.String("thrall", route.Thrall), slog.String("op", route.Op),

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -23,6 +25,7 @@ import (
 
 	"github.com/hamicek/aether/internal/ether"
 	"github.com/hamicek/aether/internal/fleet"
+	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/lord"
 	"github.com/hamicek/aether/internal/obs"
 	"github.com/hamicek/aether/internal/registry"
@@ -34,6 +37,10 @@ import (
 // can connect to it even in embedded mode (where the port is random).
 const endpointFile = ".aether-endpoint"
 
+// operatorKeyFile holds the operator's nkey seed while a node with identities runs. Only its owner may
+// read it, unlike the endpoint file, which points to it.
+const operatorKeyFile = ".aether-operator.nk"
+
 type endpoint struct {
 	URL string `json:"url"`
 	App string `json:"app"`
@@ -42,6 +49,8 @@ type endpoint struct {
 	// absent from the file) for an unsecured/embedded bus.
 	CA       string `json:"ca,omitempty"`
 	NkeySeed string `json:"nkey_seed,omitempty"`
+	// Operator marks a bus with identities, where NkeySeed is the operator's own.
+	Operator bool `json:"operator,omitempty"`
 }
 
 func main() {
@@ -78,6 +87,9 @@ func main() {
 // apart from a start-up error (1) and a usage error (2).
 const exitGaveUp = 3
 
+// exitStartFailed is the exit status of a node that did not come up, the same log.Fatal gives.
+const exitStartFailed = 1
+
 // up runs a node until it is told to stop and returns the process exit status: 0 after a shutdown
 // that was asked for, exitGaveUp when the lord ended the node itself. It returns rather than exits
 // so that the deferred cleanup (the bus, the endpoint file) runs on both ways out.
@@ -96,7 +108,11 @@ func up(argv []string) int {
 
 	logger := obs.NewLogger().With(slog.String("component", "aether"), slog.String("app", m.App))
 
-	eth, err := ether.Start(ctx, m.Nats, ether.WithApp(m.App))
+	busOpts := []ether.StartOption{ether.WithApp(m.App)}
+	if m.Identity.Enabled {
+		busOpts = append(busOpts, ether.WithIdentities())
+	}
+	eth, err := ether.Start(ctx, m.Nats, busOpts...)
 	if err != nil {
 		log.Fatalf("ether: %v", err)
 	}
@@ -126,15 +142,28 @@ func up(argv []string) int {
 
 	// The operator CLI inherits the operator role (call/cast and observe, not control).
 	epCA, epNkey := m.Nats.ClientCredentials(ether.RoleOperator)
-	writeEndpoint(endpoint{URL: eth.URL(), App: m.App, CA: epCA, NkeySeed: epNkey})
+	ep := endpoint{URL: eth.URL(), App: m.App, CA: epCA, NkeySeed: epNkey}
+	if ids := eth.Identities(); ids != nil {
+		// Like the endpoint file, the key only serves the CLI: a node that cannot write here runs on.
+		if key, err := writeOperatorKey(ids, m.App); err != nil {
+			logger.Warn("no operator identity: the CLI cannot reach this node", slog.Any("err", err))
+		} else {
+			ep.NkeySeed, ep.Operator = key, true
+			defer os.Remove(key)
+		}
+	}
+	writeEndpoint(ep)
 	defer os.Remove(endpointFile)
 
+	// From here on a failure returns instead of ending the process, so that the files above go with it.
 	root, err := lord.New(m, eth)
 	if err != nil {
-		log.Fatalf("lord: %v", err)
+		log.Printf("lord: %v", err)
+		return exitStartFailed
 	}
 	if err := root.Start(ctx); err != nil {
-		log.Fatalf("start: %v", err)
+		log.Printf("start: %v", err)
+		return exitStartFailed
 	}
 
 	select {
@@ -692,7 +721,11 @@ func castCmd(argv []string) {
 	if err != nil {
 		log.Fatalf("cast %s %s: encode envelope: %v", name, op, err)
 	}
-	if err := nc.Publish(wire.Cast(ep.App, name), data); err != nil {
+	subject, err := identity.CastSubject(nc, ep.App, name, op)
+	if err != nil {
+		log.Fatalf("cast %v", err)
+	}
+	if err := nc.Publish(subject, data); err != nil {
 		log.Fatalf("publish: %v", err)
 	}
 	_ = nc.Flush()
@@ -769,16 +802,27 @@ func credFlags(fs *flag.FlagSet) (ca, nkey *string) {
 
 // dial connects to the bus, applying the endpoint's credentials (CA/nkey) for a secured
 // external cluster. It returns the error (no os.Exit) so it can be tested; connect wraps it.
-func dial(ep endpoint) (*nats.Conn, error) {
+func dial(ep endpoint, more ...nats.Option) (*nats.Conn, error) {
+	if ep.Operator {
+		seed, err := os.ReadFile(ep.NkeySeed)
+		if err != nil {
+			return nil, fmt.Errorf("operator identity: %w", err)
+		}
+		opts, err := identity.Options(wire.OperatorCaller, bytes.TrimSpace(seed))
+		if err != nil {
+			return nil, err
+		}
+		return nats.Connect(ep.URL, opts...)
+	}
 	opts, err := ether.ClientOptions(ep.CA, ep.NkeySeed)
 	if err != nil {
 		return nil, err
 	}
-	return nats.Connect(ep.URL, opts...)
+	return nats.Connect(ep.URL, append(opts, more...)...)
 }
 
-func connect(ep endpoint) *nats.Conn {
-	nc, err := dial(ep)
+func connect(ep endpoint, more ...nats.Option) *nats.Conn {
+	nc, err := dial(ep, more...)
 	if err != nil {
 		log.Fatalf("connection to %s failed: %v", ep.URL, err)
 	}
@@ -802,8 +846,10 @@ func resolveEndpoint(flagURL, flagApp, flagCA, flagNkey string) endpoint {
 			if ep.CA == "" {
 				ep.CA = fromFile.CA
 			}
-			if ep.NkeySeed == "" {
-				ep.NkeySeed = fromFile.NkeySeed
+			// An operator's identity is good for the node that issued it and no other, so it does not
+			// go along with a --url that leads elsewhere.
+			if ep.NkeySeed == "" && (!fromFile.Operator || ep.URL == fromFile.URL) {
+				ep.NkeySeed, ep.Operator = fromFile.NkeySeed, fromFile.Operator
 			}
 		}
 	}
@@ -823,6 +869,24 @@ func resolveEndpoint(flagURL, flagApp, flagCA, flagNkey string) endpoint {
 		log.Fatalf("unknown bus address - run from a directory with `aether up`, or pass --url")
 	}
 	return ep
+}
+
+// writeOperatorKey issues the operator's identity and stores its seed for the CLI. It returns the
+// file's absolute path.
+func writeOperatorKey(ids *ether.Identities, app string) (string, error) {
+	seed, err := ids.IssueOperator(app)
+	if err != nil {
+		return "", err
+	}
+	path, err := filepath.Abs(operatorKeyFile)
+	if err != nil {
+		return "", err
+	}
+	// A file left by a node that was killed would keep its own mode, so it makes way first.
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return path, os.WriteFile(path, []byte(seed), 0o600)
 }
 
 func writeEndpoint(ep endpoint) {

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -231,6 +232,7 @@ func New(m *Manifest, eth *ether.Ether) (*Lord, error) {
 					Exec:    []string{exe, "_edge"},
 					Restart: "permanent",
 					Scope:   "singleton",
+					Calls:   edgeCallsIf(m.Identity.Enabled, espec),
 				},
 				launcher:     m.Launcher,
 				natsURL:      eth.URL(),
@@ -240,6 +242,14 @@ func New(m *Manifest, eth *ether.Ether) (*Lord, error) {
 				hbIntervalMs: intervalMs,
 				edgeSpecJSON: string(specJSON),
 			})
+		}
+	}
+	if m.Identity.Enabled && eth.Identities() == nil {
+		return nil, errors.New("identity: the bus was started without identities")
+	}
+	for _, ch := range l.children {
+		if err := l.issueIdentity(ch); err != nil {
+			return nil, fmt.Errorf("thrall %q: %w", ch.spec.Name, err)
 		}
 	}
 	return l, nil
@@ -334,7 +344,7 @@ func (l *Lord) start() error {
 	}
 
 	// Inbound control channel: thralls ask the lord to spawn/stop children at runtime.
-	if _, err := l.ether.Conn().Subscribe(wire.LordCtl(), func(m *nats.Msg) {
+	if _, err := l.ether.Conn().Subscribe(l.controlSubject(), func(m *nats.Msg) {
 		l.handleControl(m)
 	}); err != nil {
 		return err
@@ -533,9 +543,23 @@ func (l *Lord) provisionStream(ch *child) error {
 	// mailboxes in place but no ledger yet.
 	l.provisionDeliveryLedger(js)
 	stream := wire.Stream(l.manifest.App, ch.spec.Name)
-	subject := wire.Cast(l.manifest.App, ch.spec.Name)
-	if _, err := js.StreamInfo(stream); err == nil {
-		return nil
+	subject := l.castSubject(ch.spec.Name)
+	if si, err := js.StreamInfo(stream); err == nil {
+		if slices.Equal(si.Config.Subjects, []string{subject}) {
+			return nil
+		}
+		if !l.isMailboxOfOtherSetting(si, ch.spec.Name) {
+			if l.ether.Identities() == nil {
+				return nil // a stream in place was always taken as it is
+			}
+			return fmt.Errorf("stream %q is not the durable mailbox of %s: it receives on %v, not on %q", stream, ch.spec.Name, si.Config.Subjects, subject)
+		}
+		if n := si.State.Msgs; n > 0 {
+			return fmt.Errorf("durable mailbox %q holds %d casts from a run with the other setting of [identity], which would be lost; start the app under that setting until they are handled", stream, n)
+		}
+		if err := js.DeleteStream(stream); err != nil {
+			return fmt.Errorf("replace the empty durable mailbox %q of the other setting of [identity]: %w", stream, err)
+		}
 	}
 	if _, err := js.AddStream(&nats.StreamConfig{
 		Name:      stream,
