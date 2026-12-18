@@ -683,9 +683,22 @@ where that is worse than a missing thrall should stay on `continue` - and alert 
 Scope. `on_give_up` covers the thralls of the manifest, under any strategy (a group restart that
 is given up on counts the same). A **dynamic child** (`ctx.StartChild`) is exempt: it is not part
 of the node the manifest declares, so giving up on it retires it as before and the thrall that
-spawned it decides what its loss means. A **singleton** has its own loop and no intensity budget -
-it is retried for as long as the lord runs and is never given up on, so this setting does not
-apply to it (nor to the built-in `[[edge.http]]` servers, which are singletons).
+spawned it decides what its loss means. A **singleton** has its own loop, and one that starts and
+crashes is retried for as long as the lord runs: its crashes have no intensity budget. Its *failed
+starts* do (see below), and giving up on it for those counts like any other give-up. The built-in
+`[[edge.http]]` servers are singletons, so the same holds for them.
+
+**A start that fails counts as a crash.** The process itself may not come up on a restart: the program
+was deleted or is being replaced, it lost its interpreter, the launcher is gone. A `cmd` hides that
+behind its shell (`sh` starts, exits 127, and the thrall "crashed"); with `exec` or a `launcher` the
+start itself fails and there is no process whose exit anybody could wait for. The lord therefore
+treats the failed start as an abnormal exit of that generation: logged with its reason, a `down`
+event, then the restart policy, the backoff, the intensity, and in the end the give-up with everything
+that follows from it. If the program is back before the budget runs out, the next attempt brings the
+thrall up. In a group restart a member that fails to start does not hold up the rest. Two failed
+starts are not retried, because somebody is there to be told: the first start of a manifest thrall
+fails `aether up`, and a spawn request whose process does not start is refused. (A singleton's first
+start happens once its lock is held, so it is retried within the budget like a later one.)
 
 ---
 

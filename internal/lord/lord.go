@@ -47,11 +47,13 @@ const (
 	procStatsPollInterval = 2 * time.Second
 )
 
-// exit reports the end of one process generation (sent by the watcher).
+// exit reports the end of one process generation (sent by the watcher), or a generation that never
+// came to be because its process could not be started again (sent by restartChild).
 type exit struct {
 	ch       *child
 	gen      uint64
 	abnormal bool
+	startErr error // why the process did not start (nil = it ran and ended)
 }
 
 // Lord supervises a set of thralls under a single strategy (a supervision node).
@@ -599,6 +601,22 @@ func (l *Lord) watch(ch *child, gen uint64) {
 	l.exits <- exit{ch: ch, gen: gen, abnormal: abnormal}
 }
 
+// restartChild starts a child again after it went down. A start that fails - the program was deleted
+// or replaced under the running node, or lost its interpreter - has no process to watch, so nothing
+// would ever report it and the thrall would stay down unseen. It is reported here as an abnormal exit
+// of the generation that did not come up, and takes the path of every other exit: the restart policy,
+// the backoff and the restart intensity, up to a give-up.
+//
+// It runs inside supervisorLoop, the only reader of l.exits, so the report must not be sent from this
+// goroutine: with the channel full the loop would wait for itself. A goroutine of its own sends it, as
+// a watcher does.
+func (l *Lord) restartChild(ch *child) {
+	if err := l.startChild(ch); err != nil {
+		failed := exit{ch: ch, gen: ch.currentGen(), abnormal: true, startErr: err}
+		go func() { l.exits <- failed }()
+	}
+}
+
 // supervisorLoop is the SINGLE place where restart is decided -> no races.
 func (l *Lord) supervisorLoop() {
 	for ev := range l.exits {
@@ -615,7 +633,11 @@ func (l *Lord) supervisorLoop() {
 			continue
 		}
 		l.setStatus(ev.ch.spec.Name, 0, "down")
-		l.logExit(ev.ch.spec.Name, ev.abnormal)
+		if ev.startErr != nil {
+			l.log.Error("thrall failed to start", slog.String("name", ev.ch.spec.Name), slog.Any("err", ev.startErr))
+		} else {
+			l.logExit(ev.ch.spec.Name, ev.abnormal)
+		}
 		l.emit("down", ev.ch.spec.Name, 0)
 		l.handleCrash(ev.ch, ev.abnormal)
 	}
@@ -645,26 +667,34 @@ func (l *Lord) handleCrash(ch *child, abnormal bool) {
 
 // restartOne restarts only the crashed thrall (with restart-intensity protection and backoff).
 func (l *Lord) restartOne(ch *child) {
-	if l.overIntensity(ch) {
+	if l.overIntensity(ch, ch.restartsWithin) {
 		l.retireDynamic(ch)
 		return
 	}
 	if l.backoff() {
 		return
 	}
+	// Stopped or replaced while it waited (see stopChild and spawnChild): starting it now would
+	// leave a process nobody supervises.
+	if ch.retired.Load() {
+		return
+	}
 	l.log.Warn("restarting thrall", slog.String("name", ch.spec.Name))
 	l.metrics.incRestart(ch.spec.Name)
 	l.emit("restarting", ch.spec.Name, 0)
-	if err := l.startChild(ch); err != nil {
-		l.log.Error("restart failed", slog.String("name", ch.spec.Name), slog.Any("err", err))
-	}
+	l.restartChild(ch)
 }
 
 // restartGroup stops the running siblings (in reverse order) and then restarts the
 // whole group in order. It runs inside supervisorLoop, so the whole thing is atomic;
 // the exit events of the stopped siblings are then discarded by generation.
+//
+// A member that fails to start does not keep the rest from starting. Its failure comes back as its
+// own exit and leads to another group restart, as a member crashing right after its start would; when
+// several members fail at once, that restart gives each a new generation and makes the other reports
+// stale, so one round of failures is one further restart, not one per member.
 func (l *Lord) restartGroup(strategy string, group []*child, crashed *child) {
-	if l.overIntensity(crashed) {
+	if l.overIntensity(crashed, crashed.restartsWithin) {
 		return
 	}
 	names := make([]string, len(group))
@@ -692,17 +722,17 @@ func (l *Lord) restartGroup(strategy string, group []*child, crashed *child) {
 
 	// 2) restart the whole group in order
 	for _, ch := range group {
-		if err := l.startChild(ch); err != nil {
-			l.log.Error("restart failed", slog.String("name", ch.spec.Name), slog.Any("err", err))
-		}
+		l.restartChild(ch)
 	}
 }
 
-// overIntensity returns true (and gives up the restart) when the thrall exceeded the restart-intensity window.
-func (l *Lord) overIntensity(ch *child) bool {
+// overIntensity returns true (and gives up the restart) when the thrall exceeded the restart-intensity
+// window. count says what is held against the window: every start of a thrall the supervisor loop
+// restarts, only the failed ones of a singleton (see manageSingleton).
+func (l *Lord) overIntensity(ch *child, count func(window time.Duration) int) bool {
 	window := time.Duration(l.manifest.RestartIntensity.WithinMs) * time.Millisecond
 	if max := l.manifest.RestartIntensity.Max; max > 0 && window > 0 {
-		if n := ch.restartsWithin(window); n > max {
+		if n := count(window); n > max {
 			l.log.Error("restart-intensity exceeded - giving up", slog.String("name", ch.spec.Name), slog.Int("starts", n), slog.Duration("within", window))
 			l.metrics.incGaveUp(ch.spec.Name)
 			l.emit("gave_up", ch.spec.Name, 0)
@@ -780,6 +810,11 @@ func (l *Lord) groupRest(crashed *child) []*child {
 }
 
 // manageSingleton drives a thrall with scope="singleton" via a distributed KV lock.
+//
+// A singleton that runs and crashes is started again for as long as the lord runs. One whose process
+// cannot even be started is different: the cause is on this node (a missing or broken program), not in
+// the thrall, and no other lord stands by to take the lock over. So failed starts - and only those -
+// count against the restart intensity, and the lord gives up on it like on any other thrall.
 func (l *Lord) manageSingleton(ch *child) {
 	name := ch.spec.Name
 	waiting := false
@@ -819,10 +854,20 @@ func (l *Lord) manageSingleton(ch *child) {
 		go l.renewLoop(ch, lock, renewStop)
 
 		if _, err := ch.spawn(l.procCtx); err != nil {
-			l.log.Error("singleton spawn failed", slog.String("name", name), slog.Any("err", err))
 			close(renewStop)
 			_ = lock.Release()
-			if l.sleep(restartBackoff) {
+			l.setStatus(name, 0, "down")
+			l.log.Error("thrall failed to start", slog.String("name", name), slog.String("scope", "singleton"), slog.Any("err", err))
+			l.emit("down", name, 0)
+			l.emit("lock_released", name, 0)
+			if l.stopping() {
+				return
+			}
+			if decide(ch.spec.Restart, l.manifest.Strategy, true) == DontRestart {
+				l.log.Info("singleton not restarted", slog.String("name", name), slog.String("policy", ch.spec.Restart))
+				return
+			}
+			if l.overIntensity(ch, ch.failedStartsWithin) || l.sleep(restartBackoff) {
 				return
 			}
 			continue

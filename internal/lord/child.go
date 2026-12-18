@@ -57,13 +57,14 @@ type child struct {
 
 	dynamic bool        // started at runtime (ctx.StartChild), not from the manifest
 	live    atomic.Bool // the process is currently running
-	retired atomic.Bool // stopped on purpose (StopChild) -> must not be restarted
+	retired atomic.Bool // stopped on purpose (StopChild) or replaced by a re-spawn -> must not be restarted
 
 	mu     sync.Mutex
 	cmd    *exec.Cmd
 	done   chan struct{} // closed as soon as the current process generation ends
 	gen    uint64        // process generation; grows with each spawn (resolves restart races)
 	starts []time.Time   // start times used to evaluate the restart-intensity window
+	failed []time.Time   // the subset of starts whose process did not come up
 }
 
 // env builds the environment injected into a thrall process: the bus address and identity,
@@ -191,6 +192,9 @@ func (c *child) spawn(ctx context.Context) (gen uint64, err error) {
 	c.live.Store(true)
 	if err := cmd.Start(); err != nil {
 		c.live.Store(false)
+		c.mu.Lock()
+		c.failed = append(c.failed, time.Now())
+		c.mu.Unlock()
 		return gen, err
 	}
 	return gen, nil
@@ -252,9 +256,21 @@ func (c *child) pid() int {
 func (c *child) restartsWithin(window time.Duration) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return countWithin(c.starts, window)
+}
+
+// failedStartsWithin returns the number of starts within the last window whose process did not come up.
+func (c *child) failedStartsWithin(window time.Duration) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return countWithin(c.failed, window)
+}
+
+// countWithin returns how many of the times fall within the last window.
+func countWithin(times []time.Time, window time.Duration) int {
 	cutoff := time.Now().Add(-window)
 	n := 0
-	for _, t := range c.starts {
+	for _, t := range times {
 		if t.After(cutoff) {
 			n++
 		}

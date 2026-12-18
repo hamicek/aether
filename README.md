@@ -468,8 +468,10 @@ With `on_give_up = "exit"` the lord instead drains the node and `aether up` exit
 so the supervisor above it (systemd `Restart=always`, a container restart policy) starts the whole
 node afresh. Set it on every node whose lord is supervised; leave the default for a node nothing
 restarts. A permanent cause then shows as a crash loop of the node, paced by the supervisor's own
-back-off and visible in its record. It covers manifest thralls (not dynamic children or
-singletons). Details: [DESIGN.md §9](./DESIGN.md).
+back-off and visible in its record. It covers manifest thralls, not dynamic children. A restart whose
+process cannot even be started (the program is gone, say) counts as one more crash; for a
+`scope = "singleton"` thrall those failed starts are the only thing that counts - its crashes are
+retried without a limit. Details: [DESIGN.md §9](./DESIGN.md).
 
 By default every thrall self-terminates when it can no longer verify its lord's lease, so no
 thrall outlives its lord. On a shared external bus a KV hiccup then reaps the whole tree. Set

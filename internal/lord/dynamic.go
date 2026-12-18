@@ -122,7 +122,9 @@ func (l *Lord) spawnChild(spec wire.SpawnSpec) (string, error) {
 			l.log.Info("dynamic spawn is a no-op, child already running", slog.String("name", spec.Name))
 			return spec.Name, nil
 		}
-		// Drop the dead entry and fall through to spawn a fresh child in its place.
+		// Drop the dead entry and fall through to spawn a fresh child in its place. A restart of the
+		// dead one may still be pending (its backoff), so retire it or both would run.
+		c.retired.Store(true)
 		l.children = append(l.children[:i], l.children[i+1:]...)
 		l.log.Info("re-spawning a dead dynamic child", slog.String("name", spec.Name))
 		break
