@@ -1465,20 +1465,32 @@ and lets each do only what its manifest entry says:
   answers whoever calls it. A `[[edge.http]]` server may call what its routes lead to.
 - **Who is calling.** The caller's name is part of the subject, which the server checks against the
   key. A handler reads it from `ctx.Caller()`: `Is("runner")`, `Name`, `Operator`, or `String()` for a
-  log. `from` in the envelope stays what the sender claims; never decide by it. With `Idempotent`, an
-  idempotency key belongs to its caller, so two callers with the same key do not get each other's reply.
+  log. `from` in the envelope stays what the sender claims; never decide by it. An idempotency key
+  belongs to its caller: two callers with the same key do not get each other's reply, and a confirmed
+  cast of one does not swallow that of the other.
+- **Who is answering.** Every request waits in an inbox of its own whose name nobody can guess, so only
+  the thrall that was called can answer. This holds for `ctx.Call` and the thrall client; a request of
+  your own through `ctx.NATS.Request` does not have it.
 - **Refusals are immediate.** A call outside `calls`, `StartChild` without `spawn` and `Rebuild` of a log
   without `event_log_use = "rebuild"` return `thrall.ErrNotAllowed` at once. What goes past the SDK the
   server drops, and reports on the connection.
 - **Runtime children** get a key too. `SpawnSpec` carries `Calls`, `Grants` and `EventLogUse`; the calls
-  and grants cannot exceed those of the parent, except that the child may call its parent. The key of a
-  child that is stopped or gone opens no new connection.
+  and grants cannot exceed those of the parent, except that the child may call its parent. Once a child is
+  stopped or gone, its key opens nothing and every connection made with it is closed.
 - **The operator CLI** has an identity of its own, `_operator`. `aether up` keeps its key in
-  `.aether-operator.nk` (mode 0600, removed on exit) next to `.aether-endpoint`: whoever can read that
+  `.aether-operator.nk` (mode 0600, removed when the node ends) next to `.aether-endpoint`: whoever can read that
   file may call every thrall.
 
 What this does not give you:
 
+- **It protects names, not the runtime's state.** The server does not check where the answer to a request
+  is sent, and JetStream sends its answers wherever the request says. So any thrall, even one with no
+  rights at all, can have such an answer delivered as a command to JetStream itself: delete or purge a
+  stream (an event log, a mailbox, the lord's lease, which brings the whole app down), or put a
+  meaningless record into one. The operator can do the same. It cannot choose the content, so it cannot
+  make another thrall carry out a call or pass for somebody in one; it can fake a heartbeat. Closing this takes a NATS account of its own for the
+  runtime's state ([ROADMAP.md](./ROADMAP.md)); until then run only code you trust not to sabotage the
+  node, and keep an audit trail that has to survive it elsewhere too.
 - **Some rights make a thrall trusted.** `grants` of either kind, `durable` and `event_log_use =
   "rebuild"` all need JetStream requests that answer with content the thrall can choose, and the server
   does not check where such an answer is sent. A thrall with one of them could have a message delivered

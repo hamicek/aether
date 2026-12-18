@@ -1013,18 +1013,28 @@ reimplement it. Auth splits into three layers with a clear boundary:
   domain crosses the leaf connection.
 - **Thrall vs thrall (`[identity]`)** - the roles above still give all thralls one identity. With
   identities on, the lord mints an nkey for every process it starts and the embedded server asks the
-  lord about every connection, so a key can be added (a runtime child) or withdrawn (its end) without a
+  lord about every connection, so a key can be added (a runtime child) or withdrawn (its end, which also closes its connections) without a
   reload. The permissions are an **allow-list** derived from the manifest entry: send to the listed
   targets under its own name, answer into inboxes, its own heartbeat and event log, read the fencing
   leases. Decisions:
   - *The subject is the proof, not the envelope.* The server checks the subject, so the receiver takes
     the caller from it and drops a message whose envelope names another kind or operation. Otherwise
     the right to one operation would open all of them.
-  - *Replies go only into inboxes.* The server does not check reply subjects, so a receiver that
-    answered anywhere would publish its reply, with its own rights, wherever the caller asked.
-  - *The same gap divides thralls into ordinary and trusted.* JetStream answers a request onto its
-    reply subject. An ordinary thrall gets only answers whose content it does not choose (a PubAck, a
-    lease), and those are not valid messages. `kv`, `spawn`, `durable` and `event_log_use = "rebuild"`
+  - *Replies go only into an inbox of the caller.* The server does not check reply subjects, so a
+    receiver that answered anywhere would publish its reply, with its own rights, wherever the caller
+    asked. The lord, which may publish anywhere, checks the same.
+  - *Every request has an inbox of its own with 128 random bits in its name.* Everyone may publish into
+    every inbox, and nats.go derives the reply subjects of one connection from a generator whose state
+    can be computed from a single one of them: a thrall that was called once could answer later calls
+    in the name of others.
+  - *Names are protected, the runtime's state is not.* JetStream answers a request onto its reply
+    subject, and that may be a subject of its own API. The content does not have to mean anything: the
+    empty answer about a missing key is a valid `STREAM.DELETE`, a PubAck is a valid `STREAM.PURGE`. So
+    any identity that may send one request JetStream answers - reading the lease is enough - can
+    delete or purge any stream, or append an answer to it. Taking the requests away would cost
+    ordinary thralls the event log, confirmed casts and fencing; the account boundary of §14 closes it.
+  - *The same gap divides thralls into ordinary and trusted.* An ordinary thrall gets only answers whose
+    content it does not choose, and those are not valid messages to a thrall. `kv`, `spawn`, `durable` and `event_log_use = "rebuild"`
     each allow a request that returns content of the thrall's own making, so such a thrall can have a
     message delivered under a foreign name. The lord names them in its log. Closing this takes the
     account boundary of §14.

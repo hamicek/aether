@@ -87,7 +87,11 @@ func runIdentityProbe() {
 				if err := json.Unmarshal(p, &c); err != nil {
 					return nil, s, err
 				}
-				return nil, s, ctx.CastConfirmed(c.Target, c.Op, nil, limit)
+				var opts []thrall.SendOption
+				if c.Idem != "" {
+					opts = append(opts, thrall.WithIdempotencyKey(c.Idem))
+				}
+				return nil, s, ctx.CastConfirmed(c.Target, c.Op, nil, limit, opts...)
 			},
 			// raw sends past the SDK and answers what the server had to say about it.
 			"raw": func(p json.RawMessage, s notes, ctx *thrall.Ctx) (any, notes, error) {
@@ -434,6 +438,27 @@ func TestIdentityTrustedThrallCanStillForge(t *testing.T) {
 	})
 }
 
+// The other limit on record: the answer to a request goes where the request says, the JetStream API
+// included, so a thrall without any rights can delete a stream. It takes a NATS account for the state
+// to stop it. If this test ever fails, the guarantee has become stronger and the documentation
+// must follow.
+func TestIdentityOrdinaryThrallCanStillDeleteAStream(t *testing.T) {
+	n := startIdentified(t, "idharm", graph()...)
+	js, err := n.eth.Conn().JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := wire.EventLogStream(n.app, "memory")
+	if _, err := js.StreamInfo(log); err != nil {
+		t.Fatal(err)
+	}
+	n.must("registry", "raw", rawSend{Subject: "$JS.API.DIRECT.GET.KV_aether_lords.$KV.aether_lords.nobody", Reply: "$JS.API.STREAM.DELETE." + log})
+	waitFor(t, 5*time.Second, "the memory's log to be deleted", func() bool {
+		_, err := js.StreamInfo(log)
+		return errors.Is(err, nats.ErrStreamNotFound)
+	})
+}
+
 func TestIdentityDurableCastKeepsItsCaller(t *testing.T) {
 	specs := graph()
 	specs[0].Durable = true
@@ -461,6 +486,47 @@ func TestIdentityIdempotencyKeyIsTheCallersOwn(t *testing.T) {
 	}
 	if got := n.notes("memory"); len(got) != 2 {
 		t.Errorf("the memory carried out %q, want one order of each", got)
+	}
+}
+
+// The mailbox stream itself drops a second message with the same id, before the target sees either.
+func TestIdentityConfirmedCastsWithTheSameKey(t *testing.T) {
+	specs := graph()
+	specs[0].Durable = true
+	n := startIdentified(t, "idconfirmed", specs...)
+	for _, caller := range []string{"runner", "orchestrator", "runner"} {
+		n.must(caller, "cast_confirmed", probeCall{Target: "memory", Op: "note", Idem: "order-42"})
+	}
+	want := []string{"note from runner", "note from orchestrator"}
+	waitFor(t, 10*time.Second, "a cast of each", func() bool { return slices.Equal(n.notes("memory"), want) })
+	time.Sleep(200 * time.Millisecond)
+	if got := n.notes("memory"); !slices.Equal(got, want) {
+		t.Errorf("the memory noted %q, want %q", got, want)
+	}
+}
+
+// The lord may publish anywhere, so a request must not say where its answer goes.
+func TestIdentityLordAnswersOnlyTheSender(t *testing.T) {
+	n := startIdentified(t, "idlordreply", ThrallSpec{Name: "parent", Grants: []string{"spawn"}})
+	heard, err := n.eth.Conn().SubscribeSync("somewhere.>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := n.eth.Conn().SubscribeSync(wire.IdentityInbox("other") + ".>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reply := range []string{"somewhere.else", wire.IdentityInbox("other") + ".x"} {
+		n.must("parent", "raw", rawSend{Subject: wire.LordCtlFrom("parent"), Reply: reply, Data: `{"v":1,"kind":"ctl","op":"stop","payload":{"name":"x"}}`})
+	}
+	// An ordinary request is handled after those two, so their answers would be here by now.
+	if _, err := n.ask("parent", "stop", "x"); err == nil || !strings.Contains(err.Error(), "no child named") {
+		t.Errorf("a proper request: %v", err)
+	}
+	for _, sub := range []*nats.Subscription{heard, inbox} {
+		if m, err := sub.NextMsg(100 * time.Millisecond); err == nil {
+			t.Errorf("the lord answered to %s: %s", m.Subject, m.Data)
+		}
 	}
 }
 
