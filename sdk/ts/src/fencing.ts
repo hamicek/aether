@@ -6,6 +6,7 @@
 // terminates it once the lease elapses, bounding any two-instance overlap to the lock TTL.
 
 import { type NatsConnection } from "nats";
+import { jetstreamOf } from "./connection";
 import { type Logger } from "./log";
 
 // Lease/interval mirror internal/singleton.TTL (3s) and the Go SDK. The interval (a third of
@@ -94,7 +95,7 @@ export async function startFencing(
 ): Promise<{ stop: () => void }> {
   const leaseMs = opts.leaseMs ?? FENCE_LEASE_MS;
   const intervalMs = opts.intervalMs ?? FENCE_INTERVAL_MS;
-  const kv = await nc.jetstream().views.kv(cfg.bucket);
+  const kv = await jetstreamOf(nc).views.kv(cfg.bucket);
 
   let lastConfirmed = Date.now();
   let stopped = false;

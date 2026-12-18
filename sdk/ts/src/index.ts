@@ -7,6 +7,7 @@ export { ErrorType, DEFAULT_MAILBOX_MAX, DEFAULT_MAILBOX_MAX_BYTES, DEFAULT_MAX_
 export type { Envelope, Kind, WireError, HeartbeatMetrics } from "./envelope";
 export { DEFAULT_DEADLINE_SKEW_MS } from "./deadline";
 export { subjects } from "./subjects";
+export { Identity, NotAllowedError, unknownCaller } from "./identity";
 export { newLogger, levelFromEnv } from "./log";
 export type { Logger, LogLevel, Fields } from "./log";
 export { defFSM, startFSM } from "./fsm";

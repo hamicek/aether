@@ -1,4 +1,5 @@
 import { test, expect, afterAll } from "bun:test";
+import { unknownCaller } from "./identity";
 import { connect, type NatsConnection } from "nats";
 import { Mailbox, mailboxLimitsFromEnv, mailboxReceiver, positiveInt, subscribeMailbox, type MailboxLimits, type MailboxMsg, type MailboxRoutes, type Slot } from "./mailbox";
 import { createMachine, type FSMDef } from "./fsm";
@@ -394,6 +395,7 @@ function testCtx(): Ctx {
     log: quiet,
     trace: "",
     msgId: "",
+    caller: unknownCaller,
     singletonEpoch: 0,
     call: (() => Promise.resolve(undefined)) as Ctx["call"],
     cast: () => {},

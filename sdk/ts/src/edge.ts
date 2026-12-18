@@ -55,7 +55,7 @@ export async function startEdge(def: EdgeDef): Promise<void> {
   const name = def.name || env.name;
   if (typeof def.run !== "function") throw new Error(`edge ${name}: run is required`);
 
-  const nc: NatsConnection = await open(env);
+  const nc: NatsConnection = await open(env, name);
   useConnection(nc);
   const log = newLogger({ component: "thrall", app: env.app, name });
   const ctx = newCtx(nc, env.app, name, log);

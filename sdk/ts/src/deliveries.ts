@@ -20,6 +20,7 @@
 // without a count (one warning per episode of failures).
 
 import { StorageType, type JsMsg, type KV, type NatsConnection } from "nats";
+import { jetstreamOf } from "./connection";
 import { DEFAULT_MAX_DELIVER, ENV_MAX_DELIVER } from "./envelope";
 import { positiveInt } from "./mailbox";
 import { subjects } from "./subjects";
@@ -64,7 +65,7 @@ export async function openDeliveryLedger(
 ): Promise<DeliveryLedger> {
   let kv: KV | undefined;
   try {
-    kv = await nc.jetstream().views.kv(subjects.deliveryBucket, {
+    kv = await jetstreamOf(nc).views.kv(subjects.deliveryBucket, {
       storage: StorageType.File,
       history: 1,
       ttl: deliveryLedgerMaxAgeMs,

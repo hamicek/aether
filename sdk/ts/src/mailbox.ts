@@ -23,7 +23,6 @@
 
 import type { Msg, NatsConnection, Subscription } from "nats";
 import {
-  decode,
   encode,
   overloadedReply,
   DEFAULT_MAILBOX_MAX,
@@ -33,6 +32,7 @@ import {
   type Envelope,
   type HeartbeatMetrics,
 } from "./envelope";
+import { ForeignMessageError, mayAnswer, openMessage, ownerOf, parseFrom, type Identity, type Opened } from "./identity";
 import type { Logger } from "./log";
 
 // MailboxLimits bound a mailbox: at most max messages and maxBytes bytes of message data.
@@ -71,6 +71,7 @@ const INT64_MAX = (1n << 63n) - 1n;
 export interface Slot {
   readonly bytes: number;
   readonly admittedAt: number; // performance.now() at admission: the start of its latency sample
+  caller?: Identity; // who sent the message, once it has been read; none for what nobody sent (a timer)
 }
 
 // Episode counts what one episode of a full mailbox turned away, for the line that closes it.
@@ -297,10 +298,23 @@ export type MailboxMsg = Pick<Msg, "subject" | "data" | "reply" | "respond">;
 // token of the subject (call or cast; anything else, such as info, is not mailbox traffic and is
 // ignored), the size is the length of the data. Admission comes first, so a message turned away
 // costs no decoding - except a refused call, whose envelope id the overloaded reply needs.
-export function mailboxReceiver(mailbox: Mailbox, routes: MailboxRoutes, log: Logger): (msg: MailboxMsg) => void {
+//
+// With identities on the verb is followed by the caller and the operation, and a message that does not
+// stand by them, or wants its reply anywhere but in an inbox of its caller, is dropped unanswered.
+export function mailboxReceiver(
+  mailbox: Mailbox,
+  routes: MailboxRoutes,
+  log: Logger,
+  identitiesOn: boolean = false,
+): (msg: MailboxMsg) => void {
+  const verbOf = (subject: string) => (identitiesOn ? parseFrom(subject)?.verb : subject.slice(subject.lastIndexOf(".") + 1));
   return (msg) => {
-    const verb = msg.subject.slice(msg.subject.lastIndexOf(".") + 1);
+    const verb = verbOf(msg.subject);
     if (verb !== "call" && verb !== "cast") return;
+    if (identitiesOn && !mayAnswer(msg)) {
+      log.warn("message dropped: it wants its reply elsewhere than in an inbox of its sender", { subject: msg.subject });
+      return;
+    }
     const isCall = verb === "call" && Boolean(msg.reply);
     const slot = mailbox.admit(msg.data.length);
     if (!slot) {
@@ -309,25 +323,27 @@ export function mailboxReceiver(mailbox: Mailbox, routes: MailboxRoutes, log: Lo
         return;
       }
       mailbox.refuse();
-      const e = decodeOrWarn(msg, log);
-      if (e) msg.respond(encode(overloadedReply(e, mailbox.max, mailbox.maxBytes)));
+      const refused = openOrWarn(identitiesOn, msg, log);
+      if (refused) msg.respond(encode(overloadedReply(refused.e, mailbox.max, mailbox.maxBytes)));
       return;
     }
-    const e = decodeOrWarn(msg, log);
-    if (!e) {
+    const opened = openOrWarn(identitiesOn, msg, log);
+    if (!opened) {
       mailbox.release(slot);
       return;
     }
+    const { e } = opened;
+    slot.caller = opened.caller;
     if (verb === "call") routes.call(e, (data) => msg.respond(data), slot);
     else routes.cast(e, slot);
   };
 }
 
-function decodeOrWarn(msg: MailboxMsg, log: Logger): Envelope | undefined {
+function openOrWarn(identitiesOn: boolean, msg: MailboxMsg, log: Logger): Opened | undefined {
   try {
-    return decode(msg.data);
+    return openMessage(identitiesOn, msg.subject, msg.data);
   } catch (err) {
-    log.warn("ignoring a message that is not an envelope", { subject: msg.subject, bytes: msg.data.length, err: String(err) });
+    log.warn(err instanceof ForeignMessageError ? "message dropped: it is not what its subject says" : "ignoring a message that is not an envelope", { subject: msg.subject, bytes: msg.data.length, err: String(err) });
     return undefined;
   }
 }
@@ -342,7 +358,7 @@ export function subscribeMailbox(
   routes: MailboxRoutes,
   log: Logger,
 ): Subscription {
-  const receive = mailboxReceiver(mailbox, routes, log);
+  const receive = mailboxReceiver(mailbox, routes, log, ownerOf(nc) !== undefined);
   return nc.subscribe(subject, {
     callback: (err, msg) => {
       if (err) {

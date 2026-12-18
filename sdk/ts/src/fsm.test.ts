@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { unknownCaller } from "./identity";
 import { createMachine, startFSM, type FSMDef, type Machine } from "./fsm";
 import { newLogger } from "./log";
 import { start, type Ctx, type ThrallDef } from "./thrall";
@@ -13,6 +14,7 @@ function testCtx(): Ctx {
     log: newLogger({ component: "test" }, { level: "error", format: "json", write: () => {} }),
     trace: "",
     msgId: "",
+    caller: unknownCaller,
     singletonEpoch: 0,
     call: (() => Promise.resolve(undefined)) as Ctx["call"],
     cast: () => {},

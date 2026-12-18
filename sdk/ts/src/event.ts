@@ -12,6 +12,7 @@ import type { NatsConnection, Subscription } from "nats";
 import { decode, encode, type Envelope, type HeartbeatMetrics } from "./envelope";
 import { subjects } from "./subjects";
 import { open, readEnv } from "./connection";
+import { receiveOn, type Identity } from "./identity";
 import { useConnection } from "./client";
 import { messageCtx, newCtx } from "./ctx";
 import { newLogger, type Logger } from "./log";
@@ -69,10 +70,10 @@ export function createEventBus(
   const names = Object.keys(def.handlers);
   const states: Record<string, unknown> = { ...initialStates };
 
-  const dispatch = async (ev: EventMsg, trace?: string): Promise<void> => {
+  const dispatch = async (ev: EventMsg, trace?: string, caller?: Identity): Promise<void> => {
     // One Ctx per event, shared by its handlers. An event is a notification, not a command, so it
     // carries no message id, and it is a cast, so nobody waits for it.
-    const ctx = messageCtx(initCtx, { trace });
+    const ctx = messageCtx(initCtx, { trace, caller });
     log.debug("event", { op: ev.op, handlers: names.length, trace: ctx.trace });
     for (const name of names) {
       try {
@@ -89,7 +90,7 @@ export function createEventBus(
     return mailbox.enqueue(async () => {
       mailbox.started();
       try {
-        await dispatch(ev, trace);
+        await dispatch(ev, trace, slot.caller);
       } finally {
         mailbox.finish(slot);
       }
@@ -120,7 +121,7 @@ export async function startEvent(def: EventManagerDef): Promise<void> {
     }
   }
   const durable = process.env.AETHER_DURABLE === "1";
-  const nc: NatsConnection = await open(env);
+  const nc: NatsConnection = await open(env, name);
   useConnection(nc);
   const log = newLogger({ component: "thrall", app: env.app, name });
   const ctx = newCtx(nc, env.app, name, log);
@@ -156,13 +157,13 @@ export async function startEvent(def: EventManagerDef): Promise<void> {
   const inbound: Subscription[] = [];
   let durableCasts: Promise<void> | undefined;
   if (durable) {
-    inbound.push(subscribeMailbox(nc, subjects.call(env.app, name), mailbox, routes, log));
+    inbound.push(subscribeMailbox(nc, receiveOn.calls(nc, env.app, name), mailbox, routes, log));
     inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // info is out-of-band; not an event yet
     // awaits onCast -> processes before ack; a durable cast already holds its place in the mailbox
     // from the moment the reader took it, so no admission rule applies to it
     durableCasts = readDurableCasts(nc, env.app, name, mailbox, log, (e, slot) => onCast(e, slot));
   } else {
-    inbound.push(subscribeMailbox(nc, subjects.data(env.app, name), mailbox, routes, log));
+    inbound.push(subscribeMailbox(nc, receiveOn.data(nc, env.app, name), mailbox, routes, log));
   }
 
   const ctlSub = nc.subscribe(subjects.ctl(name));
