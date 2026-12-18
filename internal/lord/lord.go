@@ -545,10 +545,21 @@ func (l *Lord) provisionStream(ch *child) error {
 	stream := wire.Stream(l.manifest.App, ch.spec.Name)
 	subject := l.castSubject(ch.spec.Name)
 	if si, err := js.StreamInfo(stream); err == nil {
-		if !slices.Equal(si.Config.Subjects, []string{subject}) {
-			return fmt.Errorf("durable mailbox %q receives on %v, not on %q: the app ran with the other setting of [identity]; drain the mailbox under that setting, then delete its stream", stream, si.Config.Subjects, subject)
+		if slices.Equal(si.Config.Subjects, []string{subject}) {
+			return nil
 		}
-		return nil
+		if !l.isMailboxOfOtherSetting(si, ch.spec.Name) {
+			if l.ether.Identities() == nil {
+				return nil // a stream in place was always taken as it is
+			}
+			return fmt.Errorf("stream %q is not the durable mailbox of %s: it receives on %v, not on %q", stream, ch.spec.Name, si.Config.Subjects, subject)
+		}
+		if n := si.State.Msgs; n > 0 {
+			return fmt.Errorf("durable mailbox %q holds %d casts from a run with the other setting of [identity], which would be lost; start the app under that setting until they are handled", stream, n)
+		}
+		if err := js.DeleteStream(stream); err != nil {
+			return fmt.Errorf("replace the empty durable mailbox %q of the other setting of [identity]: %w", stream, err)
+		}
 	}
 	if _, err := js.AddStream(&nats.StreamConfig{
 		Name:      stream,

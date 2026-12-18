@@ -6,8 +6,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nats-io/nats.go"
 
 	"github.com/hamicek/aether/internal/ether"
 	"github.com/hamicek/aether/internal/wire"
@@ -95,11 +98,13 @@ func TestChildEnvIdentity(t *testing.T) {
 	}
 }
 
-// Turning identities on over an app that ran without them would leave its durable mailboxes
-// listening on the old subject, where no cast arrives any more.
-func TestIdentityRefusesAMailboxOfTheOtherSetting(t *testing.T) {
+// A durable mailbox made under the other setting listens where nobody sends any more. An empty one is
+// replaced; casts that wait in it would be lost, so then the lord does not start. A stream that is
+// not a mailbox of the lord's is left alone, empty or not.
+func TestIdentityMailboxOfTheOtherSetting(t *testing.T) {
 	dir := t.TempDir()
-	start := func(on bool) error {
+	// start provisions the mailbox of thrall "a" and then runs check against the bus.
+	start := func(on bool, check func(js nats.JetStreamContext)) error {
 		opts := []ether.StartOption{ether.WithApp("x")}
 		if on {
 			opts = append(opts, ether.WithIdentities())
@@ -115,16 +120,61 @@ func TestIdentityRefusesAMailboxOfTheOtherSetting(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return l.provisionStreams()
+		err = l.provisionStreams()
+		if check != nil {
+			js, jsErr := eth.Conn().JetStream()
+			if jsErr != nil {
+				t.Fatal(jsErr)
+			}
+			check(js)
+		}
+		return err
 	}
-	if err := start(false); err != nil {
-		t.Fatal(err)
+	receivesOn := func(want string) func(nats.JetStreamContext) {
+		return func(js nats.JetStreamContext) {
+			si, err := js.StreamInfo(wire.Stream("x", "a"))
+			if err != nil || !slices.Equal(si.Config.Subjects, []string{want}) {
+				t.Errorf("the mailbox receives on %v, want %s (%v)", si, want, err)
+			}
+		}
 	}
-	if err := start(false); err != nil {
-		t.Errorf("the same setting again: %v", err)
+	cast := func(subject string) func(nats.JetStreamContext) {
+		return func(js nats.JetStreamContext) {
+			if _, err := js.Publish(subject, []byte("{}")); err != nil {
+				t.Errorf("cast on %s: %v", subject, err)
+			}
+		}
 	}
-	if err := start(true); err == nil || !strings.Contains(err.Error(), "other setting of [identity]") {
-		t.Errorf("identities turned on: %v", err)
+	plain, identified := wire.Cast("x", "a"), wire.CastsFromAnyone("x", "a")
+	for _, step := range []struct {
+		on    bool
+		check func(nats.JetStreamContext)
+	}{{false, receivesOn(plain)}, {true, receivesOn(identified)}, {false, receivesOn(plain)}, {false, cast(plain)}} {
+		if err := start(step.on, step.check); err != nil {
+			t.Fatalf("identities %v over an empty or its own mailbox: %v", step.on, err)
+		}
+	}
+	err := start(true, func(js nats.JetStreamContext) {
+		si, err := js.StreamInfo(wire.Stream("x", "a"))
+		if err != nil || si.State.Msgs != 1 {
+			t.Errorf("the waiting cast is gone: %+v, %v", si, err)
+		}
+		foreign := &nats.StreamConfig{Name: wire.Stream("x", "a"), Subjects: []string{"somebody.elses"}}
+		if err := js.DeleteStream(foreign.Name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := js.AddStream(foreign); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "holds 1 casts") {
+		t.Errorf("identities turned on over a waiting cast: %v", err)
+	}
+	if err := start(true, receivesOn("somebody.elses")); err == nil || !strings.Contains(err.Error(), "is not the durable mailbox") {
+		t.Errorf("over a foreign stream: %v", err)
+	}
+	if err := start(false, receivesOn("somebody.elses")); err != nil {
+		t.Errorf("without identities a stream in place is taken as it is: %v", err)
 	}
 }
 
