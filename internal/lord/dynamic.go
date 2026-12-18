@@ -15,6 +15,12 @@ import (
 // NATS callback goroutine; callbacks on a single subject are serialized, so spawn/stop
 // requests are handled one at a time. Every reply is a wire reply envelope.
 func (l *Lord) handleControl(m *nats.Msg) {
+	// The lord may publish anywhere, so it must not let a thrall choose where its answer goes.
+	if caller := controlCaller(m.Subject); caller != "" && m.Reply != "" && !wire.IsInboxOf(caller, m.Reply) {
+		l.log.Warn("control request dropped: it wants its reply elsewhere than in an inbox of its sender",
+			slog.String("name", caller), slog.String("reply", m.Reply))
+		return
+	}
 	var e wire.Envelope
 	if json.Unmarshal(m.Data, &e) != nil {
 		l.respondErr(m, e, "bad_envelope", "control message is not a valid envelope")

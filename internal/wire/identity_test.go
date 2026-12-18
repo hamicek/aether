@@ -39,12 +39,17 @@ func TestIdentityInbox(t *testing.T) {
 		IdentityInbox("runner") + ".x.y": true,
 		IdentityInbox("runner"):          false,
 		IdentityInbox("runner") + ".":    false,
+		IdentityInbox("runner2") + ".x":  false,
+		IdentityInbox("memory") + ".x":   false,
 		"_INBOX.x":                       false,
 		"aether.app.memory.call.a.b":     false,
 		"":                               false,
 	} {
-		if got := IsIdentityInbox(s); got != want {
-			t.Errorf("IsIdentityInbox(%q) = %v", s, got)
+		if got := IsInboxOf("runner", s); got != want {
+			t.Errorf("IsInboxOf(runner, %q) = %v", s, got)
 		}
+	}
+	if IsInboxOf("", IdentityInbox("")+".x") {
+		t.Error("nobody has an inbox")
 	}
 }

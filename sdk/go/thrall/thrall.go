@@ -926,7 +926,7 @@ func (c *Ctx) lordControl(op string, payload any, timeout time.Duration) (json.R
 	if caller := identity.Of(c.NATS); caller != "" {
 		subject = wire.LordCtlFrom(caller)
 	}
-	msg, err := c.NATS.Request(subject, mustJSON(req), timeout)
+	msg, err := identity.Request(c.NATS, subject, mustJSON(req), timeout)
 	if err != nil {
 		return nil, err
 	}

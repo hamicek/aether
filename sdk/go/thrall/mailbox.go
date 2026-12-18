@@ -241,7 +241,7 @@ func (mb *mailbox) receive(msg *nats.Msg) {
 		return
 	}
 	if mb.identified && !mayAnswer(msg) {
-		mb.logForeign(msg.Subject, "it wants its reply outside an inbox")
+		mb.logForeign(msg.Subject, "it wants its reply elsewhere than in an inbox of its sender")
 		return
 	}
 	// A call without a reply subject has nobody to answer, so if it cannot be held it goes the

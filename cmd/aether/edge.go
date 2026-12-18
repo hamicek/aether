@@ -190,7 +190,7 @@ func edgeHandler(nc *nats.Conn, app string, router *edge.Router, timeout time.Du
 		subject, err := identity.CallSubject(nc, app, route.Thrall, route.Op)
 		var msg *nats.Msg
 		if err == nil {
-			msg, err = nc.Request(subject, data, timeout)
+			msg, err = identity.Request(nc, subject, data, timeout)
 		}
 		if err != nil {
 			status := edge.StatusForError(err)

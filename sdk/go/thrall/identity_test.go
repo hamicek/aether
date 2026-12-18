@@ -393,11 +393,12 @@ func TestVerbOfASubject(t *testing.T) {
 	}
 }
 
-func TestMayAnswerOnlyAnInbox(t *testing.T) {
+func TestMayAnswerOnlyAnInboxOfTheSender(t *testing.T) {
 	for reply, want := range map[string]bool{
-		"": true, wire.IdentityInbox("b") + ".x": true, "_INBOX.x": false, wire.CallFrom("app", "m", "a", "x"): false,
+		"": true, wire.IdentityInbox("b") + ".x": true,
+		wire.IdentityInbox("c") + ".x": false, "_INBOX.x": false, wire.CallFrom("app", "m", "a", "x"): false,
 	} {
-		if got := mayAnswer(&nats.Msg{Reply: reply}); got != want {
+		if got := mayAnswer(&nats.Msg{Subject: wire.CallFrom("app", "me", "b", "get"), Reply: reply}); got != want {
 			t.Errorf("mayAnswer(%q) = %v", reply, got)
 		}
 	}

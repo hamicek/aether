@@ -59,7 +59,9 @@ func doCastConfirmed(nc *nats.Conn, app, trace, target, op string, payload any, 
 
 	pubOpts := []nats.PubOpt{nats.Context(ctx), nats.ExpectStream(stream)}
 	if idem != "" {
-		pubOpts = append(pubOpts, nats.MsgId(idem))
+		// The stream drops a second message with the same id, whoever sent it, so the key has to be the
+		// sender's own here as well.
+		pubOpts = append(pubOpts, nats.MsgId(identityOf(identity.Of(nc)).scope(idem)))
 	}
 	e, err := newCastEnvelope(trace, target, op, payload, idem)
 	if err != nil {

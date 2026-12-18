@@ -66,7 +66,7 @@ func (i Identity) scope(key string) string {
 	if key == "" || !i.Known() {
 		return key
 	}
-	return i.String() + "\x00" + key
+	return i.String() + "/" + key // no name contains a slash
 }
 
 func identityOf(caller string) Identity {
@@ -116,10 +116,16 @@ func (l *letter) open() (wire.Envelope, bool) {
 	return e, true
 }
 
-// mayAnswer reports whether the reply to msg goes to an inbox. The server checks only that this
-// thrall may publish where it answers, so without this a caller could have the answer sent on as a
-// call of this thrall's.
-func mayAnswer(msg *nats.Msg) bool { return msg.Reply == "" || wire.IsIdentityInbox(msg.Reply) }
+// mayAnswer reports whether the reply to msg goes to an inbox of whoever sent it. The server checks only
+// that this thrall may publish where it answers, so without this a caller could have the answer sent on
+// as a call of this thrall's, or to somebody who waits for another answer.
+func mayAnswer(msg *nats.Msg) bool {
+	if msg.Reply == "" {
+		return true
+	}
+	from, ok := wire.ParseFrom(msg.Subject)
+	return ok && wire.IsInboxOf(from.Caller, msg.Reply)
+}
 
 // logForeign records a message an identified thrall drops before any handler sees it.
 func (mb *mailbox) logForeign(subject, why string) {

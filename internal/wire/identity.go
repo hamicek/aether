@@ -74,13 +74,9 @@ func CallerOfInbox(prefix string) string {
 	return caller
 }
 
-// IsIdentityInbox reports whether subject is a concrete inbox of some identity.
-func IsIdentityInbox(subject string) bool {
-	rest, ok := strings.CutPrefix(subject, identityInboxPrefix)
-	if !ok {
-		return false
-	}
-	caller, inbox, ok := strings.Cut(rest, ".")
+// IsInboxOf reports whether subject is a concrete inbox of the identity caller.
+func IsInboxOf(caller, subject string) bool {
+	inbox, ok := strings.CutPrefix(subject, IdentityInbox(caller)+".")
 	return ok && caller != "" && inbox != ""
 }
 

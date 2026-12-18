@@ -143,7 +143,7 @@ func (c *Client) callOnce(target, op string, body json.RawMessage, timeout time.
 	if err != nil {
 		return nil, fmt.Errorf("call %w", err)
 	}
-	msg, err := c.nc.Request(subject, mustJSON(req), timeout)
+	msg, err := identity.Request(c.nc, subject, mustJSON(req), timeout)
 	if err != nil {
 		return nil, err
 	}
