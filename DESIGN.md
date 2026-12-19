@@ -1053,6 +1053,9 @@ reimplement it. Auth splits into three layers with a clear boundary:
     switch, and an SDK that does not know identities is refused rather than let in as unknown.
   - *The mailbox stream follows the setting.* Turning identities on or off changes the subject a durable
     stream captures; the lord replaces an empty one and refuses to start over one that holds casts.
+  - *A prepared stream is refused.* Who may create a stream on the bus could have made the mailbox or the
+    event log of a thrall before the lord did, with a copy of every message sent to themselves. The lord
+    checks what it takes over (§13), with identities or without.
 - **Operator (control of aether)** - the dashboard, `/metrics`, and the control channels. This is
   aether's job (kept small - an auth gate and a permission recipe), not an application concern.
 - **Application users and roles** - login, RBAC, "who may acknowledge this". This is the **domain's**
@@ -1543,6 +1546,39 @@ No-loss claims about restarts are measured **server-side** via the stream backlo
 (`StreamInfo().State.Msgs`), not via an in-process counter - the latter resets on
 restart, and a WorkQueue stream drops messages once they are delivered and acked.
 
+**A stream that is already there.** The lord provisions the mailbox and the event log (§13c) at startup
+and when a child is spawned at runtime, and usually finds them in place from the last run. Their names
+are known in advance, so the stream may also be somebody else's: made by hand, left by another tool, or
+prepared on purpose. Messages would then get lost, or go elsewhere, with nothing in the log. So the lord
+takes over only a stream that treats messages as its own would, and otherwise refuses to start, naming
+the stream and everything that is wrong with it:
+
+| The stream | Why not |
+|---|---|
+| captures another subject, or has another retention policy | casts or events are not stored, or disappear |
+| republishes, mirrors, has sources, transforms subjects | somebody else sees the messages, or puts theirs in |
+| does not acknowledge, is sealed | a write waits in vain, or fails |
+| may acknowledge before the disk has the message (`persist_mode` async) | a confirmed write can be lost |
+| lets a message delete or expire others or itself (`allow_rollup_hdrs`, `allow_msg_ttl`) | one header empties the mailbox or the history |
+| is a counter, sends messages on by a schedule (`allow_msg_counter`, `allow_msg_schedules`) | messages are not stored, or go elsewhere |
+
+An event log has two more rules, on its bounds (§13c). Everything else is the operator's to set: limits on
+the mailbox (§13d), replicas, placement, compression, the storage type, the description. A runtime child
+with such a stream does not start and its parent gets the reason (`spawn_failed`); the rest of the app
+runs on.
+
+The lord never repairs or deletes the stream, because there may be casts or a history in it. The README
+("A stream the lord refuses") has a procedure that corrects it and keeps the messages with their sequence
+numbers, also when the bus is embedded and stops with the app. The one stream the lord replaces is its own
+empty mailbox after `[identity]` was switched (§11b); the new one keeps what the operator has set on it.
+
+The check has its limits. It runs when the lord provisions, so a later change is not noticed. It knows
+the options of today's NATS servers, not of future ones: those of servers newer than the client library it
+reads from the server's raw answer, but it has to know their names. It covers streams only: a consumer
+in place is attached as it is, see above. And it looks at no other stream: whoever may create streams can
+have one that mirrors an event log, or one that has a mailbox as its source and so takes the casts out of
+it. Closing that takes the account boundary of §14.
+
 ---
 
 ## 13c. Event-sourced state (rebuild from the log)
@@ -1589,6 +1625,13 @@ lets the operator say so with `event_log_use`:
   operator has declared rebuild is not in play).
 - unset = **today's behaviour**: a bound still logs the startup warning, nothing fails. Backward
   compatible - no existing manifest changes meaning.
+
+**A bound set on the stream itself** does the same harm and the manifest does not show it. So when the lord
+finds an event log with a `max_bytes` that discards old events, or a `max_msgs_per_subject` that does, it
+refuses to start if the log is declared `"rebuild"`, says nothing if it is `"audit"`, and warns when the
+intent is not declared. A bound that makes the stream
+refuse *new* events passes, because then `Append` fails and the thrall knows. What else the lord requires of a
+stream in place is in §13.
 
 **Command-key: dedup on the event log.** "The fold must be idempotent" covers replay, but it does
 *not* make a **non-idempotent event** safe against duplicate *delivery*. A signed delta ("add
@@ -1936,8 +1979,9 @@ manifest. aether reads some of them and deliberately leaves the rest to the depl
   (which only a confirmed cast learns of; a plain cast is then lost silently). Which loss is
   acceptable, and how much disk a node has, is the deployment's decision, and the account's
   JetStream limit bounds the total in the meantime. The limits can be set on the stream
-  directly (under least-privilege roles with the lord identity, not the operator's); the lord uses an
-  existing stream as it finds it.
+  directly (under least-privilege roles with the lord identity, not the operator's); the lord leaves
+  them as they are. It does check that a stream in place stores and delivers casts the way its own would
+  (§13).
 
 ### What the OS does
 

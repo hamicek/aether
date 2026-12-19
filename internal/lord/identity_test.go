@@ -173,8 +173,8 @@ func TestIdentityMailboxOfTheOtherSetting(t *testing.T) {
 	if err := start(true, receivesOn("somebody.elses")); err == nil || !strings.Contains(err.Error(), "is not the durable mailbox") {
 		t.Errorf("over a foreign stream: %v", err)
 	}
-	if err := start(false, receivesOn("somebody.elses")); err != nil {
-		t.Errorf("without identities a stream in place is taken as it is: %v", err)
+	if err := start(false, receivesOn("somebody.elses")); err == nil || !strings.Contains(err.Error(), "is not the durable mailbox") {
+		t.Errorf("over a foreign stream without identities: %v", err)
 	}
 }
 

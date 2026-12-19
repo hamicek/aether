@@ -427,3 +427,45 @@ func TestMaxDeliverWithoutDurableWarns(t *testing.T) {
 		})
 	}
 }
+
+// TestDynamicSpawnOverForeignStream: a runtime child whose mailbox somebody else has prepared does not
+// start, and its parent learns why. Nothing else suffers, and the child starts once the stream is gone.
+func TestDynamicSpawnOverForeignStream(t *testing.T) {
+	eth := startEmbedded(t)
+	startLord(t, eth, manifest(t, "demo", "one_for_one", spec("static", "permanent", "local")))
+	nc := eth.Conn()
+	waitReady(t, eth, "static")
+	pid := callInt(t, nc, "demo", "static", "pid")
+	js, err := nc.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailbox := wire.Stream("demo", "dyn")
+	if _, err := js.AddStream(&nats.StreamConfig{Name: mailbox, Subjects: []string{wire.Cast("demo", "dyn")},
+		Retention: nats.WorkQueuePolicy, RePublish: &nats.RePublish{Destination: "copy.>"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	dyn := wire.SpawnSpec{Name: "dyn", Cmd: probeCmd(t), Restart: "permanent", Durable: true}
+	for range 2 { // a refused child leaves nothing behind that would change the answer
+		r := spawnDynamic(t, nc, dyn)
+		if r.Status != "error" || r.Error == nil || r.Error.Type != "spawn_failed" ||
+			!strings.Contains(r.Error.Message, mailbox) || !strings.Contains(r.Error.Message, "it republishes messages") {
+			t.Fatalf("spawn over a foreign stream: %s, %+v", r.Status, r.Error)
+		}
+	}
+	if _, ok := tryCallInt(nc, "demo", "dyn", "pid"); ok {
+		t.Error("the refused child runs")
+	}
+	if got := callInt(t, nc, "demo", "static", "pid"); got != pid {
+		t.Errorf("the other thrall was restarted: pid %d, was %d", got, pid)
+	}
+
+	if err := js.DeleteStream(mailbox); err != nil {
+		t.Fatal(err)
+	}
+	if r := spawnDynamic(t, nc, dyn); r.Status != "ok" {
+		t.Fatalf("spawn after the stream was deleted: %+v", r.Error)
+	}
+	waitReady(t, eth, "dyn")
+}
