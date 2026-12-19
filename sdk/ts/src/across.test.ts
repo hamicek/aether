@@ -250,10 +250,11 @@ test.skipIf(!hasServer).each([["first", 1], ["in a batch", 7], ["last of a batch
   }
 });
 
+// It ends within the first batch: the events of that one may be here already, those of the next cannot be.
 test.skipIf(!hasServer)("a replay whose connection ends fails", async () => {
   await store(subjects.eventLog(app, "me"), ...oneTo(1_000).map(String));
   const replay = replayDirectly(links.storage!, log, 0, async (_event, n) => {
-    if (n === 600) await links.storage!.close();
+    if (n === 100) await links.storage!.close();
     return n + 1;
   }, 5_000);
   await expect(replay).rejects.toBeInstanceOf(ReplayIncompleteError);

@@ -275,7 +275,8 @@ class AcrossAccountsTest(unittest.IsolatedAsyncioTestCase):
         await self.store_in(EVENTS, *range(1000))
 
         async def fold(_event, n):
-            if n == 300:
+            # Within the first batch: the events of that one may be here already, those of the next cannot be.
+            if n == 100:
                 await self.links.storage.close()
             return n + 1
 
