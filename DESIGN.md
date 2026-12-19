@@ -1066,11 +1066,14 @@ reimplement it. Auth splits into three layers with a clear boundary:
   - *The lord creates the consumer of a mailbox, and a log is read without one.* A consumer can be told to
     deliver anywhere in the account of its stream, over the lease for instance. The replay asks for events by
     sequence (`DIRECT.GET` in batches). Each answer names the one before it, so a lost event is noticed. It
-    also keeps nothing on the server, however long the thrall takes over an event.
+    also keeps nothing on the server, however long the thrall takes over an event. In Go it is faster than
+    the consumer, in TypeScript and Python slower (250,000 and 125,000 events a second against 840,000 and
+    180,000), because every answer has headers to read.
   - *One cast per request.* To the server an empty message is the end of an answer on its way between
     accounts, and a stored cast may be empty. In a batch it would cut off the casts behind it until their
     AckWait, and each cut would count as a failed delivery. The SDKs keep up to 32 single requests open
-    instead. That costs more than half of the durable throughput (Go: 67,000 a second against 150,000).
+    instead. That costs about half of the durable throughput (casts a second with identities and without:
+    Go 67,000 and 150,000, TypeScript 55,000 and 98,000, Python 32,000 and 72,000).
   - *Casts cross only for a thrall with a mailbox.* The way through the boundary costs more than plain
     delivery; opened for everybody it took a quarter of the throughput of all casts.
   - *What remains.* An answer whose content the thrall does not choose can still be sent to any subject of
