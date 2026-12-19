@@ -129,6 +129,7 @@ func (r Rights) permissions() *natsserver.Permissions {
 func runtimeState(durable bool) []string {
 	buckets := []string{lordlease.Bucket, singleton.Bucket, registry.Bucket, wire.DeliveryBucket}
 	// A template creates streams under its own name on publish, past the denies by stream name below.
+	// The server embedded now has no templates any more; an older one does.
 	deny := []string{"$JS.API.STREAM.TEMPLATE.CREATE.*"}
 	for _, b := range buckets {
 		if b != wire.DeliveryBucket || !durable {

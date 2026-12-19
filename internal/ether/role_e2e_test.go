@@ -647,8 +647,8 @@ func TestOperatorCannotCreateStreams(t *testing.T) {
 
 // TestOperatorCannotDrainDurableMailbox proves an operator cannot take the casts out of a durable
 // thrall's mailbox: binding to the thrall's durable pull consumer works (it only reads the consumer's
-// info), but fetching from it, acknowledging a cast the thrall holds, deleting the consumer and
-// reconfiguring it through the legacy durable create are refused. The mailbox keeps every cast, the
+// info), but fetching from it, acknowledging a cast the thrall holds, deleting, pausing, resetting or
+// unpinning the consumer and reconfiguring it through the legacy durable create are refused. The mailbox keeps every cast, the
 // consumer keeps its configuration, and the thrall goes on fetching and acknowledging.
 func TestOperatorCannotDrainDurableMailbox(t *testing.T) {
 	bus := startRoleBus(t)
@@ -728,6 +728,20 @@ func TestOperatorCannotDrainDurableMailbox(t *testing.T) {
 				return ojs.DeleteConsumer(mailbox, name)
 			})
 		})
+		for op, body := range map[string]string{
+			"PAUSE": `{"pause_until":"2099-01-01T00:00:00Z"}`,
+			"RESET": `{"seq":100}`,
+			"UNPIN": `{"group":"workers"}`,
+		} {
+			t.Run(strings.ToLower(op)+" consumer", func(t *testing.T) {
+				t.Parallel()
+				subject := "$JS.API.CONSUMER." + op + "." + mailbox + "." + name
+				denied.expect(t, "operator consumer "+op, subject, func() error {
+					_, err := operator.Request(subject, []byte(body), 500*time.Millisecond)
+					return err
+				})
+			})
+		}
 		t.Run("legacy durable create", func(t *testing.T) {
 			t.Parallel()
 			lossy := consumerBefore.Config

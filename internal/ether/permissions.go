@@ -25,9 +25,9 @@ import (
 //
 // Known limit: the reply subject of a request. The server checks the subject a client publishes to
 // against its publish permissions. Of the reply subject the message carries it refuses only those
-// under $JS., so no stream is deleted or purged that way, and JetStream
-// publishes every answer (an API response, a PubAck, the stored message a direct get returns) from
-// its internal client onto that reply subject. So an operator, and a thrall, can still have
+// under $JS., so no stream is deleted or purged that way, and JetStream publishes every answer (an
+// API response, a PubAck, the stored message a direct get returns) from its internal client onto
+// that reply subject. So an operator, and a thrall, can still have
 // server-generated content, or a message it stored in a bucket it may write, published onto a subject
 // it is denied: an API response sent into the lord-liveness bucket overwrites the app's lease, and
 // every thrall fenced on it exits; a spawn envelope stored in an application's KV and direct-got with
@@ -66,7 +66,7 @@ func rolePermissions(role Role) *natsserver.Permissions {
 	// this group, as a shared thrall identity cannot be scoped to its own streams.
 	streamAdmin := []string{
 		// Creating a stream at all, which also covers a restore from a snapshot and a template that
-		// creates streams on publish. A stream's RePublish is carried out by the server's internal
+		// creates streams on publish (the embedded server has no templates any more). A stream's RePublish is carried out by the server's internal
 		// client, outside the creator's publish permissions, so a stream of the operator's own could
 		// forward its messages into any runtime KV bucket (a rollup header wipes the bucket) or onto
 		// LordCtl, around every publish deny below. A stream created ahead of the lord under the name
@@ -75,8 +75,8 @@ func rolePermissions(role Role) *natsserver.Permissions {
 		"$JS.API.STREAM.RESTORE.*",
 		"$JS.API.STREAM.TEMPLATE.CREATE.*",
 		// Deleting, purging or reconfiguring a stream, or deleting one of its messages: the way
-		// around the KV write deny (purging a bucket's stream) and the only way to destroy a mailbox
-		// or an event log.
+		// around the KV write deny (purging a bucket's stream) and the way to destroy a mailbox or
+		// an event log.
 		"$JS.API.STREAM.DELETE.*",
 		"$JS.API.STREAM.PURGE.*",
 		"$JS.API.STREAM.UPDATE.*",
@@ -89,14 +89,17 @@ func rolePermissions(role Role) *natsserver.Permissions {
 		// aether CLI never snapshots; a backup runs with the lord identity.
 		"$JS.API.STREAM.SNAPSHOT.*",
 	}
-	// Consumer access: creating, updating, fetching from, acknowledging on or deleting a consumer.
+	// Consumer access: creating, updating, fetching from, acknowledging on, pausing, resetting or
+	// deleting a consumer.
 	//
 	// A durable thrall reads its WorkQueue mailbox through a durable pull consumer named after it, and
 	// a client that binds to that consumer and fetches and acknowledges from it removes the casts
 	// before the thrall ever sees them; one that deletes the consumer leaves the thrall fetching from
 	// nothing, and one that updates it (a durable is updated through its create subject) can lower its
-	// max deliver or ack wait. A client that creates a consumer of its own can occupy a mailbox's work
-	// queue before the thrall's consumer exists.
+	// max deliver or ack wait. Pausing the consumer stops the thrall's casts until a time the client
+	// chooses, and resetting it to a later sequence skips them, after which the server drops them from
+	// the mailbox. A client that creates a consumer of its own can occupy a mailbox's work queue before
+	// the thrall's consumer exists.
 	//
 	// A push consumer is the wider hole: the server delivers its messages through its own internal
 	// client, and the deliver subject travels in the body of the create request, so no publish
@@ -121,6 +124,23 @@ func rolePermissions(role Role) *natsserver.Permissions {
 		"$JS.API.CONSUMER.MSG.NEXT.*.*",
 		"$JS.ACK.>",
 		"$JS.API.CONSUMER.DELETE.*.*",
+		"$JS.API.CONSUMER.PAUSE.*.*",
+		"$JS.API.CONSUMER.RESET.*.*",
+		"$JS.API.CONSUMER.UNPIN.*.*",
+	}
+	// Cluster administration: moving the replicas and leaders of streams and consumers, and running the
+	// cluster itself. A lone embedded server carries none of it out. It is denied so that all the
+	// operator has of the JetStream API is reading, whatever a server of a newer version adds:
+	// TestOperatorOnlyReadsTheJetStreamAPI goes through the API of the embedded one.
+	clusterAdmin := []string{
+		"$JS.API.STREAM.PEER.>",
+		"$JS.API.STREAM.LEADER.>",
+		"$JS.API.STREAM.CANCEL_MOVE.*",
+		"$JS.API.CONSUMER.PEER.>",
+		"$JS.API.CONSUMER.LEADER.>",
+		"$JS.API.META.>",
+		"$JS.API.SERVER.>",
+		"$JS.API.ACCOUNT.>",
 	}
 	// Event log writes: an event appended to a thrall's event log is replayed into its state on the
 	// next init, and in a log bounded by count or size every append evicts the oldest event. Only the
@@ -143,7 +163,7 @@ func rolePermissions(role Role) *natsserver.Permissions {
 	case RoleOperator:
 		// An operator calls/casts and observes. It must not drive supervision (LordCtl, per-thrall
 		// ctl), pose as a thrall (heartbeats), forge events, write any runtime KV or event log,
-		// administer or snapshot streams, or create, use or delete a consumer. The KV ban includes the
+		// administer or snapshot streams, or create, use, pause or delete a consumer. The KV ban includes the
 		// delivery ledger, which a thrall writes and must keep writing: a forged attempt count there
 		// would have a durable thrall give a healthy cast up as poison. As for the thrall, the denies
 		// stop the operator's own publishes, not JetStream answering a request of the operator's onto
@@ -156,6 +176,7 @@ func rolePermissions(role Role) *natsserver.Permissions {
 		}, fencingKVWrites...)
 		deny = append(deny, streamAdmin...)
 		deny = append(deny, consumerAccess...)
+		deny = append(deny, clusterAdmin...)
 		return &natsserver.Permissions{
 			Publish:   &natsserver.SubjectPermission{Allow: []string{">"}, Deny: deny},
 			Subscribe: &natsserver.SubjectPermission{Allow: []string{">"}},
