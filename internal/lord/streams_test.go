@@ -56,11 +56,12 @@ func TestForeignTraits(t *testing.T) {
 		`{"allow_msg_ttl":true}`:             "allow_msg_ttl",
 		`{"allow_msg_counter":true}`:         "allow_msg_counter",
 		`{"allow_msg_schedules":true}`:       "allow_msg_schedules",
+		`{"persist_mode":"async"}`:           "persist_mode",
 		// What an operator may set, and what a server adds by itself.
 		`{"max_msgs":5,"max_bytes":5,"max_age":5,"max_msgs_per_subject":5,"max_msg_size":5,"discard":"new","max_consumers":5}`:            "",
 		`{"num_replicas":3,"placement":{"cluster":"c","tags":["ssd"]},"compression":"s2","storage":"memory"}`:                             "",
 		`{"description":"ours","metadata":{"owner":"ops"},"duplicate_window":5,"allow_direct":true,"deny_delete":true,"deny_purge":true}`: "",
-		`{"allow_atomic":true,"allow_batched":true,"persist_mode":"async","some_future_option":true}`:                                     "",
+		`{"allow_atomic":true,"allow_batched":true,"persist_mode":"default","some_future_option":true}`:                                   "",
 	} {
 		got := ownStream(t, options).foreignTraits("s", nats.WorkQueuePolicy)
 		if (want == "") != (got == "") || !strings.Contains(got, want) || strings.Contains(got, ";") {
@@ -142,6 +143,7 @@ func TestTakeOverStream(t *testing.T) {
 	const app, name = "take", "jobs"
 	log := ThrallSpec{Name: name, EventLog: true}
 	mailbox := ThrallSpec{Name: name, Durable: true}
+	audit := ThrallSpec{Name: name, EventLog: true, EventLogUse: "audit"}
 	rebuilt := ThrallSpec{Name: name, EventLog: true, EventLogUse: "rebuild"}
 	for what, c := range map[string]struct {
 		spec    ThrallSpec
@@ -160,6 +162,7 @@ func TestTakeOverStream(t *testing.T) {
 		"event log without consumers": {spec: log, change: func(c *nats.StreamConfig) { c.Retention = nats.InterestPolicy }, refused: "its retention is"},
 		"event log that republishes":  {spec: log, change: func(c *nats.StreamConfig) { c.RePublish = &nats.RePublish{Destination: "copy.>"} }, refused: "it republishes"},
 		"event log with a size limit": {spec: log, change: func(c *nats.StreamConfig) { c.MaxBytes = 1 << 20 }, warned: "max_bytes=1048576"},
+		"audit log with a size limit": {spec: audit, change: func(c *nats.StreamConfig) { c.MaxBytes = 1 << 20 }},
 		"rebuilt from with a limit":   {spec: rebuilt, change: func(c *nats.StreamConfig) { c.MaxBytes = 1 << 20 }, refused: "deletes old events (max_bytes=1048576)"},
 		"rebuilt from, refuses new":   {spec: rebuilt, change: func(c *nats.StreamConfig) { c.MaxBytes, c.Discard = 1<<20, nats.DiscardNew }},
 		"event log in memory":         {spec: rebuilt, change: func(c *nats.StreamConfig) { c.Storage = nats.MemoryStorage }},
@@ -220,6 +223,59 @@ func TestTakeOverStream(t *testing.T) {
 					t.Errorf("%d messages, want %d", after.State.Msgs, want)
 				}
 			})
+		}
+	}
+}
+
+// Only a stream that is the lord's own mailbox in all but the subject is replaced after [identity] was
+// switched, and the new one keeps what the operator has set on the old one.
+func TestReplaceMailboxOfTheOtherSetting(t *testing.T) {
+	const app, name = "take", "jobs"
+	for _, identities := range []bool{false, true} {
+		opts := []ether.StartOption{ether.WithApp(app)}
+		if identities {
+			opts = append(opts, ether.WithIdentities())
+		}
+		eth, err := ether.Start(context.Background(), ether.Config{Mode: "embedded"}, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(eth.Stop)
+		js, err := eth.Conn().JetStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := New(&Manifest{App: app, Strategy: "one_for_one", Identity: Identity{Enabled: identities},
+			Thralls: []ThrallSpec{{Name: name, Durable: true}}}, eth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := nats.StreamConfig{Name: wire.Stream(app, name), Subjects: []string{l.castSubjectOfOtherSetting(name)},
+			Retention: nats.WorkQueuePolicy, MaxMsgs: 500, Description: "ours"}
+
+		foreign := old
+		foreign.RePublish = &nats.RePublish{Destination: "copy.>"}
+		before, err := js.AddStream(&foreign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.provisionStreams(); err == nil || !strings.Contains(err.Error(), "it republishes") {
+			t.Errorf("identities %v, over an empty foreign stream: %v", identities, err)
+		}
+		if after, err := js.StreamInfo(old.Name); err != nil || !after.Created.Equal(before.Created) {
+			t.Errorf("identities %v: the foreign stream was touched: %+v, %v", identities, after, err)
+		}
+
+		want, err := js.UpdateStream(&old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.provisionStreams(); err != nil {
+			t.Errorf("identities %v, over an empty mailbox of the other setting: %v", identities, err)
+		}
+		want.Config.Subjects = []string{l.castSubject(name)}
+		if got, err := js.StreamInfo(old.Name); err != nil || !reflect.DeepEqual(got.Config, want.Config) {
+			t.Errorf("identities %v: the new mailbox is %+v, want %+v (%v)", identities, got, want, err)
 		}
 	}
 }

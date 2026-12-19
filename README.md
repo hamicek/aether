@@ -843,14 +843,37 @@ The lord creates the mailbox stream without size or age limits on purpose: a lim
 discard stored casts or refuse new ones. Bound the total with the NATS account's JetStream limits
 instead ([DESIGN.md §13d](./DESIGN.md)).
 
-If a stream with the name of the mailbox or of the [event log](#event-sourced-rebuild) is already
-there, the lord takes it over only when it would treat messages the same way as one of its own. A stream
-on another subject, with another retention policy, or one that republishes messages stops the start, and
-the error says what is wrong. Correct the stream or delete it together with its messages; the lord never
-does either. Limits, replicas, placement and compression are yours to set ([DESIGN.md §13](./DESIGN.md)).
+How a slow handler and a cast that keeps crashing the thrall are handled:
+[Overload](#overload-bounded-mailbox).
 
-How a slow handler and a cast that keeps crashing the
-thrall are handled: [Overload](#overload-bounded-mailbox).
+### A stream the lord refuses
+
+If a stream with the name of the mailbox or of the [event log](#event-sourced-rebuild) is already
+there, the lord takes it over only when it treats messages the same way as one of its own. One on another
+subject, with another retention policy, or one that republishes messages would lose them or show them to
+somebody else, so the lord does not start and the error says what is wrong. Replicas, placement,
+compression and the limits of a mailbox are yours to set ([DESIGN.md §13](./DESIGN.md)).
+
+The lord never changes or deletes such a stream. To correct it and keep its messages, back it up, change
+its configuration and restore it. That works for every option, also for those the server does not let you
+change on a stream in place (a work queue, a sealed stream, `allow_msg_ttl`). With the app stopped and the
+[`nats` CLI](https://github.com/nats-io/natscli):
+
+```bash
+nats backup stream aether_myapp_acct_evt ./backup
+nats stream info aether_myapp_acct_evt --json | jq .config > config.json
+# edit config.json: remove or correct what the error named
+nats stream rm aether_myapp_acct_evt
+nats backup restore stream ./backup --config config.json
+```
+
+- On an external NATS do it with the lord identity; the operator role may not.
+- **The embedded server stops with the app**, so run a server of your own over its directory for the
+  time being: `nats-server -js -sd <store_dir> -a 127.0.0.1 -p <free port>`, and pass
+  `--server nats://127.0.0.1:<port>` to `nats`. Use the version aether embeds (2.10), so that the files
+  stay readable to it. With `[nats.leaf]` the streams belong to the account of the site, so that server
+  needs a configuration with the same account.
+- If the messages do not matter, deleting the stream is enough: the lord creates a new one.
 
 ### Confirmed cast
 
@@ -900,7 +923,8 @@ event_log_use = "rebuild"       # or "audit"; declares what the log is for - see
 > `event_log_use`: `"rebuild"` + a bound is a **config error** (`aether up` fails, telling you to
 > drop the bound or switch to `"audit"`); `"audit"` + a bound is fine and silent; leaving it unset
 > keeps the old behaviour - a bound just logs a startup warning. Leave the log unbounded if you
-> rebuild from it. The same holds for a size or per-subject limit set on the stream itself.
+> rebuild from it. The same holds for a limit by size or per subject set on the stream itself, which
+> the manifest cannot express; `max_msgs` and `max_age` on the stream have to match the manifest.
 
 A thrall `Append`s domain events as it handles messages, and `Rebuild`s its state from the log
 in `init` (works for both the GenServer and the FSM behaviour, since both have an `init`):
@@ -1532,7 +1556,7 @@ right to: `ctx.nats.jetstream({ checkAPI: false })`.
 
 Turning identities on or off changes the subject a durable mailbox listens on. The lord replaces an
 empty mailbox on its own. One that still holds casts it keeps and refuses to start, because they would
-be lost: run the app under the old setting until they are handled. A runnable example is [`examples/identity/`](./examples/identity/).
+be lost: run the app under the old setting until they are handled. Limits you set on the mailbox stay. A runnable example is [`examples/identity/`](./examples/identity/).
 
 ## Deliberately deferred
 

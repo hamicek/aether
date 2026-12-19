@@ -21,9 +21,10 @@ type foundStream struct {
 
 	// Options of newer servers that nats.go drops without a word, so the lord reads the server's answer
 	// by itself. The embedded server has none of them.
-	AllowMsgTTL       bool `json:"allow_msg_ttl"`
-	AllowMsgCounter   bool `json:"allow_msg_counter"`
-	AllowMsgSchedules bool `json:"allow_msg_schedules"`
+	AllowMsgTTL       bool   `json:"allow_msg_ttl"`
+	AllowMsgCounter   bool   `json:"allow_msg_counter"`
+	AllowMsgSchedules bool   `json:"allow_msg_schedules"`
+	PersistMode       string `json:"persist_mode"`
 
 	// messages is how many messages the stream holds.
 	messages uint64
@@ -93,6 +94,7 @@ func (s *foundStream) foreignTraits(subject string, retention nats.RetentionPoli
 	trait(s.AllowMsgTTL, "a message may expire before it is handled (allow_msg_ttl)")
 	trait(s.AllowMsgCounter, "it keeps a counter instead of messages (allow_msg_counter)")
 	trait(s.AllowMsgSchedules, "a message may be sent on elsewhere (allow_msg_schedules)")
+	trait(s.PersistMode == "async", "it may acknowledge a message before it is on disk (persist_mode)")
 	return strings.Join(traits, "; ")
 }
 
@@ -111,5 +113,6 @@ func (s *foundStream) purgingLimits() string {
 }
 
 // howToReconcile ends an error about a stream the lord does not take over. The lord itself never changes or
-// deletes it: there may be casts or a history in it.
-const howToReconcile = "the lord leaves it as it is - correct its configuration, or delete it together with its messages, with the lord identity"
+// deletes it: there may be casts or a history in it. How to put it right depends on the option and on where
+// the server runs, which is more than an error can say.
+const howToReconcile = "the lord leaves it as it is - see \"A stream the lord refuses\" in the README for how to correct it without losing its messages"

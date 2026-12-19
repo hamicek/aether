@@ -1558,6 +1558,7 @@ the stream and everything that is wrong with it:
 | captures another subject, or has another retention policy | casts or events are not stored, or disappear |
 | republishes, mirrors, has sources, transforms subjects | somebody else sees the messages, or puts theirs in |
 | does not acknowledge, is sealed | a write waits in vain, or fails |
+| may acknowledge before the disk has the message (`persist_mode` async) | a confirmed write can be lost |
 | lets a message delete or expire others or itself (`allow_rollup_hdrs`, `allow_msg_ttl`) | one header empties the mailbox or the history |
 | is a counter, sends messages on by a schedule (`allow_msg_counter`, `allow_msg_schedules`) | messages are not stored, or go elsewhere |
 
@@ -1566,14 +1567,17 @@ the mailbox (§13d), replicas, placement, compression, the storage type, the des
 with such a stream does not start and its parent gets the reason (`spawn_failed`); the rest of the app
 runs on.
 
-The lord never repairs or deletes the stream, because there may be casts or a history in it. The operator
-either corrects its configuration or deletes it, with the lord identity. The one stream the lord replaces
-is its own empty mailbox after `[identity]` was switched (§11b).
+The lord never repairs or deletes the stream, because there may be casts or a history in it. The README
+("A stream the lord refuses") has a procedure that corrects it and keeps the messages with their sequence
+numbers, also when the bus is embedded and stops with the app. The one stream the lord replaces is its own
+empty mailbox after `[identity]` was switched (§11b); the new one keeps what the operator has set on it.
 
-Three limits of the check. It runs when the lord provisions, so a later change is not noticed. It knows
+The check has its limits. It runs when the lord provisions, so a later change is not noticed. It knows
 the options of today's NATS servers, not of future ones: those of servers newer than the client library it
-reads from the server's raw answer, but it has to know their names. And it covers streams only: a consumer
-in place is attached as it is, see above.
+reads from the server's raw answer, but it has to know their names. It covers streams only: a consumer
+in place is attached as it is, see above. And it looks at no other stream: whoever may create streams can
+have one that mirrors an event log, or one that has a mailbox as its source and so takes the casts out of
+it. Closing that takes the account boundary of §14.
 
 ---
 
@@ -1624,7 +1628,8 @@ lets the operator say so with `event_log_use`:
 
 **A bound set on the stream itself** does the same harm and the manifest does not show it. So when the lord
 finds an event log with a `max_bytes` that discards old events, or a `max_msgs_per_subject` that does, it
-refuses to start if the log is declared `"rebuild"`, and warns otherwise. A bound that makes the stream
+refuses to start if the log is declared `"rebuild"`, says nothing if it is `"audit"`, and warns when the
+intent is not declared. A bound that makes the stream
 refuse *new* events passes, because then `Append` fails and the thrall knows. What else the lord requires of a
 stream in place is in §13.
 

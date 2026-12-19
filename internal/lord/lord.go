@@ -483,11 +483,14 @@ func (l *Lord) takeOverEventLog(spec ThrallSpec, desired *nats.StreamConfig, fou
 	}
 	// The same footgun as a bound in the manifest (see provisionEventLog), only set on the stream itself.
 	if limits := found.purgingLimits(); limits != "" {
-		if spec.EventLogUse == "rebuild" {
+		switch spec.EventLogUse {
+		case "rebuild":
 			return fmt.Errorf("event log stream %q deletes old events (%s), which are the rebuild history of %s; %s", desired.Name, limits, spec.Name, howToReconcile)
+		case "audit": // a bound is fine
+		default:
+			l.log.Warn("event log has a limit set on its stream, not in the manifest; it deletes old events",
+				slog.String("name", spec.Name), slog.String("limit", limits))
 		}
-		l.log.Warn("event log has a limit set on its stream, not in the manifest; it deletes old events",
-			slog.String("name", spec.Name), slog.String("limit", limits))
 	}
 	// Do NOT silently keep the old config: the lord does not update an existing stream, so a manifest
 	// change to a retention bound or the dedup window is otherwise a silent no-op and the lord runs on
@@ -495,7 +498,7 @@ func (l *Lord) takeOverEventLog(spec ThrallSpec, desired *nats.StreamConfig, fou
 	// deliberately - shrinking retention drops the oldest events, which for an event log ARE the rebuild
 	// history, so this is not something to apply blind.
 	if drift := eventLogConfigDrift(spec, desired, found.StreamConfig); drift != "" {
-		return fmt.Errorf("event log stream %q config drift (%s); the lord does not change an existing stream automatically - revert the manifest, or edit the stream deliberately with the lord identity (note: shrinking retention drops the oldest events, which are the rebuild history)", desired.Name, drift)
+		return fmt.Errorf("event log stream %q config drift (%s); the lord does not change an existing stream automatically - revert the manifest, or edit the stream deliberately with the lord identity, as \"A stream the lord refuses\" in the README says (note: shrinking retention drops the oldest events, which are the rebuild history)", desired.Name, drift)
 	}
 	return nil
 }
@@ -565,6 +568,12 @@ func (l *Lord) provisionStream(ch *child) error {
 	l.provisionDeliveryLedger(js)
 	stream := wire.Stream(l.manifest.App, ch.spec.Name)
 	subject := l.castSubject(ch.spec.Name)
+	mailbox := &nats.StreamConfig{
+		Name:      stream,
+		Subjects:  []string{subject},
+		Retention: nats.WorkQueuePolicy,
+		Storage:   nats.FileStorage,
+	}
 	found, err := findStream(l.ether.Conn(), stream)
 	if err != nil {
 		return err
@@ -584,13 +593,11 @@ func (l *Lord) provisionStream(ch *child) error {
 		if err := js.DeleteStream(stream); err != nil {
 			return fmt.Errorf("replace the empty durable mailbox %q of the other setting of [identity]: %w", stream, err)
 		}
+		// What the operator has set on it, such as limits, holds for the new one too.
+		mailbox = &found.StreamConfig
+		mailbox.Subjects = []string{subject}
 	}
-	if _, err := js.AddStream(&nats.StreamConfig{
-		Name:      stream,
-		Subjects:  []string{subject},
-		Retention: nats.WorkQueuePolicy,
-		Storage:   nats.FileStorage,
-	}); err != nil {
+	if _, err := js.AddStream(mailbox); err != nil {
 		return err
 	}
 	l.log.Info("durable mailbox provisioned", slog.String("stream", stream), slog.String("subject", subject))
