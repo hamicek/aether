@@ -16,12 +16,16 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
 
 	"github.com/hamicek/aether/internal/identity"
 )
+
+// defaultAPI is the prefix an account takes the requests of its own JetStream under.
+const defaultAPI = "$JS.API."
 
 // What the server says in the Status header when a request ends without a message.
 const (
@@ -33,13 +37,23 @@ const (
 // its max_pending, 64 MB by default, and what was on the way is then lost until it is delivered again.
 const pullMaxBytes = 8 << 20
 
+// pullSinglyMaxBytes limits the messages asked for at once when each is asked for on its own. How large
+// they are is not known beforehand, so each counts for the largest there can be. Identities exist only on
+// the embedded server, whose max_pending is the default.
+const pullSinglyMaxBytes = 32 << 20
+
 // pullOverhead is room for what the server counts into a message's size besides its headers and data:
 // the subject and the ack subject.
 const pullOverhead = 8 << 10
 
+// pullMoreWait is how long a fetch that has a message already waits for more of them. A consumer at its
+// limit of unacknowledged messages keeps a request to itself until it expires.
+const pullMoreWait = 100 * time.Millisecond
+
 // puller fetches the messages of one pull consumer. It is for one goroutine.
 type puller struct {
 	nc       *nats.Conn
+	across   bool   // the stream is in another account; see fetchSingly
 	next     string // where the consumer takes requests for messages
 	inbox    string // the subject prefix of the answers, with the dot
 	sub      *nats.Subscription
@@ -56,13 +70,13 @@ type pullRequest struct {
 	NoWait   bool          `json:"no_wait,omitempty"`
 }
 
-func newPuller(nc *nats.Conn, stream, consumer string) (*puller, error) {
+func newPuller(nc *nats.Conn, api, stream, consumer string) (*puller, error) {
 	// Any thrall may publish into any inbox, and the name nats.go gives one can be computed from another.
 	secret, err := identity.NewSecret()
 	if err != nil {
 		return nil, err
 	}
-	p := &puller{nc: nc, next: "$JS.API.CONSUMER.MSG.NEXT." + stream + "." + consumer, inbox: nc.NewInbox() + "." + secret + ".",
+	p := &puller{nc: nc, across: api != defaultAPI, next: api + "CONSUMER.MSG.NEXT." + stream + "." + consumer, inbox: nc.NewInbox() + "." + secret + ".",
 		answers: make(chan *nats.Msg, durableBatchSize), closed: make(chan struct{})}
 	if p.sub, err = nc.Subscribe(p.inbox+"*", p.receive); err != nil {
 		return nil, fmt.Errorf("pull from consumer %s of stream %s: %w", consumer, stream, err)
@@ -98,6 +112,9 @@ func (p *puller) fetch(ctx context.Context, batch int) ([]*nats.Msg, error) {
 	// The previous fetch may have given up while its messages were on the way.
 	if msgs := p.arrived(batch); len(msgs) > 0 {
 		return msgs, nil
+	}
+	if p.across {
+		return p.fetchSingly(ctx, batch)
 	}
 	const noWait = true
 	request, expires, err := p.request(ctx, batch, noWait)
@@ -142,6 +159,68 @@ func (p *puller) fetch(ctx context.Context, batch int) ([]*nats.Msg, error) {
 		default:
 			return nil, fmt.Errorf("the server refused to deliver: %s %s", status, m.Header.Get("Description"))
 		}
+	}
+	return msgs, nil
+}
+
+// fetchSingly is fetch from a stream in another account: it asks for each message on its own. To the
+// server an empty message is the end of an answer on its way between accounts, and a stored message may
+// be empty. What comes after it in a batch would be lost until the consumer delivers it again, and each
+// such loss counts as a failed delivery.
+func (p *puller) fetchSingly(ctx context.Context, batch int) ([]*nats.Msg, error) {
+	const noWait = true
+	earlier := p.requests
+	if _, _, err := p.request(ctx, 1, !noWait); err != nil {
+		return nil, err
+	}
+	msgs := make([]*nats.Msg, 0, batch)
+	window := max(1, pullSinglyMaxBytes/int(p.nc.MaxPayload()))
+	more := true // until a request comes back without a message
+	for unanswered := 1; unanswered > 0; {
+		select {
+		case m := <-p.answers:
+			if isStatus(m) {
+				if n, err := strconv.ParseUint(strings.TrimPrefix(m.Subject, p.inbox), 10, 64); err == nil && n <= earlier {
+					continue // the end of a request that an earlier fetch did not wait for
+				}
+				unanswered--
+				more = false
+				if status := m.Header.Get("Status"); len(msgs) == 0 && status != statusNoMessages && status != statusTimeout {
+					return nil, fmt.Errorf("the server refused to deliver: %s %s", status, m.Header.Get("Description"))
+				}
+				continue
+			}
+			unanswered--
+			msgs = append(msgs, m)
+		case <-ctx.Done():
+			if len(msgs) > 0 {
+				return msgs, nil
+			}
+			return nil, gaveUp(ctx.Err())
+		}
+		// Ask for more as the answers come, half a window at a time.
+		if !more || unanswered > window/2 {
+			continue
+		}
+		last, err := msgs[len(msgs)-1].Metadata()
+		if err != nil {
+			more = false
+			continue
+		}
+		// The requests on the way have a claim on what the last message says is pending behind it.
+		waiting := int(min(last.NumPending, uint64(batch)))
+		soon, done := context.WithTimeout(ctx, pullMoreWait)
+		for range min(window, batch-len(msgs), waiting) - unanswered {
+			if _, _, err := p.request(soon, 1, noWait); err != nil {
+				more = false // what has come is worth more than the reason there is no more
+				break
+			}
+			unanswered++
+		}
+		done()
+	}
+	if len(msgs) == 0 {
+		return nil, nats.ErrTimeout
 	}
 	return msgs, nil
 }

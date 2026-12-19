@@ -21,3 +21,7 @@ export const subjects = {
   // redelivered cast (keyed <app>.<name>.<stream sequence>), to give up a poison message.
   deliveryBucket: "aether_deliveries",
 } as const;
+
+// stateAPI is the prefix under which a thrall with an identity reaches the JetStream of the runtime's
+// state, which is then in a NATS account of its own (wire.StateAPI in Go).
+export const stateAPI = "$JS.state.API";

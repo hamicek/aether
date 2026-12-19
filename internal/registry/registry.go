@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/nats-io/nats.go"
+
+	"github.com/hamicek/aether/internal/identity"
 )
 
 // Bucket is the name of the registry KV bucket.
@@ -73,7 +75,7 @@ type Registry struct {
 
 // Open creates/opens the registry KV bucket over the given NATS connection.
 func Open(nc *nats.Conn) (*Registry, error) {
-	js, err := nc.JetStream()
+	js, err := identity.StateJetStream(nc)
 	if err != nil {
 		return nil, err
 	}

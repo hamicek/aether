@@ -41,7 +41,7 @@ func startIdentifiedBus(t *testing.T) *identifiedBus {
 func (b *identifiedBus) run(r ether.Rights, start func() error) {
 	b.t.Helper()
 	r.App, r.Name = "app", "me"
-	seed, err := b.eth.Identities().Issue(r)
+	keys, err := b.eth.Identities().Issue(r)
 	if err != nil {
 		b.t.Fatal(err)
 	}
@@ -52,7 +52,9 @@ func (b *identifiedBus) run(r ether.Rights, start func() error) {
 	b.t.Setenv("AETHER_NATS_URL", b.eth.URL())
 	b.t.Setenv("AETHER_APP", "app")
 	b.t.Setenv("AETHER_NAME", "me")
-	b.t.Setenv(wire.EnvNkey, seed)
+	b.t.Setenv(wire.EnvNkey, keys.Bus)
+	b.t.Setenv(wire.EnvNkeyStorage, keys.Storage)
+	b.t.Setenv(wire.EnvNkeyKV, keys.KV)
 	b.t.Setenv(wire.EnvRights, string(mustMarshal(told)))
 	b.t.Setenv(obs.EnvHeartbeatIntervalMs, "100")
 	if r.Durable {
@@ -99,8 +101,8 @@ func (b *identifiedBus) client(name, seed string, err error) *Client {
 // thrall is a client with the identity of another thrall, which may call anyone.
 func (b *identifiedBus) thrall(name string) *Client {
 	b.t.Helper()
-	seed, err := b.eth.Identities().Issue(ether.Rights{App: "app", Name: name, Calls: []identity.Rule{{Target: identity.Any}}})
-	return b.client(name, seed, err)
+	keys, err := b.eth.Identities().Issue(ether.Rights{App: "app", Name: name, Calls: []identity.Rule{{Target: identity.Any}}})
+	return b.client(name, keys.Bus, err)
 }
 
 func (b *identifiedBus) operator() *Client {
@@ -166,7 +168,7 @@ func TestCallerInEveryKindOfThrall(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			b := startIdentifiedBus(t)
 			if kind.rights.Durable {
-				js, err := b.eth.Conn().JetStream()
+				js, err := b.eth.State().JetStream()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -175,6 +177,12 @@ func TestCallerInEveryKindOfThrall(t *testing.T) {
 					t.Fatal(err)
 				}
 				if _, err := js.AddStream(&nats.StreamConfig{Name: wire.Stream("app", "me"), Subjects: []string{wire.CastsFromAnyone("app", "me")}, Retention: nats.WorkQueuePolicy}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := js.AddConsumer(wire.Stream("app", "me"), &nats.ConsumerConfig{Durable: "me", AckPolicy: nats.AckExplicitPolicy}); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.eth.Identities().OpenMailbox("me"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -299,14 +307,14 @@ func TestIdempotencyKeyBelongsToItsCaller(t *testing.T) {
 // says so instead of running deaf.
 func TestDefinitionNamedOtherwiseThanItsIdentity(t *testing.T) {
 	b := startIdentifiedBus(t)
-	seed, err := b.eth.Identities().Issue(ether.Rights{App: "app", Name: "me"})
+	keys, err := b.eth.Identities().Issue(ether.Rights{App: "app", Name: "me"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("AETHER_NATS_URL", b.eth.URL())
 	t.Setenv("AETHER_APP", "app")
 	t.Setenv("AETHER_NAME", "me")
-	t.Setenv(wire.EnvNkey, seed)
+	t.Setenv(wire.EnvNkey, keys.Bus)
 	t.Setenv(wire.EnvRights, `{"calls":[]}`)
 	done := make(chan error, 1)
 	go func() { done <- Start(Def[int]{Name: "other", Init: func(*Ctx) (int, error) { return 0, nil }}) }()

@@ -11,6 +11,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { NatsConnection, Subscription } from "nats";
+import { linksOf } from "./connection";
 import type { Ctx } from "./thrall";
 
 // sseKeepAliveMs: how often an SSE comment (":\n\n") is sent to keep the connection alive through proxies.
@@ -30,7 +31,7 @@ export class SSEStream {
   private doneResolve!: () => void;
 
   constructor(ctx: Ctx) {
-    this.nc = ctx.nats;
+    this.nc = linksOf(ctx.nats).bus;
     this.done = new Promise<void>((resolve) => {
       this.doneResolve = resolve;
     });

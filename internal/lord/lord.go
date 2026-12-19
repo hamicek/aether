@@ -146,15 +146,15 @@ type Lord struct {
 
 // New creates the root lord from a manifest.
 func New(m *Manifest, eth *ether.Ether) (*Lord, error) {
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		return nil, err
 	}
-	locks, err := singleton.Open(eth.Conn())
+	locks, err := singleton.Open(eth.State())
 	if err != nil {
 		return nil, err
 	}
-	leases, err := lordlease.Open(eth.Conn())
+	leases, err := lordlease.Open(eth.State())
 	if err != nil {
 		return nil, err
 	}
@@ -389,6 +389,9 @@ func (l *Lord) renewLordLease(lease *lordlease.Lease) {
 }
 
 func (l *Lord) provisionStreams() error {
+	if err := l.takeStock(); err != nil {
+		return err
+	}
 	for _, ch := range l.children {
 		if err := l.provisionChildStreams(ch); err != nil {
 			return err
@@ -401,6 +404,9 @@ func (l *Lord) provisionStreams() error {
 // (each opt-in and independent). Used at startup and when a child is spawned at runtime.
 func (l *Lord) provisionChildStreams(ch *child) error {
 	if err := l.provisionStream(ch); err != nil {
+		return err
+	}
+	if err := l.handOverMailbox(ch); err != nil {
 		return err
 	}
 	return l.provisionEventLog(ch)
@@ -425,7 +431,7 @@ func (l *Lord) provisionEventLog(ch *child) error {
 			slog.Int64("max_msgs", ch.spec.EventLogMaxMsgs),
 			slog.Int64("max_age_ms", ch.spec.EventLogMaxAgeMs))
 	}
-	js, err := l.ether.Conn().JetStream()
+	js, err := l.ether.State().JetStream()
 	if err != nil {
 		return err
 	}
@@ -460,7 +466,9 @@ func (l *Lord) provisionEventLog(ch *child) error {
 		cfg.MaxAge = time.Duration(ch.spec.EventLogMaxAgeMs) * time.Millisecond
 	}
 
-	found, err := findStream(l.ether.Conn(), stream)
+	cfg.AllowDirect = l.readsLogDirectly(ch.spec)
+
+	found, err := findStream(l.ether.State(), stream)
 	if err != nil {
 		return err
 	}
@@ -500,7 +508,7 @@ func (l *Lord) takeOverEventLog(spec ThrallSpec, desired *nats.StreamConfig, fou
 	if drift := eventLogConfigDrift(spec, desired, found.StreamConfig); drift != "" {
 		return fmt.Errorf("event log stream %q config drift (%s); the lord does not change an existing stream automatically - revert the manifest, or edit the stream deliberately with the lord identity, as \"A stream the lord refuses\" in the README says (note: shrinking retention drops the oldest events, which are the rebuild history)", desired.Name, drift)
 	}
-	return nil
+	return l.allowDirectRead(desired, found)
 }
 
 // eventLogConfigDrift reports where the desired event-log stream config differs from an existing
@@ -559,7 +567,7 @@ func (l *Lord) provisionStream(ch *child) error {
 		}
 		return nil
 	}
-	js, err := l.ether.Conn().JetStream()
+	js, err := l.ether.State().JetStream()
 	if err != nil {
 		return err
 	}
@@ -574,7 +582,7 @@ func (l *Lord) provisionStream(ch *child) error {
 		Retention: nats.WorkQueuePolicy,
 		Storage:   nats.FileStorage,
 	}
-	found, err := findStream(l.ether.Conn(), stream)
+	found, err := findStream(l.ether.State(), stream)
 	if err != nil {
 		return err
 	}
@@ -631,7 +639,8 @@ func (l *Lord) forgetDeliveries(js nats.JetStreamContext, name string) {
 // the mailbox works without it, and every SDK creates the bucket itself when it finds it missing
 // (with this same configuration) and, when it cannot, runs without one and never gives a cast up.
 // Failing the lord here would take the whole app down over a safety net, for instance when the
-// account's stream limit leaves no room for one more stream. An existing bucket is used as it is.
+// account's stream limit leaves no room for one more stream. An existing bucket is used as it is, except
+// that with identities it takes no rollups (see forbidRollups).
 func (l *Lord) provisionDeliveryLedger(js nats.JetStreamContext) {
 	if l.deliveryLedgerReady.Load() {
 		return
@@ -649,12 +658,31 @@ func (l *Lord) provisionDeliveryLedger(js nats.JetStreamContext) {
 				slog.Duration("max_age", wire.DeliveryBucketMaxAge))
 		}
 	}
+	if err == nil && l.manifest.Identity.Enabled {
+		if err := forbidRollups(js, "KV_"+wire.DeliveryBucket); err != nil {
+			l.log.Error("delivery ledger takes rollups: a durable thrall could erase the counts of the others",
+				slog.String("bucket", wire.DeliveryBucket), slog.String("err", err.Error()))
+			return
+		}
+	}
 	if err != nil {
 		l.log.Warn("delivery ledger unavailable; durable thralls will create it themselves or run without poison detection",
 			slog.String("bucket", wire.DeliveryBucket), slog.String("err", err.Error()))
 		return
 	}
 	l.deliveryLedgerReady.Store(true)
+}
+
+// forbidRollups makes a stream refuse a message with the Nats-Rollup header. Every KV bucket takes one, and
+// it purges the whole stream: a thrall that may write only a key of its own would erase everybody's with it.
+func forbidRollups(js nats.JetStreamContext, stream string) error {
+	si, err := js.StreamInfo(stream)
+	if err != nil || !si.Config.AllowRollup {
+		return err
+	}
+	si.Config.AllowRollup = false
+	_, err = js.UpdateStream(&si.Config)
+	return err
 }
 
 // errStopping refuses to start a process because the lord is on its way down.

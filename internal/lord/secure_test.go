@@ -194,7 +194,7 @@ func TestDynamicChildJoinsSecuredBus(t *testing.T) {
 // readyWithin polls the registry and reports whether name becomes ready within d.
 func readyWithin(t *testing.T, eth *ether.Ether, name string, d time.Duration) bool {
 	t.Helper()
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		t.Fatalf("registry.Open: %v", err)
 	}

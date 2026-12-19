@@ -158,3 +158,14 @@ export function encode(e: Envelope): Uint8Array {
 export function decode(data: Uint8Array): Envelope {
   return JSON.parse(decoder.decode(data)) as Envelope;
 }
+
+// stopOrder returns the order to end that a message on the thrall's control subject carries. Anybody can have
+// an answer of the NATS server delivered there, so what is not an envelope is no order.
+export function stopOrder(data: Uint8Array): "drain" | "shutdown" | undefined {
+  try {
+    const op = (decode(data) as Envelope | null)?.op;
+    return op === "drain" || op === "shutdown" ? op : undefined;
+  } catch {
+    return undefined;
+  }
+}

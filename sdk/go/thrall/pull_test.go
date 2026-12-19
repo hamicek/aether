@@ -47,7 +47,7 @@ func pullEnv(t *testing.T) (*puller, nats.JetStreamContext) {
 
 func openPuller(t *testing.T, nc *nats.Conn, stream, consumer string) *puller {
 	t.Helper()
-	p, err := newPuller(nc, stream, consumer)
+	p, err := newPuller(nc, defaultAPI, stream, consumer)
 	if err != nil {
 		t.Fatalf("newPuller: %v", err)
 	}

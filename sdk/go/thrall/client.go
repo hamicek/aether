@@ -94,9 +94,10 @@ type Client struct {
 
 // NewClient builds a client that addresses thralls in app by default. opts become the defaults of
 // every send (e.g. WithTrace for a client that lives for one request); InApp per send, or a second
-// client, reaches another app.
+// client, reaches another app. nc may be the Ctx.NATS of a thrall, whose calls go over another connection when
+// it has the kv grant.
 func NewClient(nc *nats.Conn, app string, opts ...SendOption) *Client {
-	return &Client{nc: nc, app: app, defaults: sendOpts{}.with(opts)}
+	return &Client{nc: busOf(nc), app: app, defaults: sendOpts{}.with(opts)}
 }
 
 // With returns a copy of the client with further default options, leaving the receiver untouched.
@@ -280,7 +281,7 @@ func CastConfirmed(target, op string, payload any, timeout time.Duration, opts .
 // client is the Ctx's view of the ether: its connection and app, carrying the trace and the deadline
 // of the message the Ctx belongs to (neither, on the Ctx from Init).
 func (c *Ctx) client() *Client {
-	return &Client{nc: c.NATS, app: c.App, defaults: sendOpts{trace: c.Trace, notAfter: c.deadline}}
+	return &Client{nc: c.conns().bus, app: c.App, defaults: sendOpts{trace: c.Trace, notAfter: c.deadline}}
 }
 
 // Call is the trace-propagating request/reply: through a handler's Ctx the downstream message carries

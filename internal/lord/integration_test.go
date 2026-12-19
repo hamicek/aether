@@ -270,7 +270,7 @@ func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool)
 
 func waitReady(t *testing.T, eth *ether.Ether, name string) {
 	t.Helper()
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		t.Fatalf("registry.Open: %v", err)
 	}

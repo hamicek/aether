@@ -79,16 +79,13 @@ func StartEvent(def EventManager) error {
 	durable := os.Getenv("AETHER_DURABLE") == "1"
 
 	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
-	opts, err := connectOptions(name, log)
+	links, err := connect(url, name, log)
 	if err != nil {
 		return err
 	}
-	nc, err := nats.Connect(url, opts...)
-	if err != nil {
-		return err
-	}
+	nc := links.bus
 	processClient.Store(NewClient(nc, app))
-	ctx := &Ctx{NATS: nc, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
+	ctx := &Ctx{NATS: links.app, links: links, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
 
 	// Each handler gets its own initial state, held parallel to def.Handlers.
 	states := make([]any, len(def.Handlers))
@@ -109,7 +106,7 @@ func StartEvent(def EventManager) error {
 	stop := make(chan struct{})
 	stopped := false
 
-	finishMailbox, err := listen(nc, app, name, durable, mb, m.deliver, m.onCast, log, stop)
+	finishMailbox, err := listen(links, app, name, durable, mb, m.deliver, m.onCast, log, stop)
 	if err != nil {
 		return err
 	}
@@ -145,7 +142,7 @@ func StartEvent(def EventManager) error {
 	if def.Terminate != nil {
 		def.Terminate("drain")
 	}
-	return closeConn(nc)
+	return links.close()
 }
 
 // eventRunner holds the serialized handler states and the dispatch. All handler state mutation

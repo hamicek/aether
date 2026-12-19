@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+
+	"github.com/hamicek/aether/internal/identity"
 )
 
 const (
@@ -48,7 +50,7 @@ type record struct {
 
 // Open opens/creates the bucket of locks (with TTL).
 func Open(nc *nats.Conn) (*Manager, error) {
-	js, err := nc.JetStream()
+	js, err := identity.StateJetStream(nc)
 	if err != nil {
 		return nil, err
 	}

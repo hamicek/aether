@@ -74,6 +74,8 @@ type Ctx struct {
 	deadline time.Time
 	// caller is who sent the message being handled; see Caller.
 	caller Identity
+	// links are the thrall's connections; see conns.
+	links links
 }
 
 // forMessage returns the Ctx for the handler of one message: a copy of c carrying the message's
@@ -138,43 +140,6 @@ func opNames[V any](handlers map[string]V) []string {
 	return ops
 }
 
-// connectOptions builds the NATS connect options for a thrall: its name plus, when
-// the lord injected them, the TLS CA and nkey seed for a secured bus. Absent env =
-// no option, so a thrall on an unsecured bus connects exactly as before.
-//
-// The client library reports a subscription that fell behind its pending limit (and
-// started dropping messages) once per episode; it is logged here. How many messages it
-// dropped is in the heartbeat's nats_dropped_total. Other asynchronous errors are left
-// unreported, as they always were.
-func connectOptions(name string, log *slog.Logger) ([]nats.Option, error) {
-	opts := []nats.Option{nats.Name(name), nats.ErrorHandler(func(_ *nats.Conn, sub *nats.Subscription, err error) {
-		if errors.Is(err, nats.ErrSlowConsumer) && sub != nil {
-			log.Warn("nats client dropping messages: the subscription is past its pending limit", slog.String("subject", sub.Subject))
-		}
-	})}
-	if ca := os.Getenv("AETHER_NATS_CA"); ca != "" {
-		opts = append(opts, nats.RootCAs(ca))
-	}
-	own, err := identity.FromEnv()
-	if err != nil {
-		return nil, err
-	}
-	if own != nil {
-		if injected := os.Getenv("AETHER_NAME"); name != injected {
-			return nil, fmt.Errorf("the thrall calls itself %q but the lord gave it the identity of %q", name, injected)
-		}
-		return append(opts, own...), nil
-	}
-	if seed := os.Getenv("AETHER_NATS_NKEY_SEED"); seed != "" {
-		opt, err := nats.NkeyOptionFromSeed(seed)
-		if err != nil {
-			return nil, fmt.Errorf("nkey seed %q: %w", seed, err)
-		}
-		opts = append(opts, opt)
-	}
-	return opts, nil
-}
-
 // Start connects the thrall to the ether and runs its lifecycle. It blocks until a
 // controlled shutdown (ctl:drain), then calls Terminate and disconnects.
 func Start[S any](def Def[S]) error {
@@ -220,16 +185,13 @@ func run[S any](def Def[S], how dispatch) error {
 	durable := os.Getenv("AETHER_DURABLE") == "1"
 
 	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
-	opts, err := connectOptions(name, log)
+	links, err := connect(url, name, log)
 	if err != nil {
 		return err
 	}
-	nc, err := nats.Connect(url, opts...)
-	if err != nil {
-		return err
-	}
+	nc := links.bus
 	processClient.Store(NewClient(nc, app))
-	ctx := &Ctx{NATS: nc, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
+	ctx := &Ctx{NATS: links.app, links: links, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
 
 	state, err := def.Init(ctx)
 	if err != nil {
@@ -511,7 +473,7 @@ func run[S any](def Def[S], how dispatch) error {
 	stop := make(chan struct{})
 	stopped := false
 
-	finishMailbox, err := listen(nc, app, name, durable, mb, deliver, processCast, log, stop)
+	finishMailbox, err := listen(links, app, name, durable, mb, deliver, processCast, log, stop)
 	if err != nil {
 		return err
 	}
@@ -551,20 +513,11 @@ func run[S any](def Def[S], how dispatch) error {
 	if def.Terminate != nil {
 		def.Terminate("drain", final)
 	}
-	return closeConn(nc)
+	return links.close()
 }
 
 // drainFlushTimeout bounds how long a stopping thrall waits for its last replies to reach the bus.
 const drainFlushTimeout = 2 * time.Second
-
-// closeConn ends the thrall's connection after a drain. nats.Conn.Drain only starts the drain and
-// returns, and the process exits right after Start does, so the replies of the handlers that were
-// just waited for are flushed first: otherwise the last answer of a drained thrall can be lost
-// with the process.
-func closeConn(nc *nats.Conn) error {
-	_ = nc.FlushTimeout(drainFlushTimeout)
-	return nc.Drain()
-}
 
 // replier builds the function that answers the call carried by msg. A reply larger than one bus
 // message cannot be sent at all; dropping it would leave the caller waiting out its timeout with
@@ -640,8 +593,8 @@ const verbPollInterval = 500 * time.Millisecond
 const (
 	durableBatchSize     = 128
 	durableFetchMaxWait  = 500 * time.Millisecond // one fetch; a stop cancels it sooner
-	durableAckWait       = 30 * time.Second
-	durableMaxAckPending = 512
+	durableAckWait       = wire.MailboxAckWait
+	durableMaxAckPending = wire.MailboxMaxAckPending
 	durableRetryPause    = time.Second // after a refused fetch, so that a lasting refusal does not spin
 )
 
@@ -659,31 +612,8 @@ const (
 // backlog of large casts leaves the calls their room under the byte limit. Only the first batch,
 // whose sizes are not known yet, and a batch of casts larger than the one before it can take the
 // mailbox past its byte limit.
-func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop <-chan struct{}, mb *mailbox, processCast func(*letter, func())) {
-	js, err := nc.JetStream()
-	if err != nil {
-		log.Error("jetstream unavailable", slog.Any("err", err))
-		return
-	}
-	subject := castSubject(nc, app, name)
-	sub, err := js.PullSubscribe(subject, name,
-		nats.BindStream(wire.Stream(app, name)), nats.DeliverAll(),
-		nats.AckWait(durableAckWait), nats.MaxAckPending(durableMaxAckPending))
-	if err != nil {
-		// A durable consumer created by an earlier SDK version already exists with a different
-		// ack config, and nats.go refuses to reconcile it (it errors instead of updating). Attach
-		// to it as-is: draining continues (the batched fetch still applies; only the consumer's
-		// stored ack bounds keep their old values, which recreating the consumer would refresh).
-		// This mirrors the TS SDK's attach-if-exists behavior; a fresh deployment never hits it.
-		sub, err = js.PullSubscribe(subject, name,
-			nats.BindStream(wire.Stream(app, name)), nats.DeliverAll())
-		if err != nil {
-			log.Error("durable consumer setup failed", slog.Any("err", err))
-			return
-		}
-	}
-
-	casts, err := newPuller(nc, wire.Stream(app, name), name)
+func consumeDurableCast(links links, app, name string, log *slog.Logger, stop <-chan struct{}, mb *mailbox, processCast func(*letter, func())) {
+	js, casts, ackWait, err := openOwnMailbox(links, app, name, log)
 	if err != nil {
 		log.Error("durable consumer setup failed", slog.Any("err", err))
 		return
@@ -691,7 +621,7 @@ func consumeDurableCast(nc *nats.Conn, app, name string, log *slog.Logger, stop 
 	defer casts.close()
 
 	batch := durableBatch{ledger: openDeliveryLedger(js, app, name, maxDeliverFromEnv(), mb.stats, log)}
-	stopReporting := batch.reportProgress(consumerAckWait(sub, log)/3, log)
+	stopReporting := batch.reportProgress(ackWait/3, log)
 	defer stopReporting()
 
 	// A fetch in progress is abandoned the moment stop arrives, so an idle durable thrall drains
@@ -755,12 +685,59 @@ func largestCast(msgs []*nats.Msg) int64 {
 	return largest
 }
 
+// openOwnMailbox opens the durable mailbox of the thrall name for reading. It returns the JetStream the
+// mailbox is in and how long its consumer waits for an acknowledgement.
+func openOwnMailbox(links links, app, name string, log *slog.Logger) (nats.JetStreamContext, *puller, time.Duration, error) {
+	stream := wire.Stream(app, name)
+	if identity.Of(links.bus) != "" {
+		// The lord has created the consumer, a thrall with an identity may not.
+		if links.storage == nil {
+			return nil, nil, 0, errNoStorage
+		}
+		js, err := links.storage.JetStream(nats.APIPrefix(wire.StateAPI))
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		casts, err := newPuller(links.storage, wire.StateAPI, stream, name)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		consumer, err := js.ConsumerInfo(stream, name)
+		return js, casts, consumerAckWait(consumer, err, log), nil
+	}
+
+	nc := links.bus
+	js, err := nc.JetStream()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	subject := castSubject(nc, app, name)
+	sub, err := js.PullSubscribe(subject, name, nats.BindStream(stream), nats.DeliverAll(),
+		nats.AckWait(durableAckWait), nats.MaxAckPending(durableMaxAckPending))
+	if err != nil {
+		// A durable consumer created by an earlier SDK version already exists with a different
+		// ack config, and nats.go refuses to reconcile it (it errors instead of updating). Attach
+		// to it as-is: draining continues (the batched fetch still applies; only the consumer's
+		// stored ack bounds keep their old values, which recreating the consumer would refresh).
+		// This mirrors the TS SDK's attach-if-exists behavior; a fresh deployment never hits it.
+		sub, err = js.PullSubscribe(subject, name, nats.BindStream(stream), nats.DeliverAll())
+		if err != nil {
+			return nil, nil, 0, err
+		}
+	}
+	casts, err := newPuller(nc, defaultAPI, stream, name)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	consumer, err := sub.ConsumerInfo()
+	return js, casts, consumerAckWait(consumer, err, log), nil
+}
+
 // consumerAckWait reads how long the server waits for a fetched cast to be acknowledged before it
 // redelivers it. That is the consumer's own setting, which differs from durableAckWait when the
 // consumer was created by an earlier SDK version or by hand; when it cannot be read, the default
-// is assumed.
-func consumerAckWait(sub *nats.Subscription, log *slog.Logger) time.Duration {
-	ci, err := sub.ConsumerInfo()
+// is assumed. ci and err are the answer to the question for the consumer.
+func consumerAckWait(ci *nats.ConsumerInfo, err error, log *slog.Logger) time.Duration {
 	if err != nil {
 		log.Warn("durable consumer info unavailable, assuming the default ack wait",
 			slog.Duration("ack_wait", durableAckWait), slog.Any("err", err))
@@ -934,15 +911,15 @@ func (c *Ctx) StopChild(name string, timeout time.Duration) error {
 // lordControl sends a spawn/stop request on the lord's control channel and returns the
 // reply payload, or an error carrying the lord's refusal.
 func (c *Ctx) lordControl(op string, payload any, timeout time.Duration) (json.RawMessage, error) {
-	if err := identity.MaySpawn(c.NATS); err != nil {
+	if err := identity.MaySpawn(c.conns().bus); err != nil {
 		return nil, err
 	}
 	req := wire.Envelope{V: 1, ID: nats.NewInbox(), Kind: wire.KindCtl, Op: op, Payload: mustMarshal(payload), TS: time.Now().UnixMilli()}
 	subject := wire.LordCtl()
-	if caller := identity.Of(c.NATS); caller != "" {
+	if caller := identity.Of(c.conns().bus); caller != "" {
 		subject = wire.LordCtlFrom(caller)
 	}
-	msg, err := identity.Request(c.NATS, subject, mustJSON(req), timeout)
+	msg, err := identity.Request(c.conns().bus, subject, mustJSON(req), timeout)
 	if err != nil {
 		return nil, err
 	}

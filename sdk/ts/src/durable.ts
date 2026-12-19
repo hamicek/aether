@@ -7,7 +7,7 @@
 // the casts behind it outlive their AckWait and be delivered a second time.
 
 import { AckPolicy, DeliverPolicy, millis, nanos, type Consumer, type NatsConnection } from "nats";
-import { jetstreamManagerOf, jetstreamOf } from "./connection";
+import { jetstreamManagerOf, jetstreamOf, NoStorageError } from "./connection";
 import type { Envelope } from "./envelope";
 import { ForeignMessageError, openMessage, ownerOf, parseFrom, receiveOn, type Opened } from "./identity";
 import { subjects } from "./subjects";
@@ -205,23 +205,28 @@ export async function consumeDurableCast(
 // reach is logged, as the Go SDK logs it and returns: the thrall carries on with its calls but reads
 // no durable casts until it is restarted. The returned promise never rejects, so a drain that awaits
 // it still reaches its exit, and no unhandled rejection ends the process in the meantime.
+//
+// nc is the connection the thrall reads its own streams over, undefined when the lord gave it no key to one.
 export function readDurableCasts(
-  nc: NatsConnection,
+  nc: NatsConnection | undefined,
   app: string,
   name: string,
   mailbox: Mailbox,
   log: Logger,
   onCast: DurableCastHandler,
 ): Promise<void> {
-  return consumeDurableCast(nc, app, name, mailbox, log, onCast).catch((err) => {
+  const reading = nc ? consumeDurableCast(nc, app, name, mailbox, log, onCast) : Promise.reject(new NoStorageError());
+  return reading.catch((err) => {
     log.error("the durable consumer cannot be reached; no durable casts are read until a restart", { err: String(err) });
   });
 }
 
 // attachConsumer creates the thrall's durable consumer, or attaches to the one that already exists
-// (it survived the thrall's crash) with its config as it is.
+// (it survived the thrall's crash) with its config as it is. With an identity the lord has created it and
+// the thrall may not: a consumer can be told to deliver anywhere in the account of its stream.
 async function attachConsumer(nc: NatsConnection, app: string, name: string): Promise<Consumer> {
   const stream = subjects.stream(app, name);
+  if (ownerOf(nc)) return jetstreamOf(nc).consumers.get(stream, name);
   const jsm = await jetstreamManagerOf(nc);
   try {
     await jsm.consumers.add(stream, {

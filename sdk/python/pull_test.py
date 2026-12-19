@@ -107,7 +107,7 @@ class PullTest(unittest.IsolatedAsyncioTestCase):
             await fetching
         await self._store("late")
         async with asyncio.timeout(5):
-            while not self.puller._arrived:
+            while not self.puller._inbox.arrived:
                 await asyncio.sleep(0.001)
         got, took = await self._fetch(10, 10)
         self.assertEqual(got, ["late"])
@@ -136,13 +136,13 @@ class PullTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_inbox_cannot_be_guessed(self):
         other = aether._Puller(self.nc, "S", "c")
-        secrets = [re.search(r"\.([0-9a-f]{32})\.$", p._inbox) for p in (self.puller, other)]
+        secrets = [re.search(r"\.([0-9a-f]{32})\.$", p._inbox.prefix) for p in (self.puller, other)]
         self.assertTrue(all(secrets))
         self.assertNotEqual(secrets[0][1], secrets[1][1])
 
     async def test_has_no_limit_but_the_requests(self):
         # A limit of the subscription's own would make it drop messages that were asked for.
-        sub = self.puller._sub
+        sub = self.puller._inbox._sub
         self.assertEqual((sub._pending_msgs_limit, sub._pending_bytes_limit), (-1, -1))
 
     async def test_reports_a_deleted_consumer(self):

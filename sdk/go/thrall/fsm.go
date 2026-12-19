@@ -136,16 +136,13 @@ func StartFSM[D any](def FSM[D]) error {
 	durable := os.Getenv("AETHER_DURABLE") == "1"
 
 	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
-	opts, err := connectOptions(name, log)
+	links, err := connect(url, name, log)
 	if err != nil {
 		return err
 	}
-	nc, err := nats.Connect(url, opts...)
-	if err != nil {
-		return err
-	}
+	nc := links.bus
 	processClient.Store(NewClient(nc, app))
-	ctx := &Ctx{NATS: nc, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
+	ctx := &Ctx{NATS: links.app, links: links, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
 
 	data, err := def.Init(ctx)
 	if err != nil {
@@ -162,7 +159,7 @@ func StartFSM[D any](def FSM[D]) error {
 	stop := make(chan struct{})
 	stopped := false
 
-	finishMailbox, err := listen(nc, app, name, durable, m.mb, m.deliver, m.onCast, log, stop)
+	finishMailbox, err := listen(links, app, name, durable, m.mb, m.deliver, m.onCast, log, stop)
 	if err != nil {
 		return err
 	}
@@ -203,7 +200,7 @@ func StartFSM[D any](def FSM[D]) error {
 		cur, d := m.snapshot()
 		def.Terminate("drain", cur, d)
 	}
-	return closeConn(nc)
+	return links.close()
 }
 
 // fsmRunner holds the serialized machine state and dispatch. All state mutation happens under
@@ -295,7 +292,7 @@ func (m *fsmRunner[D]) guarded(ev Event, trace string, respond func(wire.Envelop
 	if respond != nil {
 		respond(errReply(req, wire.ErrEscalated, p.reason()))
 	}
-	_ = m.base.NATS.Flush() // let the reply leave before the process does
+	_ = m.base.conns().bus.Flush() // let the reply leave before the process does
 	exitProcess(exitPanic)
 }
 

@@ -52,7 +52,7 @@ func (c *Ctx) Append(event any, opts ...AppendOpt) error {
 	for _, opt := range opts {
 		opt(&o)
 	}
-	js, err := c.NATS.JetStream()
+	js, err := identity.StateJetStream(c.conns().bus)
 	if err != nil {
 		return err
 	}
@@ -122,8 +122,12 @@ func Rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, stat
 // replay need not sit out the production wait.
 func rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, state S) (S, error), fetchWait time.Duration) (S, error) {
 	state := initial
-	if err := identity.MayReplay(ctx.NATS); err != nil {
+	bus := ctx.conns().bus
+	if err := identity.MayReplay(bus); err != nil {
 		return state, err
+	}
+	if identity.Of(bus) != "" {
+		return rebuildDirectly(ctx, initial, fold, fetchWait)
 	}
 	js, err := ctx.NATS.JetStream()
 	if err != nil {
@@ -156,7 +160,7 @@ func rebuild[S any](ctx *Ctx, initial S, fold func(payload json.RawMessage, stat
 		return state, nil
 	}
 
-	events, err := newPuller(ctx.NATS, stream, ci.Name)
+	events, err := newPuller(ctx.NATS, defaultAPI, stream, ci.Name)
 	if err != nil {
 		return state, fmt.Errorf("replay consumer: %w", err)
 	}

@@ -26,15 +26,26 @@ type ownIdentity struct {
 	calls  []Rule // rights.Calls, parsed
 }
 
-// FromEnv returns the connect options of the identity the lord gave this process, nil when it gave
-// none. It takes the key out of the environment, so programs the thrall starts do not inherit it.
-func FromEnv() ([]nats.Option, error) {
-	seed := os.Getenv(wire.EnvNkey)
-	if seed == "" {
-		return nil, nil
+// Credentials are the connect options of the identity the lord gave this process, one set for each NATS
+// account it may connect to.
+type Credentials struct {
+	Bus     []nats.Option // the calls
+	Storage []nats.Option // its own mailbox and event log, to read from; nil = it reads neither
+	KV      []nats.Option // the JetStream of the app; nil without the kv grant
+}
+
+// FromEnv returns the credentials the lord gave this process, nil when it gave none. It takes the keys
+// out of the environment, so programs the thrall starts do not inherit them.
+func FromEnv() (*Credentials, error) {
+	var seeds [3]string
+	for i, env := range []string{wire.EnvNkey, wire.EnvNkeyStorage, wire.EnvNkeyKV} {
+		seeds[i] = os.Getenv(env)
+		if err := os.Unsetenv(env); err != nil {
+			return nil, fmt.Errorf("identity: %w", err)
+		}
 	}
-	if err := os.Unsetenv(wire.EnvNkey); err != nil {
-		return nil, fmt.Errorf("identity: %w", err)
+	if seeds[0] == "" {
+		return nil, nil
 	}
 	var rights wire.Rights
 	if err := json.Unmarshal([]byte(os.Getenv(wire.EnvRights)), &rights); err != nil {
@@ -45,12 +56,36 @@ func FromEnv() ([]nats.Option, error) {
 		return nil, fmt.Errorf("identity: %w", err)
 	}
 	name := os.Getenv("AETHER_NAME")
-	opts, err := Options(name, []byte(seed))
-	if err != nil {
+	var c Credentials
+	if c.Bus, err = Options(name, []byte(seeds[0])); err != nil {
+		return nil, err
+	}
+	if c.Storage, err = sideOptions(name, seeds[1]); err != nil {
+		return nil, err
+	}
+	if c.KV, err = sideOptions(name, seeds[2]); err != nil {
 		return nil, err
 	}
 	own.Store(&ownIdentity{app: os.Getenv("AETHER_APP"), name: name, rights: rights, calls: calls})
-	return opts, nil
+	return &c, nil
+}
+
+// sideOptions are the connect options of a further connection of the identity caller, nil without a seed.
+// The client library asks JetStream on inboxes of its own naming, which another thrall could work out
+// and answer, so all of them go under a secret.
+func sideOptions(caller, seed string) ([]nats.Option, error) {
+	if seed == "" {
+		return nil, nil
+	}
+	opts, err := Options(caller, []byte(seed))
+	if err != nil {
+		return nil, err
+	}
+	secret, err := NewSecret()
+	if err != nil {
+		return nil, err
+	}
+	return append(opts, nats.CustomInboxPrefix(wire.IdentityInbox(caller)+"."+secret)), nil
 }
 
 // Options are the connect options of the identity caller, whose nkey seed is seed. Besides the

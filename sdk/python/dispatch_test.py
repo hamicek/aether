@@ -226,5 +226,15 @@ class DispatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((beat["mailbox_max"], beat["overloaded_total"], beat["dropped_total"]), (1, 1, 5))
 
 
+class StopOrderTest(unittest.TestCase):
+    def test_a_control_message_tells_the_thrall_to_end_only_when_it_says_so(self):
+        self.assertEqual(aether._stop_order(b'{"v":1,"kind":"ctl","op":"drain"}'), "drain")
+        self.assertEqual(aether._stop_order(b'{"op":"shutdown"}'), "shutdown")
+        # An answer of the NATS server that somebody had delivered to the control subject, and worse.
+        for other in (b"", b"null", b"[]", b"1", b"{", b"\xff", b'{"op":"spawn"}', b'{"op":["drain"]}',
+                      b'{"stream":"KV_x","seq":4}', b"[" * 100_000):
+            self.assertIsNone(aether._stop_order(other), other[:40])
+
+
 if __name__ == "__main__":
     unittest.main()

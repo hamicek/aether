@@ -100,7 +100,7 @@ async def replay(_p, s, ctx):
 
 
 def key_in_child(_p, s, _ctx):
-    return "AETHER_NATS_NKEY=" in subprocess.run(["env"], capture_output=True, text=True).stdout, s
+    return "AETHER_NATS_NKEY" in subprocess.run(["env"], capture_output=True, text=True).stdout, s
 
 
 def epoch(_p, s, ctx):

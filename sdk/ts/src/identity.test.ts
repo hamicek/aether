@@ -2,17 +2,17 @@ import { test, expect, beforeAll, afterAll, afterEach, describe } from "bun:test
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { connect, ErrorCode, nkeys, RetentionPolicy, StorageType, type Msg, type NatsConnection, type Subscription } from "nats";
+import { AckPolicy, connect, ErrorCode, nkeys, RetentionPolicy, StorageType, type Msg, type NatsConnection, type Subscription } from "nats";
 import { Client, sendConfirmedCast, startChild, stopChild } from "./client";
-import { connectOptions, open, type Env } from "./connection";
+import { connectOptions, drain, open, type Env, type Links } from "./connection";
 import { newCtx } from "./ctx";
 import { decode, encode, type Envelope } from "./envelope";
-import { ENV_NKEY, ENV_RIGHTS, identified, mayAnswer, NotAllowedError, openMessage, parseFrom, takeIdentity, unknownCaller } from "./identity";
+import { ENV_NKEY, ENV_NKEY_KV, ENV_NKEY_STORAGE, ENV_RIGHTS, identified, mayAnswer, NotAllowedError, openMessage, parseFrom, takeIdentity, unknownCaller } from "./identity";
 import { newLogger } from "./log";
 import { Mailbox, mailboxReceiver } from "./mailbox";
 import { rebuild } from "./rebuild";
 import { request } from "./request";
-import { subjects } from "./subjects";
+import { stateAPI, subjects } from "./subjects";
 import { handlerOf } from "./thrall";
 
 // Tests of identities as one thrall sees them, mirroring the Go SDK's identity_test.go and
@@ -41,6 +41,7 @@ const given = (name: string, rights: Rights = {}): Record<string, string | undef
   AETHER_APP: app,
   AETHER_NAME: name,
   [ENV_NKEY]: newSeed(),
+  [ENV_NKEY_STORAGE]: newSeed(),
   [ENV_RIGHTS]: JSON.stringify({ calls: [], spawn: false, replay: false, ...rights }),
 });
 
@@ -49,14 +50,18 @@ let storeDir = "";
 let nc: NatsConnection; // somebody without an identity, who can send anything
 let url = "";
 const thralls: Proc[] = [];
-const opened: NatsConnection[] = [];
+const opened: Links[] = [];
 const subs: Subscription[] = []; // of the running test: one left on "aether.>" would answer for every absent target
 
 beforeAll(async () => {
   if (!hasServer) return;
   const port = 23000 + Math.floor(Math.random() * 1000);
   storeDir = mkdtempSync(join(tmpdir(), "aether-identity-"));
-  server = Bun.spawn([serverBin!, "-js", "-a", "127.0.0.1", "-p", String(port), "-sd", storeDir], { stdout: "ignore", stderr: "ignore" });
+  const config = join(storeDir, "nats.conf");
+  // Everybody is in one account here, which takes the requests for the state under their prefix too.
+  // Reading across real accounts is in across.test.ts.
+  await Bun.write(config, `mappings: { "${stateAPI}.>": "$JS.API.>" }`);
+  server = Bun.spawn([serverBin!, "-c", config, "-js", "-a", "127.0.0.1", "-p", String(port), "-sd", storeDir], { stdout: "ignore", stderr: "ignore" });
   url = `nats://127.0.0.1:${port}`;
   for (let i = 0; i < 50 && !nc; i++) {
     try {
@@ -74,7 +79,7 @@ afterEach(() => {
 
 afterAll(async () => {
   for (const p of thralls) p.kill();
-  for (const c of opened) await c.close();
+  for (const links of opened) await drain(links).catch(() => {}); // a test has closed some already
   if (nc) await nc.close();
   server?.kill();
   if (storeDir) rmSync(storeDir, { recursive: true, force: true });
@@ -83,9 +88,9 @@ afterAll(async () => {
 // as connects this process as the thrall name with the given rights.
 async function as(name: string, rights: Rights = {}): Promise<NatsConnection> {
   const env: Env = { natsUrl: url, app, name, identity: takeIdentity(given(name, rights)) };
-  const conn = await open(env, name);
-  opened.push(conn);
-  return conn;
+  const links = await open(env, name);
+  opened.push(links);
+  return links.bus;
 }
 
 // heard collects the messages that come on subject.
@@ -104,10 +109,10 @@ async function until(what: string, done: () => boolean, ms = 10_000): Promise<vo
 
 // --- the key and the rights ---
 
-test("the key is taken out of the environment, and without one there is no identity", () => {
-  const env = given("me", { calls: ["memory"] });
+test("the keys are taken out of the environment, and without one there is no identity", () => {
+  const env = { ...given("me", { calls: ["memory"] }), [ENV_NKEY_KV]: newSeed() };
   expect(takeIdentity(env)?.name).toBe("me");
-  expect(env).not.toHaveProperty(ENV_NKEY);
+  for (const key of [ENV_NKEY, ENV_NKEY_STORAGE, ENV_NKEY_KV]) expect(env).not.toHaveProperty(key);
   expect(takeIdentity(env)).toBeUndefined();
   expect(takeIdentity({})).toBeUndefined();
 });
@@ -415,12 +420,14 @@ class Witness {
     nc.subscribe(`seen.${name}`, { callback: (_err, msg) => void w.seen.push(msg.json<Seen>()) });
     nc.subscribe(`init.${name}`, { callback: (_err, msg) => void (w.init = msg.json()) });
     if (opts.durable) {
-      await (await nc.jetstreamManager()).streams.add({
+      const jsm = await nc.jetstreamManager();
+      await jsm.streams.add({
         name: subjects.stream(app, name),
         subjects: [identified.castsFromAnyone(app, name)],
         retention: RetentionPolicy.Workqueue,
         storage: StorageType.Memory,
       });
+      await jsm.consumers.add(subjects.stream(app, name), { durable_name: name, ack_policy: AckPolicy.Explicit });
     }
     await nc.flush();
     const env: Record<string, string | undefined> = {

@@ -132,11 +132,10 @@ func TestIdentityMalformedMessages(t *testing.T) {
 		}
 		rogue.send(subject, "\xff\xfe", "NATS/1.0"+crlf+crlf, note)
 		rogue.flush()
-		// A cast is stored wherever it wants its reply; a plain one that wants it elsewhere is dropped.
-		want := len(headers)
-		if target == "store" {
-			want++
-		}
+		// A cast is stored wherever it wants its reply; a plain one that wants it elsewhere is dropped. On
+		// the way to the store the server adds a header of its own, which spoils a cast whose headers are
+		// shorter than any ("N").
+		want := len(headers) // at the store one more and one less
 		waitFor(t, 10*time.Second, target+": the notes", func() bool { return len(n.notes(target)) >= want })
 		if got := len(n.notes(target)); got != want {
 			t.Errorf("%s took %d notes, want %d", target, got, want)
@@ -145,7 +144,7 @@ func TestIdentityMalformedMessages(t *testing.T) {
 			t.Errorf("%s was restarted (pid %d, then %d)", target, before, after)
 		}
 	}
-	js, err := n.eth.Conn().JetStream()
+	js, err := n.eth.State().JetStream()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -89,7 +89,7 @@ func TestDynamicStop(t *testing.T) {
 		t.Fatalf("stop reply: %+v", r.Error)
 	}
 	// It must go down and stay down (no restart).
-	reg, _ := registry.Open(eth.Conn())
+	reg, _ := registry.Open(eth.State())
 	waitFor(t, 5*time.Second, "dynamic child down after stop", func() bool {
 		e, ok, err := reg.Get("dyn")
 		return err == nil && ok && e.Status == "down"

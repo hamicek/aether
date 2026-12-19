@@ -1,7 +1,7 @@
 import { ErrorCode, type NatsConnection, type NatsError, type Subscription } from "nats";
-import { decode, encode, ErrorType, type Envelope, type ThrallDescribe } from "./envelope";
+import { decode, encode, ErrorType, stopOrder, type Envelope, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
-import { open, readEnv, type Env } from "./connection";
+import { drain, open, readEnv, type Env } from "./connection";
 import { receiveOn, scopeKey, unknownCaller, type Identity } from "./identity";
 import { useConnection, type SpawnSpec, type CallOpts, type CastOpts, type CastConfirmedOpts } from "./client";
 import { messageCtx, newCtx } from "./ctx";
@@ -190,8 +190,8 @@ export interface Ctx {
   // caller is who sent the message being handled, as the bus enforced it: caller.is("runner"),
   // caller.name, caller.operator, or String(caller) for a log. It is unknown on the Ctx from init, for a
   // timer of the thrall's own, and whenever identities are off; never is it a name the sender merely
-  // claimed. The limits are in the manifest: a thrall with a right that makes it a trusted one (durable,
-  // a rebuilt event log, the grants kv and spawn) could still send under a foreign name.
+  // claimed. The limit is in the manifest: a thrall granted spawn runs any command, so it could get to
+  // the key of another and send under its name.
   caller: Identity;
   // singletonEpoch is this thrall's fencing epoch when it is a singleton (0 otherwise), constant
   // for the process lifetime. Singleton fencing only bounds liveness overlap, not write access; for
@@ -286,7 +286,8 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   const name = def.name || env.name;
   if (typeof def.init !== "function") throw new Error(`thrall ${name}: init is required`);
   const durable = process.env.AETHER_DURABLE === "1";
-  const nc = await open(env, name);
+  const links = await open(env, name);
+  const nc = links.bus;
   useConnection(nc); // so this thrall can call()/cast() other thralls
   const log = newLogger({ component: "thrall", app: env.app, name });
   const ctx = newCtx(nc, env.app, name, log);
@@ -533,7 +534,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     // place, so no admission rule applies to them.
     inbound.push(subscribeMailbox(nc, receiveOn.calls(nc, env.app, name), mailbox, routes, log));
     inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // TODO handleInfo
-    durableCasts = readDurableCasts(nc, env.app, name, mailbox, log, onCast);
+    durableCasts = readDurableCasts(links.storage, env.app, name, mailbox, log, onCast);
   } else {
     // Non-durable thrall: a single wildcard subscription over call/cast/info (FIFO).
     inbound.push(subscribeMailbox(nc, receiveOn.data(nc, env.app, name), mailbox, routes, log));
@@ -543,8 +544,8 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   const ctlSub = nc.subscribe(subjects.ctl(name));
   void (async () => {
     for await (const msg of ctlSub) {
-      const e = decode(msg.data);
-      if (e.op === "drain" || e.op === "shutdown") {
+      const order = stopOrder(msg.data);
+      if (order) {
         // Stop reading first, as the Go SDK does: with the subscriptions closed nothing new is
         // admitted (a caller is told at once that nobody is listening, instead of waiting for a
         // reply that will not come), and with the mailbox closed the durable reader takes nothing
@@ -556,8 +557,8 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
         await durableCasts;
         await pool?.drain();
         await mailbox.idle();
-        await def.terminate?.(e.op, state);
-        await nc.drain();
+        await def.terminate?.(order, state);
+        await drain(links);
         process.exit(0);
       }
     }
@@ -577,7 +578,13 @@ export function subscribeVerb(
   const sub = nc.subscribe(subject);
   void (async () => {
     for await (const msg of sub) {
-      handle(decode(msg.data), msg);
+      let e: Envelope;
+      try {
+        e = decode(msg.data);
+      } catch {
+        continue; // not an envelope; a throw would end the process
+      }
+      handle(e, msg);
     }
   })();
   return sub;

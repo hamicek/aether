@@ -64,16 +64,13 @@ func StartEdge(def EdgeDef) error {
 	}
 
 	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
-	opts, err := connectOptions(name, log)
+	links, err := connect(url, name, log)
 	if err != nil {
 		return err
 	}
-	nc, err := nats.Connect(url, opts...)
-	if err != nil {
-		return err
-	}
+	nc := links.bus
 	processClient.Store(NewClient(nc, app))
-	ctx := &Ctx{NATS: nc, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
+	ctx := &Ctx{NATS: links.app, links: links, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
 
 	if def.Init != nil {
 		if err := def.Init(ctx); err != nil {
@@ -102,7 +99,7 @@ func StartEdge(def EdgeDef) error {
 	fail := func(err error) error {
 		closeStop()
 		<-runDone
-		_ = nc.Drain()
+		_ = links.close()
 		return err
 	}
 
@@ -136,12 +133,12 @@ func StartEdge(def EdgeDef) error {
 			def.Stop()
 		}
 		<-runDone
-		return nc.Drain()
+		return links.close()
 	case <-runDone:
 		// The run-loop ended on its own: wind down heartbeat/fencing and drain. Returning runErr makes
 		// a run-loop error an abnormal (non-zero) exit, so the lord restarts per policy; nil is a clean stop.
 		closeStop()
-		_ = nc.Drain()
+		_ = links.close()
 		return runErr
 	}
 }

@@ -175,7 +175,7 @@ func runIdentityProbe() {
 			// keyInChild says whether a program the thrall starts gets the thrall's key.
 			"keyInChild": func(_ json.RawMessage, s notes, _ *thrall.Ctx) (any, notes, error) {
 				out, err := exec.Command("env").Output()
-				return strings.Contains(string(out), wire.EnvNkey+"="), s, err
+				return strings.Contains(string(out), wire.EnvNkey), s, err
 			},
 		},
 		HandleCast: map[string]thrall.CastFn[notes]{
@@ -328,7 +328,7 @@ func order(from string) string {
 
 func registryPID(t *testing.T, eth *ether.Ether, name string) (int, bool) {
 	t.Helper()
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		t.Fatalf("registry.Open: %v", err)
 	}
@@ -419,9 +419,9 @@ func TestIdentityCannotBeForged(t *testing.T) {
 	refused("reading foreign replies", n.must("runner", "listen", wire.IdentityInbox("orchestrator")+".>"))
 	refused("reading all replies", n.must("runner", "listen", "_INBOX.>"))
 	refused("listening to the memory's calls", n.must("runner", "listen", wire.CallsFromAnyone(n.app, "memory")))
-	refused("reading back its own log", n.must("runner", "raw", rawSend{Subject: "$JS.API.DIRECT.GET." + wire.EventLogStream(n.app, "runner") + "." + wire.EventLog(n.app, "runner"), Reply: victim}))
+	refused("reading back its own log", n.must("runner", "raw", rawSend{Subject: wire.StateAPI + "DIRECT.GET." + wire.EventLogStream(n.app, "runner") + "." + wire.EventLog(n.app, "runner"), Reply: victim}))
 	refused("storing in a KV bucket", n.must("runner", "raw", rawSend{Subject: "$KV.own.k", Data: order("")}))
-	refused("creating a stream", n.must("runner", "raw", rawSend{Subject: "$JS.API.STREAM.CREATE.own", Data: "{}"}))
+	refused("creating a stream", n.must("runner", "raw", rawSend{Subject: wire.StateAPI + "STREAM.CREATE.own", Data: "{}"}))
 	refused("starting a child", n.must("runner", "raw", rawSend{Subject: wire.LordCtlFrom("runner"), Data: "{}"}))
 	refused("a foreign heartbeat", n.must("runner", "raw", rawSend{Subject: wire.Heartbeat("memory"), Data: "{}"}))
 	refused("a command to a thrall", n.must("runner", "raw", rawSend{Subject: wire.Ctl("memory"), Data: "{}"}))
@@ -435,8 +435,8 @@ func TestIdentityCannotBeForged(t *testing.T) {
 		}
 	}
 	accepted("the ack of its own event", rawSend{Subject: wire.EventLog(n.app, "runner"), Reply: victim, Data: order("")})
-	accepted("the lord's lease", rawSend{Subject: "$JS.API.DIRECT.GET.KV_aether_lords.$KV.aether_lords." + n.app, Reply: victim})
-	accepted("a stream info", rawSend{Subject: "$JS.API.STREAM.INFO.KV_aether_lords", Reply: victim, Data: order("")})
+	accepted("the lord's lease", rawSend{Subject: wire.StateAPI + "DIRECT.GET.KV_aether_lords.$KV.aether_lords." + n.app, Reply: victim})
+	accepted("a stream info", rawSend{Subject: wire.StateAPI + "STREAM.INFO.KV_aether_lords", Reply: victim, Data: order("")})
 	accepted("the registry's answer", rawSend{Subject: wire.CallFrom(n.app, "registry", "runner", "order"), Reply: victim, Data: order("")})
 	time.Sleep(300 * time.Millisecond)
 	if got := n.notes("memory"); len(got) != 0 {
@@ -448,27 +448,29 @@ func TestIdentityCannotBeForged(t *testing.T) {
 	}
 }
 
-// The limit of this tier, on record: a thrall granted kv can store an order and have the server
-// deliver it. If this test ever fails, the guarantee has become stronger and the documentation must
-// follow.
-func TestIdentityTrustedThrallCanStillForge(t *testing.T) {
-	specs := append(graph(), ThrallSpec{Name: "trusted", Grants: []string{"kv"}})
-	n := startIdentified(t, "idtrusted", specs...)
-	n.must("trusted", "kvput", json.RawMessage(order("")))
+// A thrall granted kv can store an order and have the server deliver it, only not to where the orders are
+// taken: its JetStream is in an account of its own.
+func TestIdentityKVThrallCannotForge(t *testing.T) {
+	specs := append(graph(), ThrallSpec{Name: "keeper", Grants: []string{"kv"}})
+	n := startIdentified(t, "idkeeper", specs...)
+	n.must("keeper", "kvput", json.RawMessage(order("")))
 	victim := wire.CallFrom(n.app, "memory", "orchestrator", "order")
-	n.must("trusted", "raw", rawSend{Subject: "$JS.API.DIRECT.GET.KV_own.$KV.own.k", Reply: victim})
-	waitFor(t, 5*time.Second, "the forged order", func() bool {
-		return slices.Contains(n.notes("memory"), "order from orchestrator")
-	})
+	if got := n.must("keeper", "raw", rawSend{Subject: "$JS.API.DIRECT.GET.KV_own.$KV.own.k", Reply: victim}); got != "accepted" {
+		t.Errorf("the request: %s", got)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := n.notes("memory"); len(got) != 0 {
+		t.Errorf("the memory carried out %q", got)
+	}
 }
 
 // answeredRequests are the requests of an ordinary thrall that JetStream answers: each of them is a way
 // to have the server publish on the thrall's behalf.
 func answeredRequests(app, self string) map[string]rawSend {
 	return map[string]rawSend{
-		"a missing lease":  {Subject: "$JS.API.DIRECT.GET.KV_aether_lords.$KV.aether_lords.nobody"},
-		"the lord's lease": {Subject: "$JS.API.DIRECT.GET.KV_aether_lords.$KV.aether_lords." + app},
-		"a stream info":    {Subject: "$JS.API.STREAM.INFO.KV_aether_lords"},
+		"a missing lease":  {Subject: wire.StateAPI + "DIRECT.GET.KV_aether_lords.$KV.aether_lords.nobody"},
+		"the lord's lease": {Subject: wire.StateAPI + "DIRECT.GET.KV_aether_lords.$KV.aether_lords." + app},
+		"a stream info":    {Subject: wire.StateAPI + "STREAM.INFO.KV_aether_lords"},
 		"its own event":    {Subject: wire.EventLog(app, self), Data: "{}"},
 	}
 }
@@ -477,7 +479,7 @@ func answeredRequests(app, self string) map[string]rawSend {
 // JetStream API there, which would delete or purge any stream, whatever the answer holds.
 func TestIdentityThrallCannotDeleteAStreamThroughAReply(t *testing.T) {
 	n := startIdentified(t, "idharm", graph()...)
-	js, err := n.eth.Conn().JetStream()
+	js, err := n.eth.State().JetStream()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,22 +504,16 @@ func TestIdentityThrallCannotDeleteAStreamThroughAReply(t *testing.T) {
 	}
 }
 
-// The other limit on record: the server guards the JetStream API against replies, not what the
-// streams capture. So the answer to a request of an ordinary thrall still lands in the log of another
-// one or among the lord's leases. It takes a NATS account for the state to stop it. If this test ever
-// fails, the guarantee has become stronger and the documentation must follow.
-func TestIdentityOrdinaryThrallCanStillWriteThroughAReply(t *testing.T) {
+// Nor does an answer land in what the streams capture: the log of another thrall or the lord's leases.
+func TestIdentityThrallCannotWriteThroughAReply(t *testing.T) {
 	n := startIdentified(t, "idwrite", graph()...)
-	js, err := n.eth.Conn().JetStream()
+	js, err := n.eth.State().JetStream()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []struct {
-		stream, subject string
-		kept            uint64 // a bucket keeps only the last value of a key
-	}{
-		{wire.EventLogStream(n.app, "memory"), wire.EventLog(n.app, "memory"), uint64(len(answeredRequests("", "")))},
-		{"KV_aether_lords", "$KV.aether_lords.another", 1},
+	for _, target := range []struct{ stream, subject string }{
+		{wire.EventLogStream(n.app, "memory"), wire.EventLog(n.app, "memory")},
+		{"KV_aether_lords", "$KV.aether_lords.another"},
 	} {
 		for what, request := range answeredRequests(n.app, "runner") {
 			request.Reply = target.subject
@@ -525,14 +521,49 @@ func TestIdentityOrdinaryThrallCanStillWriteThroughAReply(t *testing.T) {
 				t.Errorf("%s answered to %s: %s", what, target.subject, got)
 			}
 		}
-		waitFor(t, 5*time.Second, "the answers in "+target.stream, func() bool {
-			si, err := js.StreamInfo(target.stream, &nats.StreamInfoRequest{SubjectsFilter: target.subject})
-			if err != nil {
-				return false
-			}
-			return si.State.Subjects[target.subject] == target.kept
-		})
+		time.Sleep(300 * time.Millisecond)
+		si, err := js.StreamInfo(target.stream, &nats.StreamInfoRequest{SubjectsFilter: target.subject})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := si.State.Subjects[target.subject]; got != 0 {
+			t.Errorf("%d answers in %s", got, target.stream)
+		}
 	}
+}
+
+// An answer may come where a thrall waits for the orders of its lord, or for what is no envelope yet. It is
+// no order: the thrall goes on and still hears the lord.
+func TestIdentityAnswerIsNoOrderToEnd(t *testing.T) {
+	n := startIdentified(t, "idctl", graph()...)
+	before, ok := registryPID(t, n.eth, "memory")
+	if !ok {
+		t.Fatal("no pid of the memory")
+	}
+	for what, request := range answeredRequests(n.app, "runner") {
+		for _, reply := range []string{wire.Ctl("memory"), wire.Info(n.app, "memory")} {
+			request.Reply = reply
+			if got := n.must("runner", "raw", request); got != "accepted" {
+				t.Errorf("%s answered to %s: %s", what, reply, got)
+			}
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	n.must("memory", "whoami", nil)
+	if pid, _ := registryPID(t, n.eth, "memory"); pid != before {
+		t.Fatalf("the memory was restarted (pid %d, then %d)", before, pid)
+	}
+	drain, err := json.Marshal(wire.Envelope{V: 1, Kind: wire.KindCtl, Op: "drain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.eth.Conn().Publish(wire.Ctl("memory"), drain); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 15*time.Second, "the memory to end on a drain and come back", func() bool {
+		pid, ok := registryPID(t, n.eth, "memory")
+		return ok && pid != before
+	})
 }
 
 func TestIdentityDurableCastKeepsItsCaller(t *testing.T) {
@@ -640,6 +671,14 @@ func TestIdentityRuntimeChild(t *testing.T) {
 	}
 }
 
+// The mailbox of a runtime child is opened when the child is started.
+func TestIdentityRuntimeChildWithAMailbox(t *testing.T) {
+	n := startIdentified(t, "idchildmail", ThrallSpec{Name: "parent", Grants: []string{"spawn"}, Calls: []string{"kid"}})
+	n.must("parent", "spawn", wire.SpawnSpec{Name: "kid", Cmd: identityProbe(t), Durable: true})
+	n.must("parent", "cast_confirmed", probeCall{Target: "kid", Op: "note"})
+	waitFor(t, 10*time.Second, "the stored cast", func() bool { return slices.Equal(n.notes("kid"), []string{"note from parent"}) })
+}
+
 // A runtime child says what its event log is for just as a manifest entry does.
 func TestIdentityRuntimeChildReadsItsLog(t *testing.T) {
 	n := startIdentified(t, "idchildlog", ThrallSpec{Name: "parent", Grants: []string{"spawn"}})
@@ -701,13 +740,16 @@ func TestIdentityEndsWithItsChild(t *testing.T) {
 }
 
 func TestIdentityKeepsOutsidersOff(t *testing.T) {
-	n := startIdentified(t, "idoutside", graph()...)
+	specs := append(graph(), ThrallSpec{Name: "rich", Durable: true, Grants: []string{"kv"}}) // has every key there is
+	n := startIdentified(t, "idoutside", specs...)
 	if nc, err := nats.Connect(n.eth.URL()); err == nil {
 		nc.Close()
 		t.Error("a client without an identity got on the bus")
 	}
-	if got := n.must("runner", "keyInChild", nil); got != "false" {
-		t.Error("a program started by a thrall inherits the thrall's key")
+	for _, name := range []string{"runner", "rich"} {
+		if got := n.must(name, "keyInChild", nil); got != "false" {
+			t.Errorf("a program started by %s inherits a key of it", name)
+		}
 	}
 }
 
@@ -735,7 +777,7 @@ func TestIdentitySurvivesRestart(t *testing.T) {
 // crashed comes back within the test.
 func comesBackSoon(t *testing.T, n *identified, name string) {
 	t.Helper()
-	js, err := n.eth.Conn().JetStream()
+	js, err := n.eth.State().JetStream()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -786,7 +828,7 @@ func TestIdentityPoisonCast(t *testing.T) {
 	comesBackSoon(t, n, "fragile")
 
 	n.must("sender", "cast", probeCall{Target: "fragile", Op: "die"})
-	reg, err := registry.Open(n.eth.Conn())
+	reg, err := registry.Open(n.eth.State())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -90,7 +90,7 @@ func TestDurableCastPreservesFIFO(t *testing.T) {
 	}
 
 	stop := make(chan struct{})
-	go consumeDurableCast(nc, app, name, discardLogger(), stop, testMailbox(), processCast)
+	go consumeDurableCast(oneLink(nc), app, name, discardLogger(), stop, testMailbox(), processCast)
 
 	select {
 	case <-done:
@@ -158,7 +158,7 @@ func TestDurableCastAttachesToPreexistingConsumer(t *testing.T) {
 	}
 
 	stop := make(chan struct{})
-	go consumeDurableCast(nc, app, name, discardLogger(), stop, testMailbox(), processCast)
+	go consumeDurableCast(oneLink(nc), app, name, discardLogger(), stop, testMailbox(), processCast)
 
 	select {
 	case <-done:
@@ -232,7 +232,7 @@ func TestDurableCastPausesAfterARefusal(t *testing.T) {
 	stop, finished := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(finished)
-		consumeDurableCast(nc, app, name, log, stop, testMailbox(), func(*letter, func()) {})
+		consumeDurableCast(oneLink(nc), app, name, log, stop, testMailbox(), func(*letter, func()) {})
 	}()
 	time.Sleep(durableRetryPause + durableRetryPause/2)
 	refused := 0
@@ -262,7 +262,7 @@ func TestDurableCastIdleIsNotARefusal(t *testing.T) {
 	handled := make(chan struct{}, 1)
 	go func() {
 		defer close(finished)
-		consumeDurableCast(nc, app, name, log, stop, testMailbox(), func(*letter, func()) { handled <- struct{}{} })
+		consumeDurableCast(oneLink(nc), app, name, log, stop, testMailbox(), func(*letter, func()) { handled <- struct{}{} })
 	}()
 	time.Sleep(durableFetchMaxWait + durableFetchMaxWait/5) // past the end of the first fetch
 	publishNumberedCasts(t, js, app, name, 1)
@@ -289,7 +289,7 @@ func startDurable(t *testing.T, nc *nats.Conn, app, name string) <-chan string {
 	stop, finished := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(finished)
-		consumeDurableCast(nc, app, name, discardLogger(), stop, testMailbox(), func(l *letter, _ func()) { handled <- string(l.data) })
+		consumeDurableCast(oneLink(nc), app, name, discardLogger(), stop, testMailbox(), func(l *letter, _ func()) { handled <- string(l.data) })
 	}()
 	t.Cleanup(func() {
 		close(stop)
@@ -328,7 +328,7 @@ func TestDurableCastStopsOnEmptyStream(t *testing.T) {
 	stop := make(chan struct{})
 	returned := make(chan struct{})
 	go func() {
-		consumeDurableCast(nc, app, name, discardLogger(), stop, testMailbox(), func(*letter, func()) {
+		consumeDurableCast(oneLink(nc), app, name, discardLogger(), stop, testMailbox(), func(*letter, func()) {
 			t.Error("no cast should be processed on an empty stream")
 		})
 		close(returned)
@@ -370,7 +370,7 @@ func TestDurableCastStopsInsideABatch(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		consumeDurableCast(nc, app, name, discardLogger(), stop, mb, func(*letter, func()) {
+		consumeDurableCast(oneLink(nc), app, name, discardLogger(), stop, mb, func(*letter, func()) {
 			handled++
 			if handled == 1 {
 				heldInHandler = mb.snapshot().MailboxDepth
@@ -417,7 +417,7 @@ func TestDurableCastIdleStopIsImmediate(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		consumeDurableCast(nc, "dur", "idle", discardLogger(), stop, testMailbox(), func(*letter, func()) {})
+		consumeDurableCast(oneLink(nc), "dur", "idle", discardLogger(), stop, testMailbox(), func(*letter, func()) {})
 	}()
 	time.Sleep(150 * time.Millisecond) // the consumer exists and is inside a fetch
 
@@ -545,7 +545,7 @@ func TestDurableCastReportsProgressOnSlowCasts(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		consumeDurableCast(nc, app, name, discardLogger(), stop, testMailbox(), processCast)
+		consumeDurableCast(oneLink(nc), app, name, discardLogger(), stop, testMailbox(), processCast)
 	}()
 	defer func() {
 		close(stop)
@@ -645,7 +645,7 @@ func TestDurableCastFetchesOnlyIntoFreePlaces(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		consumeDurableCast(nc, app, name, discardLogger(), stop, mb, processCast)
+		consumeDurableCast(oneLink(nc), app, name, discardLogger(), stop, mb, processCast)
 	}()
 	defer func() {
 		close(stop)
@@ -777,7 +777,7 @@ func TestDurableCastBatchSizedByBytes(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		consumeDurableCast(nc, app, name, discardLogger(), stop, mb, processCast)
+		consumeDurableCast(oneLink(nc), app, name, discardLogger(), stop, mb, processCast)
 	}()
 	defer func() {
 		close(stop)
@@ -816,7 +816,7 @@ func TestDurableCastLargerThanTheByteLimit(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		consumeDurableCast(nc, app, name, discardLogger(), stop, mb, func(l *letter, _ func()) {
+		consumeDurableCast(oneLink(nc), app, name, discardLogger(), stop, mb, func(l *letter, _ func()) {
 			handled <- len(l.data)
 		})
 	}()
@@ -863,7 +863,7 @@ func TestDurableCastWaitsForBytes(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		consumeDurableCast(nc, app, name, discardLogger(), stop, mb, func(*letter, func()) {
+		consumeDurableCast(oneLink(nc), app, name, discardLogger(), stop, mb, func(*letter, func()) {
 			handled <- struct{}{}
 		})
 	}()

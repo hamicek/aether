@@ -8,10 +8,10 @@
 // v1 scope: handlers are declared statically; events are async (cast). A call to an event manager
 // is answered with an error rather than a silent timeout.
 
-import type { NatsConnection, Subscription } from "nats";
-import { decode, encode, type Envelope, type HeartbeatMetrics } from "./envelope";
+import type { Subscription } from "nats";
+import { encode, stopOrder, type Envelope, type HeartbeatMetrics } from "./envelope";
 import { subjects } from "./subjects";
-import { open, readEnv } from "./connection";
+import { drain, open, readEnv } from "./connection";
 import { receiveOn, type Identity } from "./identity";
 import { useConnection } from "./client";
 import { messageCtx, newCtx } from "./ctx";
@@ -121,7 +121,8 @@ export async function startEvent(def: EventManagerDef): Promise<void> {
     }
   }
   const durable = process.env.AETHER_DURABLE === "1";
-  const nc: NatsConnection = await open(env, name);
+  const links = await open(env, name);
+  const nc = links.bus;
   useConnection(nc);
   const log = newLogger({ component: "thrall", app: env.app, name });
   const ctx = newCtx(nc, env.app, name, log);
@@ -161,7 +162,7 @@ export async function startEvent(def: EventManagerDef): Promise<void> {
     inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // info is out-of-band; not an event yet
     // awaits onCast -> processes before ack; a durable cast already holds its place in the mailbox
     // from the moment the reader took it, so no admission rule applies to it
-    durableCasts = readDurableCasts(nc, env.app, name, mailbox, log, (e, slot) => onCast(e, slot));
+    durableCasts = readDurableCasts(links.storage, env.app, name, mailbox, log, (e, slot) => onCast(e, slot));
   } else {
     inbound.push(subscribeMailbox(nc, receiveOn.data(nc, env.app, name), mailbox, routes, log));
   }
@@ -169,16 +170,16 @@ export async function startEvent(def: EventManagerDef): Promise<void> {
   const ctlSub = nc.subscribe(subjects.ctl(name));
   void (async () => {
     for await (const msg of ctlSub) {
-      const e = decode(msg.data);
-      if (e.op === "drain" || e.op === "shutdown") {
+      const order = stopOrder(msg.data);
+      if (order) {
         // Stop reading (the durable reader finishes the cast whose turn has come and leaves the
         // rest of its batch for redelivery), then finish every event already admitted.
         for (const sub of inbound) sub.unsubscribe();
         mailbox.close();
         await durableCasts;
         await bus.drain();
-        await def.terminate?.(e.op);
-        await nc.drain();
+        await def.terminate?.(order);
+        await drain(links);
         process.exit(0);
       }
     }

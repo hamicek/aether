@@ -222,7 +222,7 @@ async def _start_fencing_if_singleton(
     cfg = _fence_config_from_env()
     if cfg is None:
         return None
-    kv = await nc.jetstream().key_value(cfg["bucket"])
+    kv = await _jetstream(nc).key_value(cfg["bucket"])
     return asyncio.create_task(_fencing("singleton fencing", kv, cfg, log, stop,
                                         _exit_on_lost("singleton fencing", name, log)))
 
@@ -237,7 +237,7 @@ async def _start_lord_liveness_fencing(
     cfg = _lord_fence_config_from_env()
     if cfg is None:
         return None
-    kv = await nc.jetstream().key_value(cfg["bucket"])
+    kv = await _jetstream(nc).key_value(cfg["bucket"])
     return asyncio.create_task(_fencing("lord-liveness fencing", kv, cfg, log, stop,
                                         _exit_on_lost("lord-liveness fencing", name, log)))
 
@@ -255,18 +255,19 @@ def _exit_on_lost(label: str, name: str, log: Any) -> Callable[[str], None]:
 def _connect_kwargs(
     name: str, ca: Optional[str] = None, nkey_seed: Optional[str] = None,
     error_cb: Optional[Callable[[Exception], Any]] = None, own: Optional["_OwnIdentity"] = None,
+    account: str = "bus",
 ) -> dict:
     """Build the kwargs for nats.connect: the thrall name plus, when the bus is
     secured, a TLS context (server verification) and the nkey seed path. Absent
     fields leave the connection unsecured, exactly as before. error_cb, when given,
     receives the connection's asynchronous errors (see _nats_error_cb). A thrall with an
-    identity signs in with the key the lord gave it and receives every reply in inboxes
-    of its own."""
+    identity signs in with the key the lord gave it for the account and receives every reply
+    in inboxes of its own."""
     kwargs: dict[str, Any] = {"name": name}
     if ca:
         kwargs["tls"] = ssl.create_default_context(cafile=ca)
     if own is not None:
-        kwargs.update(own.connect_kwargs())
+        kwargs.update(own.connect_kwargs(account))
     elif nkey_seed:
         kwargs["nkeys_seed"] = nkey_seed
     if error_cb is not None:
@@ -284,6 +285,8 @@ class _Connection(nats.NATS):
 
     What is wrong is left out instead and the message goes on, as in Go: whoever reads the mailbox then
     drops it, and acknowledges it if it was stored."""
+
+    links: Optional["_Links"] = None  # the connections of the thrall this one belongs to
 
     async def _process_msg(self, sid: int, subject: bytes, reply: bytes, data: bytes, headers: bytes) -> None:
         await super()._process_msg(sid, _as_utf8(subject), _as_utf8(reply), data, headers)
@@ -308,17 +311,112 @@ def _as_utf8(token: bytes) -> bytes:
     return token if not token or token.isascii() else token.decode("utf-8", "replace").encode()
 
 
-async def _connect(url: str, name: str, error_cb: Optional[Callable[[Exception], Any]] = None) -> Any:
-    """Connect the thrall that calls itself name, the way the lord's environment says."""
+@dataclass(eq=False)
+class _Links:
+    """The connections of a thrall. Without identities all of them are one. With identities the calls, the
+    streams of the runtime and the JetStream of the app are in accounts of their own, and a connection
+    belongs to one account."""
+
+    bus: Any  # calls, casts, heartbeats
+    storage: Any  # the thrall's mailbox and event log, to read from; None when it may read neither
+    app: Any  # what ctx.nats is: the JetStream of the app with the kv grant, else the bus
+    ending: bool = False  # set once the thrall itself closes them
+
+    async def drain(self) -> None:
+        """End the connections after a drain of the thrall. The bus goes last: the replies of the handlers
+        that were just waited for leave over it, also when one of the others is gone already."""
+        self.ending = True
+        for nc in (self.storage, self.app):
+            if nc is not None and nc is not self.bus and not nc.is_closed:
+                await nc.drain()
+        await self.bus.drain()
+
+
+def _links_of(nc: Any) -> _Links:
+    """The connections of the thrall that nc belongs to. A connection somebody opened themselves stands for
+    all of them."""
+    return getattr(nc, "links", None) or _Links(bus=nc, storage=nc, app=nc)
+
+
+class NoStorageError(Exception):
+    """The thrall is to read a stream of its own and has no key to do it with."""
+
+    def __init__(self) -> None:
+        super().__init__("the thrall has no connection to its streams")
+
+
+def _exit_on_lost_connection(name: str) -> Callable[[str, Any], None]:
+    def lost(account: str, reason: Any) -> None:
+        new_logger(component="thrall", app=os.environ.get("AETHER_APP", ""), name=name).error(
+            "connection closed for good - self-terminating for restart", account=account, reason=str(reason))
+        os._exit(1)
+
+    return lost
+
+
+async def _connect(url: str, name: str, error_cb: Optional[Callable[[Exception], Any]] = None,
+                   lost: Optional[Callable[[str, Any], None]] = None) -> _Links:
+    """Connect the thrall that calls itself name, the way the lord's environment says.
+
+    lost is told that a connection other than the bus is closed for good though the thrall is not ending;
+    it ends the process unless a test says otherwise. The bus says so by itself: the heartbeats stop and the
+    lord restarts the thrall. Without its streams or the JetStream of the app the thrall would look healthy
+    and do nothing."""
+    lost = lost or _exit_on_lost_connection(name)
     own = _take_identity()
     if own is not None and own.name != name:
         raise RuntimeError(f'the thrall calls itself "{name}" but the lord gave it the identity of "{own.name}"')
-    nc = _Connection()
-    await nc.connect(url, **_connect_kwargs(
-        name, os.environ.get("AETHER_NATS_CA"), os.environ.get("AETHER_NATS_NKEY_SEED"), error_cb, own))
-    if own is not None:
-        _owners[nc] = own
-    return nc
+    opened: list[_Connection] = []
+
+    async def to(account: str) -> _Connection:
+        nc = _Connection()
+
+        async def closed() -> None:
+            # links are missing while the connections are being opened, which fails by itself.
+            if nc.links is not None and not nc.links.ending:
+                lost(account, nc.last_error or "closed by the thrall")
+
+        kwargs = _connect_kwargs(
+            name, os.environ.get("AETHER_NATS_CA"), os.environ.get("AETHER_NATS_NKEY_SEED"), error_cb, own, account)
+        if account != "bus":
+            kwargs["closed_cb"] = closed
+        await nc.connect(url, **kwargs)
+        opened.append(nc)
+        if own is not None:
+            _owners[nc] = own
+        return nc
+
+    try:
+        bus = await to("bus")
+        if own is None:
+            return _links_of(bus)
+        links = _Links(
+            bus=bus,
+            storage=await to("storage") if own.may_connect_to("storage") else None,
+            app=await to("kv") if own.may_connect_to("kv") else bus,
+        )
+    except BaseException:
+        for nc in opened:
+            await nc.close()
+        raise
+    for nc in opened:
+        nc.links = links
+    return links
+
+
+# The JetStream API of the runtime's state as a thrall with an identity sees it: the state is in an account
+# of its own. Mirrors wire.StateAPI.
+_STATE_API = "$JS.state.API"
+
+
+def _api_prefix(nc: Any) -> str:
+    """Where the JetStream API that holds the runtime's state listens on nc."""
+    return _STATE_API if nc in _owners else "$JS.API"
+
+
+def _jetstream(nc: Any, timeout: float = 5) -> Any:
+    """The JetStream that holds the runtime's state. The one of the app is ctx.nats.jetstream()."""
+    return nc.jetstream(prefix=_api_prefix(nc), timeout=timeout)
 
 
 # --- subjects (must match the Go and TS sides) ---
@@ -384,6 +482,17 @@ def _decode(data: bytes) -> dict:
     return json.loads(data)
 
 
+def _stop_order(data: bytes) -> Optional[str]:
+    """The order to end ("drain" or "shutdown") that a message on the thrall's control subject carries.
+    Anybody can have an answer of the NATS server delivered there, so what is not an envelope is no order."""
+    try:
+        e = _decode(data)
+    except (ValueError, RecursionError):
+        return None
+    op = e.get("op") if isinstance(e, dict) else None
+    return op if op in ("drain", "shutdown") else None
+
+
 # --- identities (mirrors sdk/go/thrall/identity.go, internal/identity and the TS identity.ts) ---
 #
 # With [identity] in the manifest every thrall has a key of its own and may send only what the manifest
@@ -395,7 +504,12 @@ def _decode(data: bytes) -> dict:
 # caller from something the caller could not choose. The addressing is pinned by testdata/wire/identity.
 # With identities off nothing here changes what the SDK does.
 
-_ENV_NKEY = "AETHER_NATS_NKEY"  # the thrall's own nkey seed: the seed itself, not a path
+# The thrall's own nkey seeds: the seeds themselves, not paths. A connection belongs to one NATS account, so
+# there is a key for each: the bus always, the other two only when the manifest gives the thrall a reason.
+_ENV_NKEY = "AETHER_NATS_NKEY"
+_ENV_NKEY_STORAGE = "AETHER_NATS_NKEY_STORAGE"  # the thrall's mailbox and event log, to read
+_ENV_NKEY_KV = "AETHER_NATS_NKEY_KV"  # the JetStream of the app (the kv grant)
+_NKEY_OF_ACCOUNT = {"bus": _ENV_NKEY, "storage": _ENV_NKEY_STORAGE, "kv": _ENV_NKEY_KV}
 _ENV_RIGHTS = "AETHER_RIGHTS"  # what the manifest lets the thrall do, as JSON
 _OPERATOR = "_operator"  # the caller of the operator CLI; no thrall can have this name
 _INBOX = "_INBOX.id."
@@ -541,16 +655,19 @@ class _OwnIdentity:
     rest at once: the server drops a message that is not allowed without a word, and the sender would
     wait for its timeout. It is the server that enforces them."""
 
-    def __init__(self, app: str, name: str, seed: str, rights: dict) -> None:
+    def __init__(self, app: str, name: str, seeds: dict[str, str], rights: dict) -> None:
         self.app = app
         self.name = name
-        self._seed = seed
+        self._seeds = seeds  # by account, only those it has
         self._calls = [_parse_rule(entry) for entry in rights.get("calls") or []]
         self._may_spawn = rights.get("spawn") is True
         self._may_replay = rights.get("replay") is True
-        self.replies = _Replies(name)
+        self.replies = _Replies(name)  # to what it asks on the bus
 
-    def connect_kwargs(self) -> dict:
+    def may_connect_to(self, account: str) -> bool:
+        return account in self._seeds
+
+    def connect_kwargs(self, account: str) -> dict:
         try:
             import nkeys  # noqa: F401  (nats-py signs with it, and reports its absence less clearly)
         except ImportError as ex:
@@ -558,7 +675,10 @@ class _OwnIdentity:
         # The names nats-py gives to inboxes can be computed from one another, and any thrall may publish
         # into them, so a part they all share is secret.
         inbox = f"{_identity_inbox(self.name)}.{secrets.token_hex(16)}"
-        return {"nkeys_seed_str": self._seed, "inbox_prefix": inbox, "closed_cb": self.replies.closed}
+        kwargs = {"nkeys_seed_str": self._seeds[account], "inbox_prefix": inbox}
+        if account == "bus":
+            kwargs["closed_cb"] = self.replies.closed
+        return kwargs
 
     def check_call(self, what: str, app: str, target: str, op: str) -> None:
         if app != self.app or not _covered(self._calls, target, op):
@@ -574,14 +694,15 @@ class _OwnIdentity:
 
 
 def _take_identity() -> Optional[_OwnIdentity]:
-    """The identity the lord gave this process, None when it gave none. It takes the key out of the
-    environment, so programs the thrall starts do not inherit it."""
-    seed = os.environ.pop(_ENV_NKEY, "")
-    if not seed:
+    """The identity the lord gave this process, None when it gave none. It takes the keys out of the
+    environment, so programs the thrall starts do not inherit them."""
+    found = {account: os.environ.pop(env, "") for account, env in _NKEY_OF_ACCOUNT.items()}
+    seeds = {account: seed for account, seed in found.items() if seed}
+    if "bus" not in seeds:
         return None
     try:
         rights = json.loads(os.environ.get(_ENV_RIGHTS, ""))
-        return _OwnIdentity(os.environ.get("AETHER_APP", ""), os.environ.get("AETHER_NAME", ""), seed, rights)
+        return _OwnIdentity(os.environ.get("AETHER_APP", ""), os.environ.get("AETHER_NAME", ""), seeds, rights)
     except (ValueError, AttributeError) as ex:
         raise RuntimeError(f"identity: {_ENV_RIGHTS}: {ex}") from ex
 
@@ -1658,7 +1779,7 @@ async def _send_confirmed_cast(nc: Any, app: str, trace: str, target: str, op: s
     msg_id = _scope_key(Identity(own.name) if own is not None else UNKNOWN_CALLER, idempotency_key or "")
     headers = {_DEDUP_HEADER: msg_id} if msg_id else None
     # stream= makes the server reject the write unless the target's mailbox is the one storing it.
-    await nc.jetstream().publish(subject, _encode(e), timeout=_remaining(deadline),
+    await _jetstream(nc).publish(subject, _encode(e), timeout=_remaining(deadline),
                                  stream=stream, headers=headers)
 
 
@@ -1667,7 +1788,7 @@ async def _ensure_mailbox(nc: Any, stream: str, target: str, deadline: float) ->
     if stream in known:
         return
     try:
-        await nc.jetstream(timeout=_remaining(deadline)).stream_info(stream)
+        await _jetstream(nc, timeout=_remaining(deadline)).stream_info(stream)
     except NotFoundError as err:
         if err.err_code == _STREAM_NOT_FOUND:
             raise NotDurableError(target) from err
@@ -1833,39 +1954,76 @@ _STATUS_TIMEOUT = "408"  # expired, or other requests of the consumer wait for w
 # a cast until its ack wait is over.
 _PULL_MAX_BYTES = 8 * 1024 * 1024
 
+# The limit of the messages asked for at once when each is asked for on its own. How large they are is not
+# known beforehand, so each counts for the largest there can be. Identities exist only on the embedded
+# server, whose max_pending is the default.
+_PULL_SINGLY_MAX_BYTES = 32 * 1024 * 1024
+
+# How long (seconds) a fetch that has a message already waits for more of them. A consumer at its limit of
+# unacknowledged messages keeps a request to itself until it expires.
+_PULL_MORE_WAIT = 0.1
+
 # Room for what the server counts into a message's size besides its headers and data: the subject and
 # the ack subject.
 _PULL_OVERHEAD = 8 * 1024
 
 
-class _Puller:
-    """Fetches the messages of one pull consumer, in place of nats-py's PullSubscription.fetch, which
-    cannot limit a batch in bytes. It is for one reader: a fetch must end before the next begins.
+class _Inbox:
+    """Collects what arrives under a subject prefix that nobody else can guess. Any thrall may publish into
+    any inbox, and the name nats-py gives one can be computed from another."""
 
-    Its inbox has a random name. Any thrall may publish into any inbox, and the name nats-py gives one
-    can be computed from another."""
-
-    def __init__(self, nc: Any, stream: str, consumer: str) -> None:
+    def __init__(self, nc: Any) -> None:
         self._nc = nc
-        self._next = f"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"  # takes requests for messages
-        self._inbox = f"{nc.new_inbox()}.{secrets.token_hex(16)}."  # the subject prefix of the answers
-        self._arrived: deque = deque()  # everything that came to the inbox and no fetch has read, in order
+        self.prefix = f"{nc.new_inbox()}.{secrets.token_hex(16)}."  # of the subjects it listens on
+        self.arrived: deque = deque()  # and not read yet, in order
         self._news = asyncio.Event()  # set whenever something arrives
-        self._requests = 0  # made so far; numbers the subject of each one's answers
         self._sub: Any = None
 
-    async def open(self) -> "_Puller":
+    async def open(self) -> "_Inbox":
         # Only what was asked for arrives, so the requests are the limit. One of its own the
         # subscription would keep by dropping messages.
         self._sub = await self._nc.subscribe(
-            self._inbox + "*", cb=self._receive, pending_msgs_limit=-1, pending_bytes_limit=-1)
+            self.prefix + "*", cb=self._receive, pending_msgs_limit=-1, pending_bytes_limit=-1)
+        return self
+
+    async def close(self) -> None:
+        with contextlib.suppress(nats.errors.Error):  # a connection that is closing ends it as well
+            await self._sub.unsubscribe()
+
+    async def _receive(self, msg: Any) -> None:
+        self.arrived.append(msg)
+        self._news.set()
+
+    async def next(self, deadline: float) -> Any:
+        """The next message, or None when none comes before the deadline."""
+        while not self.arrived:
+            self._news.clear()
+            try:
+                await asyncio.wait_for(self._news.wait(), deadline - time.monotonic())
+            except asyncio.TimeoutError:
+                return None
+        return self.arrived.popleft()
+
+
+class _Puller:
+    """Fetches the messages of one pull consumer, in place of nats-py's PullSubscription.fetch, which
+    cannot limit a batch in bytes. It is for one reader: a fetch must end before the next begins."""
+
+    def __init__(self, nc: Any, stream: str, consumer: str) -> None:
+        self._nc = nc
+        self._across = nc in _owners  # the stream is in another account; see _fetch_singly
+        self._next = f"{_api_prefix(nc)}.CONSUMER.MSG.NEXT.{stream}.{consumer}"  # takes requests for messages
+        self._inbox = _Inbox(nc)
+        self._requests = 0  # made so far; numbers the subject of each one's answers
+
+    async def open(self) -> "_Puller":
+        await self._inbox.open()
         return self
 
     async def close(self) -> None:
         """End the subscription. The consumer stays; what it has handed out and nobody acknowledged is
         delivered again."""
-        with contextlib.suppress(nats.errors.Error):  # a connection that is closing ends it as well
-            await self._sub.unsubscribe()
+        await self._inbox.close()
 
     async def fetch(self, batch: int, timeout: float) -> list:
         """What the consumer has to deliver, at most batch messages. Waits up to timeout seconds for the
@@ -1876,10 +2034,12 @@ class _Puller:
         if msgs:
             return msgs
         deadline = time.monotonic() + timeout
+        if self._across:
+            return await self._fetch_singly(batch, timeout, deadline)
         request, expires = await self._request(batch, timeout, no_wait=True)
         asked_again = False
         while len(msgs) < batch:
-            m = await self._next_answer(deadline)
+            m = await self._inbox.next(deadline)
             if m is None:
                 break
             if not _is_status(m):
@@ -1889,10 +2049,7 @@ class _Puller:
                 continue  # the end of a request that an earlier fetch did not wait for
             if msgs:
                 break  # that was all there is, or all that fits
-            headers = m.headers or {}
-            status = headers.get("Status")
-            if status not in (_STATUS_NO_MESSAGES, _STATUS_TIMEOUT):
-                raise RuntimeError(f"the server refused to deliver: {status} {headers.get('Description', '')}".rstrip())
+            _raise_if_refused(m)
             now = time.monotonic()
             if now >= expires:
                 break
@@ -1904,28 +2061,48 @@ class _Puller:
             request, expires = await self._request(batch, deadline - now, no_wait=False)
         return msgs
 
-    async def _receive(self, msg: Any) -> None:
-        self._arrived.append(msg)
-        self._news.set()
+    async def _fetch_singly(self, batch: int, timeout: float, deadline: float) -> list:
+        """fetch from a stream in another account: it asks for each message on its own. To the server an
+        empty message is the end of an answer on its way between accounts, and a stored message may be
+        empty. What comes after it in a batch would be lost until the consumer delivers it again, and each
+        such loss counts as a failed delivery."""
+        earlier = self._requests
+        window = max(1, _PULL_SINGLY_MAX_BYTES // self._nc.max_payload)
+        msgs: list = []
+        await self._request(1, timeout, no_wait=False)
+        unanswered = 1
+        more = True  # until a request comes back without a message
+        while unanswered > 0:
+            m = await self._inbox.next(deadline)
+            if m is None:
+                break
+            if _is_status(m):
+                if int(m.subject[len(self._inbox.prefix):]) <= earlier:
+                    continue  # the end of a request that an earlier fetch did not wait for
+                unanswered -= 1
+                more = False
+                if not msgs:
+                    _raise_if_refused(m)
+                continue
+            unanswered -= 1
+            msgs.append(m)
+            # Ask for more as the answers come, half a window at a time.
+            if not more or unanswered > window / 2:
+                continue
+            # The requests on the way have a claim on what the last message says is pending behind it.
+            for _ in range(unanswered, min(window, batch - len(msgs), m.metadata.num_pending)):
+                await self._request(1, _PULL_MORE_WAIT, no_wait=True)
+                unanswered += 1
+        return msgs
 
     def _take(self, batch: int) -> list:
         """The messages that are here already, at most batch of them."""
         msgs: list = []
-        while self._arrived and len(msgs) < batch:
-            m = self._arrived.popleft()
+        while self._inbox.arrived and len(msgs) < batch:
+            m = self._inbox.arrived.popleft()
             if not _is_status(m):
                 msgs.append(m)
         return msgs
-
-    async def _next_answer(self, deadline: float) -> Any:
-        """The next message or word of the server's, or None when none comes before the deadline."""
-        while not self._arrived:
-            self._news.clear()
-            try:
-                await asyncio.wait_for(self._news.wait(), deadline - time.monotonic())
-            except asyncio.TimeoutError:
-                return None
-        return self._arrived.popleft()
 
     async def _request(self, batch: int, timeout: float, no_wait: bool) -> tuple[str, float]:
         """Ask the consumer for messages. Returns the subject under which the server reports on the
@@ -1934,7 +2111,7 @@ class _Puller:
         wait = timeout * 0.9
         body = {"batch": batch, "max_bytes": self._max_bytes(), "expires": int(wait * 1_000_000_000), "no_wait": no_wait}
         self._requests += 1
-        subject = f"{self._inbox}{self._requests}"
+        subject = f"{self._inbox.prefix}{self._requests}"
         expires = time.monotonic() + wait
         await self._nc.publish(self._next, json.dumps(body).encode(), reply=subject)
         return subject, expires
@@ -1948,6 +2125,14 @@ def _is_status(msg: Any) -> bool:
     """Tell a word of the server's about a request from a message of the stream. Each of them may carry
     a Status header and no data, but only a message of the stream says where it is to be acknowledged."""
     return not msg.reply
+
+
+def _raise_if_refused(status: Any) -> None:
+    """Raise when the server ended a request for another reason than that there is nothing to deliver."""
+    headers = status.headers or {}
+    code = headers.get("Status")
+    if code not in (_STATUS_NO_MESSAGES, _STATUS_TIMEOUT):
+        raise RuntimeError(f"the server refused to deliver: {code} {headers.get('Description', '')}".rstrip())
 
 
 # Durable consumer tuning (mirrors the Go/TS SDKs). Fetching a batch amortizes the per-message
@@ -2010,12 +2195,11 @@ class _DurableConsumer:
 
     async def run(self) -> None:
         """Fetch and handle casts until the mailbox closes."""
-        psub = await self._subscribe()
-        if psub is None:
+        if not await self._attach():
             return
-        self._ledger = await _DeliveryLedger.open(self._nc.jetstream(), self._app, self._name,
+        self._ledger = await _DeliveryLedger.open(_jetstream(self._nc), self._app, self._name,
                                                   self._ledger.max_deliver, self._log)
-        ack_wait = await self._ack_wait(psub)
+        ack_wait = await self._ack_wait()
         try:
             casts = await _Puller(self._nc, _stream(self._app, self._name), self._name).open()
         except Exception as ex:  # noqa: BLE001
@@ -2044,11 +2228,18 @@ class _DurableConsumer:
             reporter.cancel()
             await casts.close()
 
-    async def _subscribe(self) -> Any:
-        """Create the durable consumer, or attach to the one that exists; None when neither works."""
+    async def _attach(self) -> bool:
+        """Create the durable consumer, or attach to the one that exists; False when neither works. With
+        an identity the lord has created it and the thrall may not: a consumer can be told to deliver
+        anywhere in the account of its stream."""
         try:
-            return await self._nc.jetstream().pull_subscribe(
-                _receive_subject(self._nc, _sub_cast(self._app, self._name)),
+            if self._nc is None:
+                raise NoStorageError
+            if self._nc in _owners:
+                await self._consumer_info()
+                return True
+            await _jetstream(self._nc).pull_subscribe(
+                _sub_cast(self._app, self._name),
                 durable=self._name,
                 stream=_stream(self._app, self._name),
                 config=ConsumerConfig(
@@ -2057,15 +2248,19 @@ class _DurableConsumer:
                     max_ack_pending=_DURABLE_MAX_ACK_PENDING,
                 ),
             )
+            return True
         except Exception as ex:  # noqa: BLE001
             self._log.error("durable consumer setup failed", err=repr(ex))
-            return None
+            return False
 
-    async def _ack_wait(self, psub: Any) -> float:
+    async def _consumer_info(self) -> ConsumerInfo:
+        return await _jetstream(self._nc).consumer_info(_stream(self._app, self._name), self._name)
+
+    async def _ack_wait(self) -> float:
         """The consumer's own ack wait in seconds (nats-py converts it from nanoseconds), or the
         default when it cannot be read."""
         try:
-            ack_wait = (await psub.consumer_info()).config.ack_wait
+            ack_wait = (await self._consumer_info()).config.ack_wait
         except Exception as ex:  # noqa: BLE001
             self._log.warn("reading the durable consumer's ack wait failed, assuming the default",
                            err=repr(ex), ack_wait_s=_DURABLE_ACK_WAIT)
@@ -2389,7 +2584,8 @@ class Client:
     immutable. Mirrors the Go SDK's Client."""
 
     def __init__(self, nc: Any, app: str, trace: str = "") -> None:
-        self._nc = nc
+        # nc may be the ctx.nats of a thrall, whose calls go over another connection when it has the kv grant.
+        self._nc = _links_of(nc).bus
         self.app = app
         self._trace = trace
 
@@ -2522,8 +2718,8 @@ class Ctx:
     # caller is who sent the message being handled, as the bus enforced it: caller.is_("runner"),
     # caller.name, caller.operator, or str(caller) for a log. It is unknown on the Ctx from init, for a
     # timer of the thrall's own, and whenever identities are off; never is it a name the sender merely
-    # claimed. The limits are in the manifest: a thrall with a right that makes it a trusted one (durable,
-    # a rebuilt event log, the grants kv and spawn) could still send under a foreign name.
+    # claimed. The limit is in the manifest: a thrall granted spawn runs any command, so it could get to
+    # the key of another and send under its name.
     caller: Identity = UNKNOWN_CALLER
     # _deadline is the instant (Unix ms) the sender of the message being handled stops waiting for
     # it: the deadline of a call, None for anything else (a cast, a timer, an event, the Ctx from
@@ -2546,7 +2742,7 @@ class Ctx:
     def _client(self) -> Client:
         """This thrall's view of the ether: its connection and app, carrying the trace of the
         message the Ctx belongs to (none, on the Ctx from init)."""
-        return Client(self.nats, self.app, self.trace)
+        return Client(_links_of(self.nats).bus, self.app, self.trace)
 
     async def call(self, target: str, op: str, payload: Any = None, timeout: float = 5.0,
                    idempotency_key: str | None = None, app: str | None = None,
@@ -2585,7 +2781,7 @@ class Ctx:
         DuplicateAppend instead, for a caller that must know whether its bytes were stored
         (e.g. one that chains state to the log). Without dedup_key no duplicate can occur, so
         reject_duplicate changes nothing."""
-        js = self.nats.jetstream()
+        js = _jetstream(_links_of(self.nats).bus)
         headers = {_DEDUP_HEADER: dedup_key} if dedup_key else None
         ack = await js.publish(_sub_evt(self.app, self.name), _encode(event), headers=headers)
         if reject_duplicate and ack.duplicate:
@@ -2594,12 +2790,12 @@ class Ctx:
     async def start_child(self, spec: SpawnSpec, timeout: float = 5.0) -> str:
         # Ask the lord to spawn a new thrall at runtime - a child not in the manifest.
         # The lord supervises it one_for_one, outside any group strategy. Returns its name.
-        reply = await _lord_control(self.nats, "spawn", spec._payload(), timeout)
+        reply = await _lord_control(_links_of(self.nats).bus, "spawn", spec._payload(), timeout)
         return reply["name"]
 
     async def stop_child(self, name: str, timeout: float = 5.0) -> None:
         # Ask the lord to drain and stop a dynamic child started via start_child.
-        await _lord_control(self.nats, "stop", {"name": name}, timeout)
+        await _lord_control(_links_of(self.nats).bus, "stop", {"name": name}, timeout)
 
 
 @dataclass
@@ -2683,8 +2879,9 @@ async def start(defn: ThrallDef) -> None:
 
     log = new_logger(component="thrall", app=app, name=name)
     mailbox = _Mailbox(_MailboxLimits.from_env(), log)
-    nc = await _connect(url, name, _nats_error_cb(mailbox))
-    ctx = Ctx(nats=nc, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
+    links = await _connect(url, name, _nats_error_cb(mailbox))
+    nc = links.bus
+    ctx = Ctx(nats=links.app, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
     state = await _maybe(defn.init(ctx))
 
     stop = asyncio.Event()
@@ -2904,7 +3101,7 @@ async def start(defn: ThrallDef) -> None:
             async for _msg in info_sub.messages:
                 pass  # TODO handle_info
 
-        consumer = asyncio.create_task(_DurableConsumer(nc, app, name, mailbox, log, process_cast).run())
+        consumer = asyncio.create_task(_DurableConsumer(links.storage, app, name, mailbox, log, process_cast).run())
         tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast, nc in _owners)))
         tasks.append(asyncio.create_task(info_loop()))
         tasks.append(consumer)
@@ -2919,8 +3116,8 @@ async def start(defn: ThrallDef) -> None:
 
     async def ctl_loop() -> None:
         async for msg in ctl_sub.messages:
-            e = _decode(msg.data)
-            if e.get("op") in ("drain", "shutdown"):
+            order = _stop_order(msg.data)
+            if order:
                 # Stop reading first, as the Go SDK does: with the mailbox closed and the
                 # subscriptions gone nothing new is taken (a caller is told at once that nobody is
                 # listening, instead of waiting for a reply that will not come). Then finish all the
@@ -2938,7 +3135,7 @@ async def start(defn: ThrallDef) -> None:
                     await pool.drain()
                 async with lock:
                     if defn.terminate:
-                        defn.terminate(e.get("op"), state)
+                        defn.terminate(order, state)
                 await nc.flush()
                 stop.set()
                 return
@@ -2964,7 +3161,7 @@ async def start(defn: ThrallDef) -> None:
     await stop.wait()
     for t in tasks:
         t.cancel()
-    await nc.drain()
+    await links.drain()
 
 
 def run(defn: ThrallDef) -> None:
@@ -3453,8 +3650,9 @@ async def start_fsm(defn: FSM) -> None:
 
     log = new_logger(component="thrall", app=app, name=name)
     mailbox = _Mailbox(_MailboxLimits.from_env(), log)
-    nc = await _connect(url, name, _nats_error_cb(mailbox))
-    ctx = Ctx(nats=nc, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
+    links = await _connect(url, name, _nats_error_cb(mailbox))
+    nc = links.bus
+    ctx = Ctx(nats=links.app, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
     data = await _maybe(defn.init(ctx))
     m = _Machine(defn, ctx, data, log, mailbox)
     m.arm_initial()
@@ -3496,7 +3694,7 @@ async def start_fsm(defn: FSM) -> None:
             async for _msg in info_sub.messages:
                 pass  # info is out-of-band; not an FSM event yet
 
-        consumer = asyncio.create_task(_DurableConsumer(nc, app, name, mailbox, log, durable_cast).run())
+        consumer = asyncio.create_task(_DurableConsumer(links.storage, app, name, mailbox, log, durable_cast).run())
         tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast, nc in _owners)))
         tasks.append(asyncio.create_task(info_loop()))
         tasks.append(consumer)
@@ -3509,8 +3707,8 @@ async def start_fsm(defn: FSM) -> None:
 
     async def ctl_loop() -> None:
         async for msg in ctl_sub.messages:
-            e = _decode(msg.data)
-            if e.get("op") in ("drain", "shutdown"):
+            order = _stop_order(msg.data)
+            if order:
                 # As start does: stop taking events in, handle every event already admitted (of a
                 # durable batch, the event in hand), then let the machine settle before terminate
                 # sees its final state.
@@ -3522,7 +3720,7 @@ async def start_fsm(defn: FSM) -> None:
                     await asyncio.wait((consumer,))
                 await m.quiesce()
                 if defn.terminate:
-                    defn.terminate(e.get("op"), m.state(), m.data)
+                    defn.terminate(order, m.state(), m.data)
                 stop.set()
                 return
 
@@ -3547,7 +3745,7 @@ async def start_fsm(defn: FSM) -> None:
     await stop.wait()
     for t in tasks:
         t.cancel()
-    await nc.drain()
+    await links.drain()
 
 
 def run_fsm(defn: FSM) -> None:
@@ -3648,8 +3846,9 @@ async def start_event(defn: EventManager) -> None:
 
     log = new_logger(component="thrall", app=app, name=name)
     mailbox = _Mailbox(_MailboxLimits.from_env(), log)
-    nc = await _connect(url, name, _nats_error_cb(mailbox))
-    ctx = Ctx(nats=nc, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
+    links = await _connect(url, name, _nats_error_cb(mailbox))
+    nc = links.bus
+    ctx = Ctx(nats=links.app, name=name, app=app, log=log, singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
     states: dict = {}
     for hname, h in defn.handlers.items():
         states[hname] = await _maybe(h.init(ctx)) if h.init is not None else None
@@ -3693,7 +3892,7 @@ async def start_event(defn: EventManager) -> None:
             async for _msg in info_sub.messages:
                 pass  # info is out-of-band; not an event yet
 
-        consumer = asyncio.create_task(_DurableConsumer(nc, app, name, mailbox, log, durable_cast).run())
+        consumer = asyncio.create_task(_DurableConsumer(links.storage, app, name, mailbox, log, durable_cast).run())
         tasks.append(asyncio.create_task(_read_mailbox(call_sub, mailbox, log, on_call, on_cast, nc in _owners)))
         tasks.append(asyncio.create_task(info_loop()))
         tasks.append(consumer)
@@ -3706,8 +3905,8 @@ async def start_event(defn: EventManager) -> None:
 
     async def ctl_loop() -> None:
         async for msg in ctl_sub.messages:
-            e = _decode(msg.data)
-            if e.get("op") in ("drain", "shutdown"):
+            order = _stop_order(msg.data)
+            if order:
                 # As start does: stop taking events in and let every handler see each event already
                 # admitted (of a durable batch, the event in hand) before terminate.
                 mailbox.close()
@@ -3717,7 +3916,7 @@ async def start_event(defn: EventManager) -> None:
                 if consumer is not None:
                     await asyncio.wait((consumer,))
                 if defn.terminate:
-                    defn.terminate(e.get("op"))
+                    defn.terminate(order)
                 stop.set()
                 return
 
@@ -3744,7 +3943,7 @@ async def start_event(defn: EventManager) -> None:
     await stop.wait()
     for t in tasks:
         t.cancel()
-    await nc.drain()
+    await links.drain()
 
 
 def run_event(defn: EventManager) -> None:
@@ -3784,20 +3983,20 @@ async def rebuild(ctx: "Ctx", initial: Any, fold: Callable) -> Any:
 async def _replay_event_log(ctx: "Ctx", initial: Any, fold: Callable, fetch_timeout: float) -> Any:
     """rebuild with the fetch timeout as a parameter, so tests of a stalled or cut-short replay
     need not sit out the production wait."""
-    own = _owners.get(ctx.nats)
+    links = _links_of(ctx.nats)
+    own = _owners.get(links.bus)
     if own is not None:
         own.check_replay()
-    js = ctx.nats.jetstream()
+    if links.storage is None:
+        raise NoStorageError
     stream = _stream_evt(ctx.app, ctx.name)
-    try:
-        info = await js.stream_info(stream)
-    except Exception as ex:  # noqa: BLE001
-        raise RuntimeError(f"event log stream {stream} (is event_log enabled?): {ex}")
-    last = info.state.last_seq
-    # Nothing to replay: an empty log, or one whose retention has purged every message.
-    if last == 0 or info.state.messages == 0:
+    if own is not None:
+        return await _replay_directly(links.storage, stream, initial, fold, fetch_timeout)
+    last = await _end_of_log(links.storage, stream)
+    if last == 0:
         return initial
 
+    js = links.storage.jetstream()
     psub = await js.pull_subscribe(
         _sub_evt(ctx.app, ctx.name),
         durable=None,  # ephemeral: a one-shot replay consumer
@@ -3814,7 +4013,7 @@ async def _replay_event_log(ctx: "Ctx", initial: Any, fold: Callable, fetch_time
         # The log emptied between the stream info and the consumer (purged or deleted meanwhile).
         if _replay_drained(consumer, 0):
             return initial
-        events = await _Puller(ctx.nats, stream, consumer.name).open()
+        events = await _Puller(links.storage, stream, consumer.name).open()
         state = initial
         seq = 0  # stream sequence of the last folded event
         delivered = 0  # consumer (delivery) sequence of the last folded event
@@ -3870,6 +4069,74 @@ def _replay_drained(consumer: ConsumerInfo, delivered: int) -> bool:
     return consumer.num_pending == 0 and consumer.delivered.consumer_seq == delivered
 
 
+async def _end_of_log(nc: Any, stream: str) -> int:
+    """The sequence of the last event, or 0 when there is nothing to replay: an empty log, or one whose
+    retention has purged every message."""
+    try:
+        state = (await _jetstream(nc).stream_info(stream)).state
+    except Exception as ex:  # noqa: BLE001
+        raise RuntimeError(f"event log stream {stream} (is event_log enabled?): {ex}") from ex
+    return state.last_seq if state.messages else 0
+
+
+# What the server says in the status of an answer to a direct read that carries no event.
+_STATUS_NO_MORE = "204"  # the end of a batch
+_STATUS_NO_EVENTS = "404"  # nothing at the asked sequence or after it
+
+
+async def _replay_directly(nc: Any, stream: str, initial: Any, fold: Callable, idle_timeout: float) -> Any:
+    """The replay of a thrall with an identity. It asks for the events from a sequence on: it may not
+    create a consumer (see _DurableConsumer._attach). Nothing is kept on the server, so it does not matter
+    how long the thrall takes over an event. Mirrors the Go SDK's replay.go."""
+    last = await _end_of_log(nc, stream)
+    if last == 0:
+        return initial
+
+    state = initial
+    seq = 0  # stream sequence of the last folded event
+    try:
+        # No more than one batch is on the way, so the requests are the limit of what waits in the inbox.
+        answers = await _Inbox(nc).open()
+    except Exception as ex:  # noqa: BLE001
+        raise ReplayIncomplete(stream, seq, last, f"fetch: {ex!r}") from ex
+    try:
+        while True:
+            request = {"seq": seq + 1, "batch": _REPLAY_BATCH, "max_bytes": _PULL_MAX_BYTES}
+            try:
+                await nc.publish(f"{_STATE_API}.DIRECT.GET.{stream}", json.dumps(request).encode(),
+                                 reply=answers.prefix + "replay")
+            except Exception as ex:  # noqa: BLE001  (lost connection)
+                raise ReplayIncomplete(stream, seq, last, f"fetch: {ex!r}") from ex
+            previous = 0  # the event before this one in the batch, 0 for the first
+            while True:
+                m = await answers.next(time.monotonic() + idle_timeout)
+                if m is None:
+                    raise ReplayIncomplete(stream, seq, last, f"no event for {idle_timeout} s")
+                headers = m.headers or {}
+                is_event = "Nats-Sequence" in headers
+                status = headers.get("Status")
+                if not is_event:
+                    if status == _STATUS_NO_EVENTS:
+                        return state  # the rest was deleted meanwhile
+                    if status != _STATUS_NO_MORE:
+                        raise ReplayIncomplete(stream, seq, last, "the server refused to read: "
+                                               f"{status} {headers.get('Description', '')}".rstrip())
+                # Each answer names the one before it, so an event lost on the way does not go unnoticed.
+                before = headers.get("Nats-Last-Sequence")
+                if before != str(previous):
+                    raise ReplayIncomplete(stream, seq, last, f"event {before} did not arrive")
+                if not is_event:
+                    if headers.get("Nats-Num-Pending") == "0":
+                        return state
+                    break
+                state = await _maybe(fold(json.loads(m.data), state))
+                seq = previous = int(headers["Nats-Sequence"])
+                if seq >= last:
+                    return state
+    finally:
+        await answers.close()
+
+
 # --- edge behaviour (mirrors the Go StartEdge and TS startEdge) ---
 # Edge is the fourth thrall shape in the SDK, alongside the GenServer (start), the FSM (start_fsm) and
 # the EventManager (start_event) - but unlike them it is NOT a behaviour: it has no mailbox. An edge owns
@@ -3920,8 +4187,9 @@ async def start_edge(defn: EdgeDef) -> None:
     if defn.run is None:
         raise RuntimeError(f"edge {name}: run is required")
 
-    nc = await _connect(url, name)
-    ctx = Ctx(nats=nc, name=name, app=app, log=new_logger(component="thrall", app=app, name=name), singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
+    links = await _connect(url, name)
+    nc = links.bus
+    ctx = Ctx(nats=links.app, name=name, app=app, log=new_logger(component="thrall", app=app, name=name), singleton_epoch=(_fence_config_from_env() or {}).get("epoch", 0))
 
     if defn.init is not None:
         await _maybe(defn.init(ctx))
@@ -3953,8 +4221,8 @@ async def start_edge(defn: EdgeDef) -> None:
         # Controlled shutdown from the lord. Unlike the other behaviours (which stop their mailbox and
         # terminate), the edge only signals stop and drains gracefully below.
         async for msg in ctl_sub.messages:
-            e = _decode(msg.data)
-            if e.get("op") in ("drain", "shutdown"):
+            order = _stop_order(msg.data)
+            if order:
                 stop.set()
                 return
 
@@ -3977,7 +4245,7 @@ async def start_edge(defn: EdgeDef) -> None:
         await run_task
         for t in tasks:
             t.cancel()
-        await nc.drain()
+        await links.drain()
         raise err
 
     try:
@@ -4002,7 +4270,7 @@ async def start_edge(defn: EdgeDef) -> None:
         stop_task.cancel()
         for t in tasks:
             t.cancel()
-        await nc.drain()
+        await links.drain()
         if run_err is not None:
             raise run_err
         return
@@ -4014,7 +4282,7 @@ async def start_edge(defn: EdgeDef) -> None:
     await run_task
     for t in tasks:
         t.cancel()
-    await nc.drain()
+    await links.drain()
 
 
 def run_edge(defn: EdgeDef) -> None:
@@ -4055,7 +4323,7 @@ class SSEStream:
     imported lazily (in serve_client), so the SDK does not require aiohttp for non-SSE thralls."""
 
     def __init__(self, ctx: "Ctx"):
-        self._nc = ctx.nats
+        self._nc = _links_of(ctx.nats).bus
         self._closed = asyncio.Event()
 
     def close(self) -> None:

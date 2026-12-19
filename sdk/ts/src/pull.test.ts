@@ -68,7 +68,7 @@ function open(stream: string, consumer: string): Puller {
 }
 
 // inside shows what a test cannot see from outside.
-const inside = (p: Puller) => p as unknown as { next: string; inbox: string; requests: number; arrived: Msg[]; maxBytes(): number };
+const inside = (p: Puller) => p as unknown as { next: string; inbox: { prefix: string; arrived: Msg[] }; requests: number; maxBytes(): number };
 
 const store = async (...data: string[]) => {
   for (const d of data) await nc.jetstream().publish("s", d);
@@ -163,7 +163,7 @@ test.skipIf(!hasServer)("what was on its way when a fetch gave up belongs to the
     if (n === 1) setTimeout(() => nc.publish(request.reply!, "late", { reply: "ack.x" }), 200);
   });
   expect((await fetched(10, 100, answers.puller)).data).toEqual([]);
-  while (inside(answers.puller).arrived.length === 0) await Bun.sleep(5);
+  while (inside(answers.puller).inbox.arrived.length === 0) await Bun.sleep(5);
   expect((await fetched(10, 10_000, answers.puller)).data).toEqual(["late"]);
   expect(answers.asked.length).toBe(1);
 });
@@ -202,7 +202,7 @@ test.skipIf(!hasServer)("the largest message the server takes fits into a batch"
 });
 
 test.skipIf(!hasServer)("the inbox cannot be guessed", () => {
-  const secrets = [puller, open("S", "c")].map((p) => inside(p).inbox.match(/^_INBOX\.([0-9a-f]{32})\.$/)?.[1]);
+  const secrets = [puller, open("S", "c")].map((p) => inside(p).inbox.prefix.match(/^_INBOX\.([0-9a-f]{32})\.$/)?.[1]);
   expect(secrets[0]).toBeDefined();
   expect(secrets[1]).toBeDefined();
   expect(secrets[0]).not.toBe(secrets[1]);

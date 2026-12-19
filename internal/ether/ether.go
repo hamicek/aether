@@ -284,6 +284,7 @@ type Ether struct {
 	mode      string
 	srv       *natsserver.Server // embedded mode only
 	nc        *nats.Conn
+	state     *nats.Conn // where the runtime's streams are; nc itself unless identities are on
 	url       string
 	storeDir  string // JetStream storage (embedded)
 	ephemeral bool   // true -> storeDir is a temp dir we own and remove on Stop
@@ -318,6 +319,9 @@ func Start(ctx context.Context, cfg Config, opts ...StartOption) (*Ether, error)
 	var so startOptions
 	for _, opt := range opts {
 		opt(&so)
+	}
+	if so.identities && so.app == "" {
+		return nil, errors.New("identities need the name of the app")
 	}
 	if so.identities && (cfg.Mode == "external" || cfg.Leaf != nil || cfg.Security != nil) {
 		return nil, errors.New("identities need the plain embedded bus")
@@ -413,9 +417,6 @@ func startEmbedded(_ context.Context, cfg Config, so startOptions) (*Ether, erro
 		cleanup()
 		return nil, err
 	}
-	if identities != nil {
-		identities.srv = srv
-	}
 	go srv.Start()
 	if !srv.ReadyForConnections(5 * time.Second) {
 		cleanup()
@@ -438,22 +439,19 @@ func startEmbedded(_ context.Context, cfg Config, so startOptions) (*Ether, erro
 		}
 		connOpts = append(connOpts, secure...)
 	}
+	var nc, state *nats.Conn
 	if identities != nil {
-		own, err := identities.lordOptions()
-		if err != nil {
-			srv.Shutdown()
-			cleanup()
-			return nil, err
-		}
-		connOpts = append(connOpts, own...)
+		nc, state, err = identities.connectLord(srv, so.app)
+	} else {
+		nc, err = nats.Connect(url, connOpts...)
+		state = nc
 	}
-	nc, err := nats.Connect(url, connOpts...)
 	if err != nil {
 		srv.Shutdown()
 		cleanup()
 		return nil, err
 	}
-	return &Ether{mode: "embedded", srv: srv, nc: nc, url: url, storeDir: storeDir, ephemeral: ephemeral, identities: identities}, nil
+	return &Ether{mode: "embedded", srv: srv, nc: nc, state: state, url: url, storeDir: storeDir, ephemeral: ephemeral, identities: identities}, nil
 }
 
 func startExternal(_ context.Context, cfg Config) (*Ether, error) {
@@ -471,11 +469,15 @@ func startExternal(_ context.Context, cfg Config) (*Ether, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Ether{mode: "external", nc: nc, url: cfg.URL}, nil
+	return &Ether{mode: "external", nc: nc, state: nc, url: cfg.URL}, nil
 }
 
-// Conn returns the system NATS connection (lord, registry, observability).
+// Conn returns the system NATS connection: the calls, the heartbeats and the lord's own messages.
 func (e *Ether) Conn() *nats.Conn { return e.nc }
+
+// State returns the connection to the runtime's streams and buckets. With identities on they are in an
+// account of their own and Conn does not see them; otherwise it is the same connection.
+func (e *Ether) State() *nats.Conn { return e.state }
 
 // Identities returns the issuer of this bus's identities, nil when they are off.
 func (e *Ether) Identities() *Identities { return e.identities }
@@ -512,6 +514,9 @@ func (e *Ether) Reload(cfg Config) error {
 func (e *Ether) Stop() {
 	if e.nc != nil {
 		_ = e.nc.Drain()
+	}
+	if e.state != nil && e.state != e.nc {
+		_ = e.state.Drain()
 	}
 	if e.srv != nil {
 		e.srv.Shutdown()
