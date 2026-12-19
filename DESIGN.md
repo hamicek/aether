@@ -978,9 +978,16 @@ reimplement it. Auth splits into three layers with a clear boundary:
   permission-restricted to the lord/thrall users under network exposure (ordinary clients deny them).
   The generated operator role also denies JetStream administration, stream snapshots and every
   consumer access: `$JS.API.STREAM.{CREATE,RESTORE,DELETE,PURGE,UPDATE,MSG.DELETE,SNAPSHOT}.*`,
-  `$JS.API.STREAM.TEMPLATE.CREATE.*`, `$JS.API.CONSUMER.CREATE.>`,
-  `$JS.API.CONSUMER.{DURABLE.CREATE,MSG.NEXT,DELETE}.*.*`, `$JS.ACK.>`, and appends to event logs
-  (`aether.*.*.evt`). Every piece of runtime state (registry, fencing leases, delivery ledger,
+  `$JS.API.STREAM.TEMPLATE.CREATE.*` (gone from the embedded server, not from older ones),
+  `$JS.API.CONSUMER.CREATE.>`,
+  `$JS.API.CONSUMER.{DURABLE.CREATE,MSG.NEXT,DELETE,PAUSE,RESET,UNPIN}.*.*`, `$JS.ACK.>`, and appends
+  to event logs (`aether.*.*.evt`). A paused consumer hands the thrall no casts, and one reset to a
+  later sequence skips them, after which the server drops them from the mailbox. Cluster administration
+  (`$JS.API.{STREAM,CONSUMER}.{PEER,LEADER}.>`, `$JS.API.STREAM.CANCEL_MOVE.*`,
+  `$JS.API.{META,SERVER,ACCOUNT}.>`) is denied as well, so of the JetStream API the operator has only
+  what reads. The role denies by name, so a request that a newer server adds would be open to it: a test
+  goes through every request the embedded server knows and fails on one that is neither denied nor
+  listed as a read. Every piece of runtime state (registry, fencing leases, delivery ledger,
   durable mailboxes, event logs) lives in a stream, and since a stream name is one subject token
   that no wildcard can match by prefix, the deny covers every stream. Creation is denied because
   JetStream acts through its own internal client, outside publish permissions: a stream's
@@ -1008,22 +1015,22 @@ reimplement it. Auth splits into three layers with a clear boundary:
   against a deliberate misuse of the operator or thrall identity; the boundary that would hold is a
   separate NATS account (§14). An operator-authored policy for an external bus should deny the same
   subjects to its operator users, `$JS.API.CONSUMER.CREATE.>` and `$JS.API.STREAM.SNAPSHOT.*`
-  included (the reply-subject limit holds there too, and a server older than 2.14.11 or 2.15.3 does not
-  even refuse a reply to the JetStream API, §14), and where JetStream domains are in play (a hub
-  with leaf spokes) the domain-prefixed form `$JS.*.API.>` as well, since a request for a spoke's
-  domain crosses the leaf connection.
+  included (the reply-subject limit holds there too, and a server older than 2.14.10, or 2.15.3 in the
+  2.15 line, does not even refuse a reply to the JetStream API, §14), and where JetStream domains are
+  in play (a hub with leaf spokes) the domain-prefixed form `$JS.*.API.>` as well, since a request for
+  a spoke's domain crosses the leaf connection.
 - **Thrall vs thrall (`[identity]`)** - the roles above still give all thralls one identity. With
   identities on, the lord mints an nkey for every process it starts and the embedded server asks the
-  lord about every connection, so a key can be added (a runtime child) or withdrawn (its end, which also closes its connections) without a
-  reload. The permissions are an **allow-list** derived from the manifest entry: send to the listed
-  targets under its own name, answer into inboxes, its own heartbeat and event log, read the fencing
-  leases. Decisions:
+  lord about every connection, so a key can be added (a runtime child) or withdrawn (its end, which
+  also closes its connections) without a reload. The permissions are an **allow-list** derived from the
+  manifest entry: send to the listed targets under its own name, answer into inboxes, its own heartbeat
+  and event log, read the fencing leases. Decisions:
   - *The subject is the proof, not the envelope.* The server checks the subject, so the receiver takes
     the caller from it and drops a message whose envelope names another kind or operation. Otherwise
     the right to one operation would open all of them.
-  - *Replies go only into an inbox of the caller.* The server checks reply subjects only against `$JS.`, so a
-    receiver that answered anywhere would publish its reply, with its own rights, wherever the caller
-    asked. The lord, which may publish anywhere, checks the same.
+  - *Replies go only into an inbox of the caller.* The server checks reply subjects only against
+    `$JS.`, so a receiver that answered anywhere would publish its reply, with its own rights, wherever
+    the caller asked. The lord, which may publish anywhere, checks the same.
   - *Every request has an inbox of its own with 128 random bits in its name.* Everyone may publish into
     every inbox, and nats.go derives the reply subjects of one connection from a generator whose state
     can be computed from a single one of them: a thrall that was called once could answer later calls
@@ -2182,16 +2189,16 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   and the account boundary below.
 - **An account boundary against a deliberate misuse of a role identity.** Subject
   permissions check the subject a client publishes to, not the reply subject of its request (a server
-  from 2.14.11 or 2.15.3 on refuses those under `$JS.`, so streams cannot be deleted that way), and
-  JetStream answers every request (API response, PubAck, direct get) from its internal client onto
-  that reply subject. So an operator or a thrall can still have server-generated content or a
-  message it stored published onto `aether._lord.ctl`, a per-thrall ctl or heartbeat subject, the
+  from 2.14.10 on, or 2.15.3 in the 2.15 line, refuses those under `$JS.`, so streams
+  cannot be deleted that way), and JetStream answers every request (API response, PubAck, direct get)
+  from its internal client onto that reply subject. So an operator or a thrall can still have
+  server-generated content or a message it stored published onto `aether._lord.ctl`, a per-thrall ctl or heartbeat subject, the
   lifecycle events, a runtime KV bucket or an event log (§11b lists the consequences, from a
   liveness lease overwritten to a stored spawn delivered to the lord). No subject rule can express
   this; the boundary that holds is a separate NATS account for the runtime state and the lord's
   control subjects, exporting to the clients' account only what they legitimately use (the data
-  plane, reads of the state). That is a design of its own, not built yet; until then the role tier guards against mistakes, not against an attacker holding
-  the operator or thrall identity.
+  plane, reads of the state). That is a design of its own, not built yet; until then the role tier
+  guards against mistakes, not against an attacker holding the operator or thrall identity.
 - **Cross-node placement and scheduling - deliberately outside aether.** Which node runs what,
   re-placement on node failure, capacity-aware scheduling and scaling an instance count across nodes
   are **not** aether's job: they are scheduling *policy*, the deployer / orchestrator's domain, not a

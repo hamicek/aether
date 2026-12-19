@@ -125,13 +125,13 @@ Still open:
   dangerous subjects (so JetStream and KV keep working); a stricter allow-list is not attempted.
   (Thrall identities do use one.)
 - **An account boundary for runtime state.** The server keeps the answers to requests off JetStream's
-  own subjects, but holds no other reply subject against the publish permissions, and JetStream answers every request (API response, PubAck, direct
-  get) from its internal client onto it, so an operator or a thrall can still have server-generated
-  content or a message it stored published onto the lord's control subjects, a runtime KV bucket or
-  an event log. That holds for
-  thrall identities too: they protect names, not state. Subject permissions cannot close this; a separate NATS account for the runtime state
-  and the lord's control subjects can. Until it exists the role tier guards against mistakes, not
-  against a deliberate misuse of the operator or thrall identity.
+  own subjects, but holds no other reply subject against the publish permissions, and JetStream
+  answers every request (API response, PubAck, direct get) from its internal client onto it, so an
+  operator or a thrall can still have server-generated content or a message it stored published onto
+  the lord's control subjects, a runtime KV bucket or an event log. That holds for thrall identities
+  too: they protect names, not state. Subject permissions cannot close this; a separate NATS account
+  for the runtime state and the lord's control subjects can. Until it exists the role tier guards
+  against mistakes, not against a deliberate misuse of the operator or thrall identity.
 
 ## Testing
 
