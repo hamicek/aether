@@ -1556,8 +1556,9 @@ and lets each do only what its manifest entry says:
   change or delete any of it, nor touch what belongs to another.
 - **`kv` opens a JetStream of the app**, apart from the runtime's. `ctx.NATS` (`ctx.nats`) of such a thrall
   leads there, so KV and streams work as usual, and everybody with the grant shares them. Calls go through
-  `ctx.Call` and `ctx.Cast`; the subjects of the thralls are not on that connection. Without the grant the
-  connection is that of the calls, and JetStream does not answer on it.
+  `ctx.Call` and `ctx.Cast`; the subjects of the thralls are not on that connection. A `Client` made from it
+  finds the right one by itself. Without the grant the connection is that of the calls, and JetStream does
+  not answer on it.
 - **The operator CLI** has an identity of its own, `_operator`. `aether up` keeps its key in
   `.aether-operator.nk` (mode 0600, removed when the node ends) next to `.aether-endpoint`: whoever can read that
   file may call every thrall.
@@ -1570,6 +1571,9 @@ What this does not give you:
 - **A thrall can make noise.** It can have the server send an answer of JetStream's to another thrall or
   to the lord. It does not choose the content, so nobody takes it for a call, but as a heartbeat it counts:
   a thrall that hangs could be kept from being restarted that way.
+- **A thrall sees who casts to those it may call.** Whoever may call a thrall with `durable = true` may ask
+  for the state of its mailbox, and the answer can list the waiting casts by subject: who sent which
+  operation, without the content. With `calls = ["*"]` that holds for every stream of the runtime.
 - **Nothing here limits how much a thrall takes.** One can flood the server with requests or fill the disk
   through its own event log. Set the limits of the streams for that.
 - **A confirmed cast can be blocked on purpose.** A mailbox drops a second message with the same id, and
@@ -1595,7 +1599,10 @@ need nothing more. **Upgrade the lord and the SDKs together**: with identities o
 version may find neither its mailbox nor its event log.
 
 A durable thrall takes fewer casts a second with identities on than without, because the server hands them
-over one by one: a thrall in Go took about 67,000 a second instead of 150,000 on a laptop.
+over one by one. On a laptop a thrall in Go took about 67,000 a second instead of 150,000, in TypeScript
+55,000 instead of 98,000 and in Python 32,000 instead of 72,000. Reading an event log back is slower in
+TypeScript and Python as well (250,000 events a second instead of 840,000, and 125,000 instead of 181,000),
+in Go it is faster.
 
 Turning identities on or off changes the subject a durable mailbox listens on. The lord replaces an
 empty mailbox on its own. One that still holds casts it keeps and refuses to start, because they would

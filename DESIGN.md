@@ -1077,8 +1077,16 @@ reimplement it. Auth splits into three layers with a clear boundary:
   - *Casts cross only for a thrall with a mailbox.* The way through the boundary costs more than plain
     delivery; opened for everybody it took a quarter of the throughput of all casts.
   - *What remains.* An answer whose content the thrall does not choose can still be sent to any subject of
-    the calls. It is no valid message to a thrall, but the lord takes anything on a heartbeat subject for a
-    sign of life. And accounts do not limit how much a thrall asks for or stores (§13d).
+    the calls. It is no valid message to a thrall, which passes over what is no envelope on its control
+    subject too, but the lord takes anything on a heartbeat subject for a sign of life. The right to look a
+    mailbox up, which a confirmed cast needs, also shows the subjects of the casts waiting there: the server
+    does not check what a request asks for, only where it goes. And accounts do not limit how much a thrall
+    asks for or stores (§13d).
+  - *The ledger takes no rollups.* A durable thrall writes the counts of its own casts. Every KV bucket lets
+    a write purge the whole stream by a header, which permissions cannot see, so the lord turns that off.
+  - *A lost connection ends the thrall.* With one connection its loss stopped the heartbeats and the lord
+    restarted the thrall. Now the bus can live on without the others, so a thrall whose storage or kv
+    connection is closed for good exits by itself.
   - *The keys are in the environment*, because behind a launcher the lord does not know the thrall's OS
     user and could not set the owner of a file. Thralls under one OS user can read them from each other.
   - *A child has at most the calls and grants of its parent*, plus the right to call the parent.
