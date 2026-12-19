@@ -100,7 +100,7 @@ const genServer = defThrall<Notes>({
     },
     append: async (p, s, ctx) => [await ctx.append(p), s],
     kvput: async (p, s, ctx) => {
-      const kv = await ctx.nats.jetstream({ checkAPI: false }).views.kv("own");
+      const kv = await ctx.nats.jetstream().views.kv("own");
       await kv.put("k", JSON.stringify(p));
       return [null, s];
     },
@@ -115,7 +115,7 @@ const genServer = defThrall<Notes>({
     stop: async (p, s, ctx) => [await ctx.stopChild(p as string, { timeoutMs: 2 * timeoutMs }), s],
     replay: async (_p, s, ctx) => [await allowed(() => rebuild(ctx, 0, (_event, n) => n + 1)), s],
     // Without env the older versions of Bun hand down what the process started with (see takeIdentity).
-    keyInChild: (_p, s) => [spawnSync("env", { env: process.env }).stdout.toString().includes("AETHER_NATS_NKEY="), s],
+    keyInChild: (_p, s) => [spawnSync("env", { env: process.env }).stdout.toString().includes("AETHER_NATS_NKEY"), s],
     epoch: (_p, s, ctx) => [ctx.singletonEpoch, s],
   },
   handleCast: {

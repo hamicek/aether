@@ -13,7 +13,6 @@ import (
 // (testdata/crosslang). Their names are fit for a thrall.
 func foreignProbes(t *testing.T) map[string]string {
 	t.Helper()
-	t.Skip("prototype: only the Go SDK knows the accounts")
 	bun, python, peers := crosslang.Tools(t, "nats, nkeys")
 	return map[string]string{
 		"typescript": fmt.Sprintf("exec %s '%s/identity.ts'", bun, peers),
@@ -26,6 +25,9 @@ func foreignProbes(t *testing.T) map[string]string {
 func TestCrossLanguageIdentity(t *testing.T) {
 	for lang, probe := range foreignProbes(t) {
 		t.Run(lang, func(t *testing.T) {
+			if lang == "python" {
+				t.Skip("the Python SDK does not know the accounts yet")
+			}
 			identityProbe = func(*testing.T) string { return probe }
 			defer func() { identityProbe = goIdentityProbe }()
 			for name, test := range map[string]func(*testing.T){
@@ -39,6 +41,7 @@ func TestCrossLanguageIdentity(t *testing.T) {
 				"ConfirmedCastsWithTheSameKey":  TestIdentityConfirmedCastsWithTheSameKey,
 				"LordAnswersOnlyTheSender":      TestIdentityLordAnswersOnlyTheSender,
 				"RuntimeChild":                  TestIdentityRuntimeChild,
+				"RuntimeChildWithAMailbox":      TestIdentityRuntimeChildWithAMailbox,
 				"RuntimeChildReadsItsLog":       TestIdentityRuntimeChildReadsItsLog,
 				"EndsWithItsChild":              TestIdentityEndsWithItsChild,
 				"KeepsOutsidersOff":             TestIdentityKeepsOutsidersOff,
@@ -58,6 +61,7 @@ func TestCrossLanguageIdentity(t *testing.T) {
 // One node with thralls of all three languages and of every kind: everybody calls everybody and
 // everybody knows who called.
 func TestCrossLanguageIdentityEveryPair(t *testing.T) {
+	t.Skip("the Python SDK does not know the accounts yet")
 	probes := foreignProbes(t)
 	probes["go"] = goIdentityProbe(t)
 	var specs []ThrallSpec

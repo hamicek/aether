@@ -175,7 +175,7 @@ func runIdentityProbe() {
 			// keyInChild says whether a program the thrall starts gets the thrall's key.
 			"keyInChild": func(_ json.RawMessage, s notes, _ *thrall.Ctx) (any, notes, error) {
 				out, err := exec.Command("env").Output()
-				return strings.Contains(string(out), wire.EnvNkey+"="), s, err
+				return strings.Contains(string(out), wire.EnvNkey), s, err
 			},
 		},
 		HandleCast: map[string]thrall.CastFn[notes]{
@@ -706,13 +706,16 @@ func TestIdentityEndsWithItsChild(t *testing.T) {
 }
 
 func TestIdentityKeepsOutsidersOff(t *testing.T) {
-	n := startIdentified(t, "idoutside", graph()...)
+	specs := append(graph(), ThrallSpec{Name: "rich", Durable: true, Grants: []string{"kv"}}) // has every key there is
+	n := startIdentified(t, "idoutside", specs...)
 	if nc, err := nats.Connect(n.eth.URL()); err == nil {
 		nc.Close()
 		t.Error("a client without an identity got on the bus")
 	}
-	if got := n.must("runner", "keyInChild", nil); got != "false" {
-		t.Error("a program started by a thrall inherits the thrall's key")
+	for _, name := range []string{"runner", "rich"} {
+		if got := n.must(name, "keyInChild", nil); got != "false" {
+			t.Errorf("a program started by %s inherits a key of it", name)
+		}
 	}
 }
 
