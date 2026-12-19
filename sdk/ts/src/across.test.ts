@@ -186,7 +186,10 @@ test.skipIf(!hasServer)("the durable reader handles what it finds, and acknowled
   mailbox.close();
   await done;
   expect(got).toEqual(sent);
-  expect((await jsm.streams.info(stream)).state.messages).toBe(0);
+  // The reader does not wait for the server to take its acknowledgements in.
+  const left = async () => (await jsm.streams.info(stream)).state.messages;
+  for (const end = Date.now() + 5_000; (await left()) > 0 && Date.now() < end; ) await Bun.sleep(10);
+  expect(await left()).toBe(0);
 });
 
 test.skipIf(!hasServer)("the starts of a cast are counted in the state", async () => {

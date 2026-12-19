@@ -273,7 +273,7 @@ func TestPassagesToTheState(t *testing.T) {
 	}
 	s.must(kv.Delete("app." + hostile + ".7"))
 
-	// As the KV client of Python writes, and only to its own key.
+	// As the KV client of nats-py before 2.17 writes, and only to its own key.
 	ask(s.storage, "$KV."+wire.DeliveryBucket+".app."+hostile+".8", "3")
 	e, err = kv.Get("app." + hostile + ".8")
 	s.must(err)

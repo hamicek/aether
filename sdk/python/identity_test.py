@@ -262,8 +262,9 @@ class OnABusTest(unittest.IsolatedAsyncioTestCase):
         for p in self.thralls:
             p.wait()
         for links in self.opened:
-            if not links.bus.is_closed:
-                await links.drain()
+            links.ending = True
+            for nc in {links.storage, links.app, links.bus} - {None}:
+                await nc.close()
         await self.nc.close()
         self.server.terminate()
         self.server.wait()

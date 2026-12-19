@@ -75,7 +75,7 @@ func divide(srv *natsserver.Server, app string) (*accounts, error) {
 		{to: a.storage, api: "CONSUMER.MSG.NEXT.*.*"},
 		{to: a.storage, subject: "$JS.ACK.>"},
 		{to: a.storage, api: bucketRead(wire.DeliveryBucket)},
-		// A KV client with the prefix of the state writes under it, except for that of Python.
+		// A KV client with the prefix of the state writes under it, except for nats-py before 2.17.
 		{to: a.storage, subject: ledger, as: wire.StateAPI + ledger},
 		{to: a.storage, subject: ledger},
 	} {

@@ -64,6 +64,8 @@ def _config():
         for subject in subjects:
             to = subject.replace("$JS.API", aether._STATE_API)
             yield f'{{ service: {{ account: STATE, subject: "{subject}" }}, to: "{to}" }}'
+        if counts in subjects:  # where nats-py writes to KV depends on its version, see accounts.go
+            yield f'{{ service: {{ account: STATE, subject: "{counts}" }}, to: "{aether._STATE_API}.{counts}" }}'
 
     def user(account):
         return f"users: [{{ nkey: {KEYS[account][1]} }}]"
@@ -212,8 +214,11 @@ class AcrossAccountsTest(unittest.IsolatedAsyncioTestCase):
         mailbox.close()
         await reading
         self.assertEqual(got, sent)
-        await self.links.storage.flush()
-        self.assertEqual((await self.js.stream_info(STREAM)).state.messages, 0)
+        # The reader does not wait for the server to take its acknowledgements in.
+        end = time.monotonic() + 5
+        while (left := (await self.js.stream_info(STREAM)).state.messages) and time.monotonic() < end:
+            await asyncio.sleep(0.01)
+        self.assertEqual(left, 0)
 
     async def test_the_starts_of_a_cast_are_counted_in_the_state(self):
         ledger = await aether._DeliveryLedger.open(aether._jetstream(self.links.storage), APP, "me", 3, QUIET)
