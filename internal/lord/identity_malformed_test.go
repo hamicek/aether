@@ -79,6 +79,7 @@ func (c *wireConn) flush() {
 		switch line := c.line(); {
 		case line == "PONG":
 			return
+		case strings.HasPrefix(line, "INFO "): // the server may send a new one at any time
 		case line == "PING":
 			fmt.Fprint(c, "PONG\r\n")
 		default:

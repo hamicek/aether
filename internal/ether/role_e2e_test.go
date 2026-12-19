@@ -106,7 +106,7 @@ func (b *roleBus) connect(seed string) *nats.Conn {
 // connection, so a test can prove an attempt was refused by the permissions.
 func (b *roleBus) connectRecording(seed string) (*nats.Conn, *deniedPublishes) {
 	b.t.Helper()
-	denied := &deniedPublishes{subjects: make(map[string]int)}
+	denied := &deniedPublishes{subjects: make(map[string]int), replies: make(map[string]int)}
 	return b.dial(seed, denied.record), denied
 }
 
@@ -127,10 +127,12 @@ func (b *roleBus) dial(seed string, onError func(error)) *nats.Conn {
 	return nc
 }
 
-// publishViolation is how nats.go words the error the server raises when it refuses a client a
-// publish (nats-server pubPermissionViolation), up to the quoted subject. nats.go v1.37 hands it to
-// the error handler as a plain error, with no sentinel to match.
-const publishViolation = "nats: Permissions Violation for Publish to "
+// The server words its refusal of a publish one way when the client may not publish to the subject
+// and another when it may not ask for the reply where it did, each up to the quoted subject.
+const (
+	publishViolation = "Permissions Violation for Publish to "
+	replyViolation   = "Permissions Violation for Publish with Reply of "
+)
 
 // deniedPublishes records the subjects the server refused a connection to publish to. A denied
 // JetStream request gets no reply, so on the client it fails only by timing out, which a test
@@ -139,21 +141,24 @@ const publishViolation = "nats: Permissions Violation for Publish to "
 type deniedPublishes struct {
 	mu       sync.Mutex
 	subjects map[string]int
+	replies  map[string]int // refused for the subject the reply was to go to, by that subject
 }
 
-// record counts a publish permission violation by its subject and ignores any other error.
+// record counts a publish the server refused by the subject it was refused for and ignores any other
+// error.
 func (d *deniedPublishes) record(err error) {
-	quoted, ok := strings.CutPrefix(err.Error(), publishViolation)
-	if !ok {
-		return
-	}
-	subject, err := strconv.Unquote(quoted)
-	if err != nil {
+	if !errors.Is(err, nats.ErrPermissionViolation) {
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.subjects[subject]++
+	for violation, refused := range map[string]map[string]int{publishViolation: d.subjects, replyViolation: d.replies} {
+		if _, quoted, ok := strings.Cut(err.Error(), violation); ok {
+			if subject, err := strconv.Unquote(quoted); err == nil {
+				refused[subject]++
+			}
+		}
+	}
 }
 
 // count returns how many publishes to subject the server has refused so far.
@@ -175,6 +180,14 @@ func (d *deniedPublishes) countUnder(prefix string) int {
 		}
 	}
 	return n
+}
+
+// countReply returns how many publishes the server has refused so far because their reply was to go
+// to subject.
+func (d *deniedPublishes) countReply(subject string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.replies[subject]
 }
 
 // all returns a copy of every refused subject with its count.
@@ -199,6 +212,12 @@ func (d *deniedPublishes) expect(t *testing.T, op, subject string, attempt func(
 func (d *deniedPublishes) expectUnder(t *testing.T, op, prefix string, attempt func() error) {
 	t.Helper()
 	d.await(t, op, "a subject under "+strconv.Quote(prefix), func() int { return d.countUnder(prefix) }, attempt)
+}
+
+// expectReply is expect for a publish that must be refused for where its reply was to go.
+func (d *deniedPublishes) expectReply(t *testing.T, op, reply string, attempt func() error) {
+	t.Helper()
+	d.await(t, op, "the reply to "+strconv.Quote(reply), func() int { return d.countReply(reply) }, attempt)
 }
 
 // await runs attempt and waits briefly for count to rise, failing the test if it does not.
