@@ -865,6 +865,11 @@ on aether that means:
 - **JetStream refuses a request with a field it does not know**, where it used to ignore the field. This
   concerns requests written by hand, not those of the client libraries.
 - **A stream takes at most 1000 consumers**, unless its `max_consumers` says otherwise.
+- **An external NATS from 2.11 on drops plain casts in a burst.** It lets only so many messages wait to be
+  stored in a stream (100,000 or 128 MB in 2.15, 10,000 messages in 2.11) and drops the rest with nothing
+  but a warning in its log. Raise `max_buffered_msgs` and `max_buffered_size` in its `jetstream` block, or
+  send what must not be lost as a [confirmed cast](#confirmed-cast), which returns an error. In the
+  embedded server aether has lifted the limit.
 - **An external NATS may stay on 2.10.** It then lacks the fixes of the newer versions, see the limits
   in [Security](#security).
 

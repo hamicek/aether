@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"time"
@@ -349,10 +350,26 @@ func resolveStoreDir(cfg Config) (dir string, ephemeral bool, err error) {
 	return dir, true, nil
 }
 
-// embeddedOptions builds the NATS server options for the embedded bus. Without a leaf it is a
+// embeddedOptions builds the NATS server options for the embedded bus, at its start and again at every
+// reload.
+func embeddedOptions(cfg Config, so startOptions, storeDir string) (*natsserver.Options, error) {
+	opts, err := topologyOptions(cfg, so, storeDir)
+	if err != nil {
+		return nil, err
+	}
+	// What a stream has not stored yet waits in the server's memory. Since 2.11 the server drops messages
+	// once 100,000 of them or 128 MB wait (10,000 at first), and nobody learns of it: a plain cast has no
+	// reply to carry the error, and the embedded server has no log. So the queue is as long as it gets,
+	// as it was before 2.11; it is empty again as soon as the disk catches up.
+	opts.StreamMaxBufferedMsgs = math.MaxInt
+	opts.StreamMaxBufferedSize = math.MaxInt64
+	return opts, nil
+}
+
+// topologyOptions builds the server options for the place the bus has in a network. Without a leaf it is a
 // standalone single-account server (today's behaviour); with [nats.leaf] it is a spoke bound
 // into its site's account, exporting its app's data plane over a leaf link to the hub.
-func embeddedOptions(cfg Config, so startOptions, storeDir string) (*natsserver.Options, error) {
+func topologyOptions(cfg Config, so startOptions, storeDir string) (*natsserver.Options, error) {
 	if cfg.Leaf != nil {
 		return leafOptions(cfg.Leaf, so.app, storeDir)
 	}
@@ -479,7 +496,7 @@ func (e *Ether) Reload(cfg Config) error {
 	if cfg.Security == nil {
 		return fmt.Errorf("reload: [nats.security] is not configured; nothing to rotate")
 	}
-	opts, err := securedServerOptions(cfg.Security, e.storeDir)
+	opts, err := embeddedOptions(cfg, startOptions{}, e.storeDir)
 	if err != nil {
 		return fmt.Errorf("reload: rebuild secured options: %w", err)
 	}
