@@ -19,9 +19,8 @@ import (
 type foundStream struct {
 	nats.StreamConfig
 
-	// Options of newer servers that nats.go drops without a word, so the lord reads the server's answer
-	// by itself. The embedded server has none of them.
-	AllowMsgTTL       bool   `json:"allow_msg_ttl"`
+	// Options that nats.go does not know and drops without a word, so the lord reads the server's answer
+	// by itself.
 	AllowMsgCounter   bool   `json:"allow_msg_counter"`
 	AllowMsgSchedules bool   `json:"allow_msg_schedules"`
 	PersistMode       string `json:"persist_mode"`

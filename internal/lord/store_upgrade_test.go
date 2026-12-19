@@ -3,6 +3,7 @@ package lord
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +37,8 @@ type storeNode struct {
 	lord *Lord
 	js   nats.JetStreamContext
 	cli  *thrall.Client
+	// leases is the sequence the bucket of the lord's leases had reached before this lord took one.
+	leases uint64
 }
 
 func startStoreNode(t *testing.T, dir string) *storeNode {
@@ -49,6 +52,12 @@ func startStoreNode(t *testing.T, dir string) *storeNode {
 	if err != nil {
 		t.Fatalf("JetStream: %v", err)
 	}
+	var leases uint64
+	if si, err := js.StreamInfo("KV_" + lordlease.Bucket); err == nil {
+		leases = si.State.LastSeq
+	} else if !errors.Is(err, nats.ErrStreamNotFound) {
+		t.Fatalf("the bucket of leases: %v", err)
+	}
 	m := &Manifest{App: storeApp, Strategy: "one_for_one", Thralls: []ThrallSpec{{
 		Name: storeName, Cmd: goIdentityProbe(t), Restart: "permanent",
 		Durable: true, EventLog: true, EventLogUse: "rebuild",
@@ -59,7 +68,7 @@ func startStoreNode(t *testing.T, dir string) *storeNode {
 	}
 	l := startLord(t, eth, m)
 	waitReady(t, eth, storeName)
-	return &storeNode{t: t, eth: eth, lord: l, js: js, cli: thrall.NewClient(eth.Conn(), storeApp)}
+	return &storeNode{t: t, eth: eth, lord: l, js: js, cli: thrall.NewClient(eth.Conn(), storeApp), leases: leases}
 }
 
 func (n *storeNode) call(op string, payload, into any) {
@@ -151,7 +160,8 @@ func TestWriteStore(t *testing.T) {
 
 // TestStoreOfAnOlderVersion starts an application over the store an older NATS left behind: the
 // casts still waiting are handled, each once and no handled one again, and the event log and the
-// KV bucket hold what was put there. Then the application goes on writing to it.
+// KV bucket hold what was put there. The epoch of the new lord is above that of any before it, or an
+// orphan of an older one could pass for its thrall. Then the application goes on writing to the store.
 func TestStoreOfAnOlderVersion(t *testing.T) {
 	stores, err := filepath.Glob("testdata/stores/nats-*")
 	if err != nil || len(stores) == 0 {
@@ -165,6 +175,22 @@ func TestStoreOfAnOlderVersion(t *testing.T) {
 			}
 			n := startStoreNode(t, dir)
 			n.waitForNotes("four", "five")
+
+			leases, err := n.js.KeyValue(lordlease.Bucket)
+			if err != nil {
+				t.Fatalf("the bucket of leases: %v", err)
+			}
+			var lease struct {
+				Epoch uint64 `json:"epoch"`
+			}
+			if e, err := leases.Get(storeApp); err != nil {
+				t.Errorf("the lease of the lord: %v", err)
+			} else if err := json.Unmarshal(e.Value(), &lease); err != nil {
+				t.Errorf("the lease of the lord %s: %v", e.Value(), err)
+			}
+			if n.leases == 0 || lease.Epoch <= n.leases {
+				t.Errorf("the lord has epoch %d over a store whose leases reached %d, want a higher one", lease.Epoch, n.leases)
+			}
 
 			var events int
 			if n.call("replay", nil, &events); events != 3 {
