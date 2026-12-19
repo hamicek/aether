@@ -3,6 +3,7 @@
 
 import type { NatsConnection } from "nats";
 import { cast, castConfirmed, ctxCall, orNewTrace, startChild, stopChild } from "./client";
+import { linksOf } from "./connection";
 import { setMessageDeadline } from "./deadline";
 import { fenceConfigFromEnv } from "./fencing";
 import { unknownCaller, type Identity } from "./identity";
@@ -28,8 +29,9 @@ const ownSenders = new WeakMap<Ctx, Senders>();
 
 // newCtx builds the thrall's own Ctx, the one init gets. It belongs to no message.
 export function newCtx(nc: NatsConnection, app: string, name: string, log: Logger): Ctx {
+  const { bus, app: connection } = linksOf(nc);
   const fields: Omit<Ctx, keyof Senders> = {
-    nats: nc,
+    nats: connection,
     name,
     app,
     log,
@@ -37,9 +39,9 @@ export function newCtx(nc: NatsConnection, app: string, name: string, log: Logge
     msgId: "",
     caller: unknownCaller,
     singletonEpoch: fenceConfigFromEnv()?.epoch ?? 0,
-    append: (event, opts) => appendEvent(nc, app, name, event, opts),
-    startChild: (spec, opts) => startChild(nc, spec, opts),
-    stopChild: (childName, opts) => stopChild(nc, childName, opts),
+    append: (event, opts) => appendEvent(bus, app, name, event, opts),
+    startChild: (spec, opts) => startChild(bus, spec, opts),
+    stopChild: (childName, opts) => stopChild(bus, childName, opts),
   };
   const senders = sendersFor(fields);
   const ctx = Object.assign(fields, senders);

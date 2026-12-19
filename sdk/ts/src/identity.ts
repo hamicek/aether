@@ -16,6 +16,9 @@ import { subjects } from "./subjects";
 // ENV_NKEY carries the thrall's own nkey seed, the seed itself and not a path; ENV_RIGHTS what the
 // manifest lets the thrall do, as JSON.
 export const ENV_NKEY = "AETHER_NATS_NKEY";
+// ENV_NKEY_STORAGE and ENV_NKEY_KV are the same for the further connections of the thrall (see Account).
+export const ENV_NKEY_STORAGE = "AETHER_NATS_NKEY_STORAGE";
+export const ENV_NKEY_KV = "AETHER_NATS_NKEY_KV";
 export const ENV_RIGHTS = "AETHER_RIGHTS";
 
 // OPERATOR is the caller of the operator CLI. No thrall can have this name while identities are on.
@@ -156,23 +159,34 @@ export function covered(rules: readonly Rule[], target: string, op: string): boo
 
 // --- the identity of this process ---
 
+// Account is a part of the bus that a connection belongs to while identities are on. The calls are in
+// "bus"; in "storage" a thrall reads its own mailbox and event log; "kv" has the JetStream of the app.
+export type Account = "bus" | "storage" | "kv";
+
 // OwnIdentity is who the lord made this process, and what it may do. The SDK knows the rights only to
 // refuse the rest at once: the server drops a message that is not allowed without a word, and the
 // sender would wait for its timeout. It is the server that enforces them.
 export class OwnIdentity {
-  readonly #seed: Uint8Array; // private, so logging an identity cannot show it
+  readonly #seeds: Readonly<Record<Account, string | undefined>>; // private, so logging an identity cannot show them
 
   constructor(
     readonly app: string,
     readonly name: string,
-    seed: string,
+    seeds: Readonly<Record<Account, string | undefined>>,
     private readonly rights: { calls: readonly Rule[]; spawn: boolean; replay: boolean },
   ) {
-    this.#seed = utf8.encode(seed);
+    this.#seeds = seeds;
   }
 
-  authenticator(): Authenticator {
-    return nkeyAuthenticator(this.#seed);
+  // mayConnectTo reports whether the lord gave this process a key to the account.
+  mayConnectTo(account: Account): boolean {
+    return this.#seeds[account] !== undefined;
+  }
+
+  authenticator(account: Account): Authenticator {
+    const seed = this.#seeds[account];
+    if (seed === undefined) throw new Error(`identity: no key to the account "${account}"`);
+    return nkeyAuthenticator(utf8.encode(seed));
   }
 
   mayCall(app: string, target: string, op: string): boolean {
@@ -189,22 +203,26 @@ export class OwnIdentity {
 }
 
 // takeIdentity returns the identity the lord gave this process, undefined when it gave none. It takes
-// the key out of env, so programs the thrall starts with env: process.env do not inherit it. They have to
+// the keys out of env, so programs the thrall starts with env: process.env do not inherit them. They have to
 // be started that way: without the option Bun hands down the environment the process started with, the
-// key included - always in Bun.spawn and Bun.spawnSync, and in older versions (seen in 1.3.10) in
+// keys included - always in Bun.spawn and Bun.spawnSync, and in older versions (seen in 1.3.10) in
 // spawnSync and execSync of child_process as well. Nothing done to process.env changes that. A web Worker
 // gets the environment the process started with too.
 export function takeIdentity(env: Record<string, string | undefined> = process.env): OwnIdentity | undefined {
-  const seed = env[ENV_NKEY];
-  if (!seed) return undefined;
-  delete env[ENV_NKEY];
+  const take = (key: string) => {
+    const seed = env[key] || undefined;
+    delete env[key];
+    return seed;
+  };
+  const seeds = { bus: take(ENV_NKEY), storage: take(ENV_NKEY_STORAGE), kv: take(ENV_NKEY_KV) };
+  if (!seeds.bus) return undefined;
   let rights: { calls?: string[] | null; spawn?: boolean; replay?: boolean };
   try {
     rights = JSON.parse(env[ENV_RIGHTS] ?? "");
   } catch (err) {
     throw new Error(`identity: ${ENV_RIGHTS}: ${String(err)}`);
   }
-  return new OwnIdentity(env.AETHER_APP ?? "", env.AETHER_NAME ?? "", seed, {
+  return new OwnIdentity(env.AETHER_APP ?? "", env.AETHER_NAME ?? "", seeds, {
     calls: (rights.calls ?? []).map(parseRule),
     spawn: rights.spawn === true,
     replay: rights.replay === true,

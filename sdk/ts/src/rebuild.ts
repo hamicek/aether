@@ -4,11 +4,11 @@
 // (provisioned opt-in by the lord), independent of the WorkQueue durable mailbox. At-least-once
 // + replay -> the fold must be idempotent.
 
-import { type NatsConnection, type ConsumerInfo, JSONCodec, AckPolicy, DeliverPolicy, nanos } from "nats";
-import { jetstreamManagerOf, jetstreamOf } from "./connection";
-import { checkReplay } from "./identity";
-import { Puller, type StreamMessage } from "./pull";
-import { subjects } from "./subjects";
+import { type NatsConnection, type ConsumerInfo, type Msg, JSONCodec, AckPolicy, DeliverPolicy, nanos } from "nats";
+import { jetstreamManagerOf, jetstreamOf, linksOf, NoStorageError } from "./connection";
+import { checkReplay, ownerOf } from "./identity";
+import { Inbox, Puller, pullMaxBytes, type StreamMessage } from "./pull";
+import { stateAPI, subjects } from "./subjects";
 import type { Ctx } from "./thrall";
 
 const jc = JSONCodec();
@@ -117,21 +117,16 @@ export async function replayEventLog<S>(
   fold: (event: unknown, state: S) => Promise<S> | S,
   idleTimeoutMs: number,
 ): Promise<S> {
-  const nc = ctx.nats;
-  checkReplay(nc);
+  const { bus, storage } = linksOf(ctx.nats);
+  checkReplay(bus);
+  if (!storage) throw new NoStorageError();
   const stream = subjects.eventLogStream(ctx.app, ctx.name);
+  if (ownerOf(bus)) return replayDirectly(storage, stream, initial, fold, idleTimeoutMs);
+
+  const nc = storage;
+  const last = await endOfLog(nc, stream);
+  if (last === 0) return initial;
   const jsm = await jetstreamManagerOf(nc);
-  let last = 0;
-  let stored = 0;
-  try {
-    const info = await jsm.streams.info(stream);
-    last = info.state.last_seq;
-    stored = info.state.messages;
-  } catch (err) {
-    throw new Error(`event log stream ${stream} (is event_log enabled?): ${String(err)}`);
-  }
-  // Nothing to replay: an empty log, or one whose retention has purged every message.
-  if (last === 0 || stored === 0) return initial;
 
   // Ephemeral consumer over the whole log.
   const ci = await jsm.consumers.add(stream, {
@@ -201,4 +196,95 @@ export async function replayEventLog<S>(
 // stopped reading, and so was never folded, from passing the replay off as complete.
 function replayDrained(info: ConsumerInfo, delivered: number): boolean {
   return info.num_pending === 0 && info.delivered.consumer_seq === delivered;
+}
+
+// endOfLog returns the sequence of the last event, or 0 when there is nothing to replay: an empty log, or
+// one whose retention has purged every message.
+async function endOfLog(nc: NatsConnection, stream: string): Promise<number> {
+  try {
+    const { state } = await (await jetstreamManagerOf(nc)).streams.info(stream);
+    return state.messages === 0 ? 0 : state.last_seq;
+  } catch (err) {
+    throw new Error(`event log stream ${stream} (is event_log enabled?): ${String(err)}`);
+  }
+}
+
+// What the server says in the status of an answer to a direct read that carries no event.
+const statusNoMore = 204; // the end of a batch
+const statusNoEvents = 404; // nothing at the asked sequence or after it
+
+// replayDirectly is the replay of a thrall with an identity. It asks for the events from a sequence on: it
+// may not create a consumer (see attachConsumer in durable.ts). Nothing is kept on the server, so it does
+// not matter how long the thrall takes over an event. Mirrors the Go SDK's replay.go.
+export async function replayDirectly<S>(
+  nc: NatsConnection,
+  stream: string,
+  initial: S,
+  fold: (event: unknown, state: S) => Promise<S> | S,
+  idleTimeoutMs: number,
+): Promise<S> {
+  const last = await endOfLog(nc, stream);
+  if (last === 0) return initial;
+
+  const answers = new Inbox(nc);
+  void nc.closed().then(() => answers.close());
+  let state = initial;
+  let seq = 0; // stream sequence of the last folded event
+  const incomplete = (reason: string, cause?: unknown) => new ReplayIncompleteError(stream, seq, last, reason, { cause });
+  // No more than one batch is on the way, so the requests are the limit of what waits in the inbox.
+  const ask = () => {
+    const request = { seq: seq + 1, batch: REPLAY_BATCH, max_bytes: pullMaxBytes };
+    nc.publish(`${stateAPI}.DIRECT.GET.${stream}`, JSON.stringify(request), { reply: `${answers.prefix}replay` });
+  };
+  const nextAnswer = async (): Promise<Msg> => {
+    let m: Msg | undefined;
+    try {
+      m = await answers.next(performance.now() + idleTimeoutMs);
+    } catch (err) {
+      throw incomplete(`reading the log failed: ${String(err)}`, err);
+    }
+    if (m) return m;
+    throw incomplete(nc.isClosed() ? "the connection is closed" : `no message for ${idleTimeoutMs} ms`);
+  };
+  try {
+    for (;;) {
+      try {
+        ask();
+      } catch (err) {
+        throw incomplete(`reading the log failed: ${String(err)}`, err);
+      }
+      let previous = 0; // the event before this one in the batch, 0 for the first
+      for (;;) {
+        const m = await nextAnswer();
+        const status = statusOf(m);
+        if (status === statusNoEvents) return state; // the rest was deleted meanwhile
+        if (status !== undefined && status !== statusNoMore) {
+          throw incomplete(`the server refused to read: ${status} ${m.headers?.description ?? ""}`.trimEnd());
+        }
+        // Each answer names the one before it, so an event lost on the way does not go unnoticed.
+        const before = numberIn(m, "Nats-Last-Sequence");
+        if (before !== previous) throw incomplete(`event ${before} did not arrive`);
+        if (status === statusNoMore) {
+          if (numberIn(m, "Nats-Num-Pending") === 0) return state;
+          break;
+        }
+        state = await fold(jc.decode(m.data), state);
+        seq = previous = numberIn(m, "Nats-Sequence");
+        if (seq >= last) return state;
+      }
+    }
+  } finally {
+    answers.close();
+  }
+}
+
+// statusOf returns the status of an answer without an event, undefined for an event.
+function statusOf(m: Msg): number | undefined {
+  return m.headers?.get("Nats-Sequence") ? undefined : (m.headers?.code ?? 0);
+}
+
+// numberIn reads a number out of a header; NaN, which equals nothing, when it is not there.
+function numberIn(m: Msg, header: string): number {
+  const value = m.headers?.get(header);
+  return value ? Number(value) : NaN;
 }

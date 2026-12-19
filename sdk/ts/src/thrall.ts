@@ -1,7 +1,7 @@
 import { ErrorCode, type NatsConnection, type NatsError, type Subscription } from "nats";
 import { decode, encode, ErrorType, type Envelope, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
-import { open, readEnv, type Env } from "./connection";
+import { drain, open, readEnv, type Env } from "./connection";
 import { receiveOn, scopeKey, unknownCaller, type Identity } from "./identity";
 import { useConnection, type SpawnSpec, type CallOpts, type CastOpts, type CastConfirmedOpts } from "./client";
 import { messageCtx, newCtx } from "./ctx";
@@ -286,7 +286,8 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   const name = def.name || env.name;
   if (typeof def.init !== "function") throw new Error(`thrall ${name}: init is required`);
   const durable = process.env.AETHER_DURABLE === "1";
-  const nc = await open(env, name);
+  const links = await open(env, name);
+  const nc = links.bus;
   useConnection(nc); // so this thrall can call()/cast() other thralls
   const log = newLogger({ component: "thrall", app: env.app, name });
   const ctx = newCtx(nc, env.app, name, log);
@@ -533,7 +534,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
     // place, so no admission rule applies to them.
     inbound.push(subscribeMailbox(nc, receiveOn.calls(nc, env.app, name), mailbox, routes, log));
     inbound.push(subscribeVerb(nc, subjects.info(env.app, name), () => {})); // TODO handleInfo
-    durableCasts = readDurableCasts(nc, env.app, name, mailbox, log, onCast);
+    durableCasts = readDurableCasts(links.storage, env.app, name, mailbox, log, onCast);
   } else {
     // Non-durable thrall: a single wildcard subscription over call/cast/info (FIFO).
     inbound.push(subscribeMailbox(nc, receiveOn.data(nc, env.app, name), mailbox, routes, log));
@@ -557,7 +558,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
         await pool?.drain();
         await mailbox.idle();
         await def.terminate?.(e.op, state);
-        await nc.drain();
+        await drain(links);
         process.exit(0);
       }
     }
