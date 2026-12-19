@@ -5,7 +5,7 @@
 > and run a **lord** (supervisor). Not BEAM-scale (millions of processes), but **tens** of
 > processes that communicate reliably.
 
-Status: implemented core, actively evolving. Last updated 2026-08-29 (through v0.10.0).
+Status: implemented core, actively evolving. Last updated 2026-12-19 (through v0.11.0).
 
 ## Glossary
 
