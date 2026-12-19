@@ -25,9 +25,6 @@ func foreignProbes(t *testing.T) map[string]string {
 func TestCrossLanguageIdentity(t *testing.T) {
 	for lang, probe := range foreignProbes(t) {
 		t.Run(lang, func(t *testing.T) {
-			if lang == "python" {
-				t.Skip("the Python SDK does not know the accounts yet")
-			}
 			identityProbe = func(*testing.T) string { return probe }
 			defer func() { identityProbe = goIdentityProbe }()
 			for name, test := range map[string]func(*testing.T){
@@ -61,7 +58,6 @@ func TestCrossLanguageIdentity(t *testing.T) {
 // One node with thralls of all three languages and of every kind: everybody calls everybody and
 // everybody knows who called.
 func TestCrossLanguageIdentityEveryPair(t *testing.T) {
-	t.Skip("the Python SDK does not know the accounts yet")
 	probes := foreignProbes(t)
 	probes["go"] = goIdentityProbe(t)
 	var specs []ThrallSpec

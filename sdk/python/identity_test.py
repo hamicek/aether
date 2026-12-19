@@ -42,14 +42,17 @@ QUIET = aether.Logger(write=lambda _line: None)
 def given(name, seed=SEED, **rights):
     """The environment the lord gives a thrall with an identity."""
     return {"AETHER_APP": APP, "AETHER_NAME": name, aether._ENV_NKEY: seed,
+            aether._ENV_NKEY_STORAGE: seed,
             aether._ENV_RIGHTS: json.dumps({"calls": [], "spawn": False, "replay": False, **rights})}
 
 
 class TakeIdentityTest(unittest.TestCase):
-    def test_the_key_is_taken_out_of_the_environment(self):
-        with mock.patch.dict(os.environ, given("me", calls=["memory"])):
+    def test_the_keys_are_taken_out_of_the_environment(self):
+        keys = (aether._ENV_NKEY, aether._ENV_NKEY_STORAGE, aether._ENV_NKEY_KV)
+        with mock.patch.dict(os.environ, {**given("me", calls=["memory"]), aether._ENV_NKEY_KV: SEED}):
             self.assertEqual(aether._take_identity().name, "me")
-            self.assertNotIn(aether._ENV_NKEY, os.environ)
+            for key in keys:
+                self.assertNotIn(key, os.environ)
             self.assertIsNone(aether._take_identity())
 
     def test_an_identity_does_not_show_its_key(self):
@@ -236,7 +239,12 @@ class OnABusTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = tempfile.TemporaryDirectory()
         port = random.randint(24000, 24999)
-        self.server = subprocess.Popen([NATS_SERVER, "-js", "-a", "127.0.0.1", "-p", str(port), "-sd", self.store.name],
+        # Everybody is in one account here, which takes the requests for the state under their prefix too.
+        # Reading across real accounts is in across_test.py.
+        config = os.path.join(self.store.name, "nats.conf")
+        with open(config, "w") as f:
+            f.write(f'mappings: {{ "{aether._STATE_API}.>": "$JS.API.>" }}')
+        self.server = subprocess.Popen([NATS_SERVER, "-c", config, "-js", "-a", "127.0.0.1", "-p", str(port), "-sd", self.store.name],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             with socket.socket() as s:
@@ -262,9 +270,9 @@ class OnABusTest(unittest.IsolatedAsyncioTestCase):
     async def as_(self, name, **rights):
         """Connect this process as the thrall name with the given rights."""
         with mock.patch.dict(os.environ, given(name, **rights)):
-            nc = await aether._connect(self.url, name)
-        self.opened.append(nc)
-        return nc
+            links = await aether._connect(self.url, name)
+        self.opened += {links.storage, links.bus}
+        return links.bus
 
     async def heard(self, subject):
         """Collect the messages that come on subject."""
@@ -306,6 +314,7 @@ class OnABusTest(unittest.IsolatedAsyncioTestCase):
         await self.nc.jetstream().add_stream(
             name=aether._stream(APP, name), subjects=[aether._from_anyone(aether._sub_cast(APP, name))],
             retention="workqueue", storage="memory")
+        await self.nc.jetstream().add_consumer(aether._stream(APP, name), durable_name=name, ack_policy="explicit")
 
     async def test_what_the_manifest_does_not_allow_fails_at_once_and_reaches_nobody(self):
         nc = await self.as_("strict", calls=["registry:describe"])
