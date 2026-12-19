@@ -639,7 +639,8 @@ func (l *Lord) forgetDeliveries(js nats.JetStreamContext, name string) {
 // the mailbox works without it, and every SDK creates the bucket itself when it finds it missing
 // (with this same configuration) and, when it cannot, runs without one and never gives a cast up.
 // Failing the lord here would take the whole app down over a safety net, for instance when the
-// account's stream limit leaves no room for one more stream. An existing bucket is used as it is.
+// account's stream limit leaves no room for one more stream. An existing bucket is used as it is, except
+// that with identities it takes no rollups (see forbidRollups).
 func (l *Lord) provisionDeliveryLedger(js nats.JetStreamContext) {
 	if l.deliveryLedgerReady.Load() {
 		return
@@ -657,12 +658,31 @@ func (l *Lord) provisionDeliveryLedger(js nats.JetStreamContext) {
 				slog.Duration("max_age", wire.DeliveryBucketMaxAge))
 		}
 	}
+	if err == nil && l.manifest.Identity.Enabled {
+		if err := forbidRollups(js, "KV_"+wire.DeliveryBucket); err != nil {
+			l.log.Error("delivery ledger takes rollups: a durable thrall could erase the counts of the others",
+				slog.String("bucket", wire.DeliveryBucket), slog.String("err", err.Error()))
+			return
+		}
+	}
 	if err != nil {
 		l.log.Warn("delivery ledger unavailable; durable thralls will create it themselves or run without poison detection",
 			slog.String("bucket", wire.DeliveryBucket), slog.String("err", err.Error()))
 		return
 	}
 	l.deliveryLedgerReady.Store(true)
+}
+
+// forbidRollups makes a stream refuse a message with the Nats-Rollup header. Every KV bucket takes one, and
+// it purges the whole stream: a thrall that may write only a key of its own would erase everybody's with it.
+func forbidRollups(js nats.JetStreamContext, stream string) error {
+	si, err := js.StreamInfo(stream)
+	if err != nil || !si.Config.AllowRollup {
+		return err
+	}
+	si.Config.AllowRollup = false
+	_, err = js.UpdateStream(&si.Config)
+	return err
 }
 
 // errStopping refuses to start a process because the lord is on its way down.

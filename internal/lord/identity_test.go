@@ -3,16 +3,19 @@ package lord
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats.go"
 
 	"github.com/hamicek/aether/internal/ether"
+	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/wire"
 )
 
@@ -249,6 +252,64 @@ func TestIdentityLeavesStreamsOfTheAppBehind(t *testing.T) {
 			t.Fatal(err)
 		}
 		eth.Stop()
+	}
+}
+
+// A durable thrall may count its own deliveries. The header that makes a write purge the whole stream would
+// let it erase the counts of all, so the ledger takes none, also when a run without identities created it.
+func TestIdentityLedgerTakesNoRollups(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing %v", existing), func(t *testing.T) {
+			l, log := lordWithIdentities(t, ThrallSpec{Name: "a", Durable: true})
+			js, err := l.ether.State().JetStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if existing {
+				if _, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: wire.DeliveryBucket, History: 1, TTL: wire.DeliveryBucketMaxAge}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l.provisionDeliveryLedger(js)
+			ledger, err := js.KeyValue(wire.DeliveryBucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ledger.Put("x.victim.1", []byte("4")); err != nil {
+				t.Fatal(err)
+			}
+
+			keys, err := l.ether.Identities().Issue(ether.Rights{App: "x", Name: "hostile", Durable: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts, err := identity.Options("hostile", []byte(keys.Storage))
+			if err != nil {
+				t.Fatal(err)
+			}
+			nc, err := nats.Connect(l.ether.URL(), opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer nc.Close()
+			for _, prefix := range []string{"", wire.StateAPI} {
+				m := nats.NewMsg(prefix + "$KV." + wire.DeliveryBucket + ".x.hostile.1")
+				m.Data = []byte("1")
+				if _, err := nc.RequestMsg(m, 2*time.Second); err != nil {
+					t.Fatalf("a count of its own: %v", err)
+				}
+				m.Header.Set(nats.MsgRollup, nats.MsgRollupAll)
+				if answer, err := nc.RequestMsg(m, 2*time.Second); err != nil || !strings.Contains(string(answer.Data), "rollup") {
+					t.Errorf("a rollup: %v, %v", answer, err)
+				}
+			}
+			if e, err := ledger.Get("x.victim.1"); err != nil || string(e.Value()) != "4" {
+				t.Errorf("the count of the victim: %v, %v", e, err)
+			}
+			if strings.Contains(log.String(), "rollup") {
+				t.Errorf("the lord says\n%s", log.String())
+			}
+		})
 	}
 }
 
