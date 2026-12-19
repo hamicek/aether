@@ -9,7 +9,7 @@
 // is answered with an error rather than a silent timeout.
 
 import type { Subscription } from "nats";
-import { decode, encode, type Envelope, type HeartbeatMetrics } from "./envelope";
+import { encode, stopOrder, type Envelope, type HeartbeatMetrics } from "./envelope";
 import { subjects } from "./subjects";
 import { drain, open, readEnv } from "./connection";
 import { receiveOn, type Identity } from "./identity";
@@ -170,15 +170,15 @@ export async function startEvent(def: EventManagerDef): Promise<void> {
   const ctlSub = nc.subscribe(subjects.ctl(name));
   void (async () => {
     for await (const msg of ctlSub) {
-      const e = decode(msg.data);
-      if (e.op === "drain" || e.op === "shutdown") {
+      const order = stopOrder(msg.data);
+      if (order) {
         // Stop reading (the durable reader finishes the cast whose turn has come and leaves the
         // rest of its batch for redelivery), then finish every event already admitted.
         for (const sub of inbound) sub.unsubscribe();
         mailbox.close();
         await durableCasts;
         await bus.drain();
-        await def.terminate?.(e.op);
+        await def.terminate?.(order);
         await drain(links);
         process.exit(0);
       }

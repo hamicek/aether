@@ -261,8 +261,10 @@ class OnABusTest(unittest.IsolatedAsyncioTestCase):
             p.terminate()
         for p in self.thralls:
             p.wait()
-        for nc in [*self.opened, self.nc]:
-            await nc.close()
+        for links in self.opened:
+            if not links.bus.is_closed:
+                await links.drain()
+        await self.nc.close()
         self.server.terminate()
         self.server.wait()
         self.store.cleanup()
@@ -271,7 +273,7 @@ class OnABusTest(unittest.IsolatedAsyncioTestCase):
         """Connect this process as the thrall name with the given rights."""
         with mock.patch.dict(os.environ, given(name, **rights)):
             links = await aether._connect(self.url, name)
-        self.opened += {links.storage, links.bus}
+        self.opened.append(links)
         return links.bus
 
     async def heard(self, subject):

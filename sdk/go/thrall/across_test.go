@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,12 +15,14 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/hamicek/aether/internal/ether"
+	"github.com/hamicek/aether/internal/identity"
 	"github.com/hamicek/aether/internal/wire"
 )
 
 // storedAcross is a thrall with a mailbox and an event log in the account of the state, as the lord
 // provisions them.
 type storedAcross struct {
+	eth  *ether.Ether
 	js   nats.JetStreamContext // the lord's
 	ctx  *Ctx
 	cast string // where others cast to the thrall
@@ -42,7 +46,10 @@ func storeAcross(t *testing.T) *storedAcross {
 	if _, err := js.AddConsumer(wire.Stream("app", "me"), &nats.ConsumerConfig{Durable: "me", AckPolicy: nats.AckExplicitPolicy}); err != nil {
 		t.Fatal(err)
 	}
-	keys, err := b.eth.Identities().Issue(ether.Rights{App: "app", Name: "me", Durable: true, EventLog: true, Replay: true})
+	if err := b.eth.Identities().OpenMailbox("me"); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := b.eth.Identities().Issue(ether.Rights{App: "app", Name: "me", Calls: []identity.Rule{{Target: identity.Any}}, Durable: true, EventLog: true, Replay: true, KV: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,14 +57,15 @@ func storeAcross(t *testing.T) *storedAcross {
 	t.Setenv("AETHER_NAME", "me")
 	t.Setenv(wire.EnvNkey, keys.Bus)
 	t.Setenv(wire.EnvNkeyStorage, keys.Storage)
-	t.Setenv(wire.EnvRights, `{"calls":[],"replay":true}`)
+	t.Setenv(wire.EnvNkeyKV, keys.KV)
+	t.Setenv(wire.EnvRights, `{"calls":["*"],"replay":true}`)
 	l, err := connect(b.eth.URL(), "me", discardLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(l.abandon)
 	processClient.Store(NewClient(l.bus, "app"))
-	return &storedAcross{js: js, ctx: &Ctx{NATS: l.app, links: l, App: "app", Name: "me"}, cast: wire.CastFrom("app", "me", "other", "op")}
+	return &storedAcross{eth: b.eth, js: js, ctx: &Ctx{NATS: l.app, links: l, App: "app", Name: "me"}, cast: wire.CastFrom("app", "me", "other", "op")}
 }
 
 func (s *storedAcross) publish(t *testing.T, subject string, data ...string) {
@@ -203,6 +211,27 @@ func TestRebuildOfLargeEventsAcrossAccounts(t *testing.T) {
 	}
 }
 
+// The server adds its headers to those an event was stored with. An event that has some of the same names is
+// an event all the same.
+func TestRebuildOfEventsWithHeadersAcrossAccounts(t *testing.T) {
+	s := storeAcross(t)
+	log := wire.EventLog("app", "me")
+	var want []string
+	for _, header := range [][2]string{{"Status", "404"}, {"Status", "204"}, {"Status", "500"}, {"Description", "x"},
+		{"Nats-Sequence", "77"}, {"Nats-Sequence", "x"}, {"Nats-Last-Sequence", "7"}, {"Nats-Num-Pending", "0"}} {
+		m := nats.NewMsg(log)
+		m.Header.Set(header[0], header[1])
+		m.Data = []byte(strings.Join(header[:], ": "))
+		if _, err := s.js.PublishMsg(m); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, string(m.Data))
+	}
+	if got, err := Rebuild(s.ctx, []string(nil), collectRaw); err != nil || !slices.Equal(got, want) {
+		t.Errorf("replayed %q, %v, want %q", got, err, want)
+	}
+}
+
 // An event that did not arrive must not be passed over, whether others follow it in the batch or not.
 func TestRebuildNoticesLostEventsAcrossAccounts(t *testing.T) {
 	const total = replayBatch + 10
@@ -272,4 +301,71 @@ func loseAnswer(t *testing.T, nc *nats.Conn, lost int) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
+}
+
+// Calls and casts do not go over the connection a thrall with the kv grant finds in its Ctx, and neither do
+// the events of the app. What takes that connection finds the right one by itself.
+func TestKVThrallReachesOthersOverCtxNATS(t *testing.T) {
+	s := storeAcross(t)
+	if s.ctx.NATS == s.ctx.links.bus {
+		t.Fatal("the thrall has no connection of its own to the JetStream of the app")
+	}
+	client := NewClient(s.ctx.NATS, "app").With(WithTrace("t"))
+	if err := client.CastConfirmed("me", "op", nil, 2*time.Second); err != nil {
+		t.Errorf("a cast of a client over Ctx.NATS: %v", err)
+	}
+
+	stream := NewSSEStream(s.ctx)
+	events := wire.Info("app", "me") // one of the subjects the thrall may hear
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _ = stream.ServeClient(w, r, events) }))
+	defer ts.Close()
+	lines, cancel := sseClient(t, ts.URL)
+	defer cancel()
+	if err := s.ctx.links.bus.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.eth.Conn().Publish(events, []byte("heard")); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitForData(t, lines, 2*time.Second); got != "data: heard" {
+		t.Errorf("the stream sent %q", got)
+	}
+}
+
+// A thrall that lost its streams or the JetStream of the app for good would look healthy and do nothing, so
+// it ends and the lord starts it again. Its own drain is no loss.
+func TestThrallEndsWithALostConnection(t *testing.T) {
+	for name, of := range map[string]func(links) *nats.Conn{
+		"storage": func(l links) *nats.Conn { return l.storage },
+		"kv":      func(l links) *nats.Conn { return l.app },
+	} {
+		t.Run(name, func(t *testing.T) {
+			exits := captureExit(t)
+			s := storeAcross(t)
+			of(s.ctx.links).Close()
+			select {
+			case code := <-exits:
+				if code != 1 {
+					t.Errorf("exit status %d", code)
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("the thrall goes on")
+			}
+		})
+	}
+	t.Run("drain", func(t *testing.T) {
+		exits := captureExit(t)
+		s := storeAcross(t)
+		if err := s.ctx.links.close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case code := <-exits:
+			t.Errorf("a drained thrall exited with %d", code)
+		case <-time.After(300 * time.Millisecond):
+		}
+		if !s.ctx.links.storage.IsClosed() || !s.ctx.links.app.IsClosed() {
+			t.Error("the drain left a connection open")
+		}
+	})
 }

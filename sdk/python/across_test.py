@@ -28,6 +28,7 @@ import aether
 
 NATS_SERVER = shutil.which("nats-server")
 HAS_NKEYS = importlib.util.find_spec("nkeys") is not None
+HAS_AIOHTTP = importlib.util.find_spec("aiohttp") is not None
 APP = "app"
 STREAM = aether._stream(APP, "me")
 LOG = aether._stream_evt(APP, "me")
@@ -115,6 +116,7 @@ class AcrossAccountsTest(unittest.IsolatedAsyncioTestCase):
         await self.js.add_stream(name=STREAM, subjects=[CASTS], retention="workqueue", storage="memory")
         await self.js.add_consumer(STREAM, durable_name="me", ack_policy="explicit")
         await self.js.add_stream(name=LOG, subjects=[EVENTS], storage="memory", allow_direct=True)
+        self.lost = []  # the connections "me" reported as closed for good
         self.links = await self.connect("storage", "kv")
         self.ctx = aether.Ctx(nats=self.links.app, name="me", app=APP, log=QUIET)
 
@@ -130,7 +132,7 @@ class AcrossAccountsTest(unittest.IsolatedAsyncioTestCase):
         keys = {aether._NKEY_OF_ACCOUNT[a]: seeds.get(a, KEYS[a][0]) for a in ("bus", *further)}
         with mock.patch.dict(os.environ, {"AETHER_APP": APP, "AETHER_NAME": "me", **keys,
                                           aether._ENV_RIGHTS: '{"calls":["me"],"replay":true}'}):
-            return await aether._connect(self.url, "me")
+            return await aether._connect(self.url, "me", lost=lambda account, _reason: self.lost.append(account))
 
     async def store_in(self, subject, *data):
         for d in data:
@@ -285,6 +287,14 @@ class AcrossAccountsTest(unittest.IsolatedAsyncioTestCase):
         await self.links.drain()  # the thrall still ends in order, its last replies sent
         self.assertTrue(self.links.bus.is_closed)
 
+    async def test_an_event_stored_with_headers_of_the_servers_names_is_replayed_like_any_other(self):
+        # The server adds its headers to those an event was stored with.
+        stored = [["Status", "404"], ["Status", "204"], ["Status", "500"], ["Description", "x"],
+                  ["Nats-Sequence", "77"], ["Nats-Sequence", "x"], ["Nats-Last-Sequence", "7"], ["Nats-Num-Pending", "0"]]
+        for name, value in stored:
+            await self.js.publish(EVENTS, json.dumps([name, value]).encode(), headers={name: value})
+        self.assertEqual(await self.replayed(), stored)
+
     # --- the connections of a thrall ---
 
     async def test_a_thrall_appends_replays_and_casts_with_confirmation_as_it_always_has(self):
@@ -309,6 +319,37 @@ class AcrossAccountsTest(unittest.IsolatedAsyncioTestCase):
             await aether.rebuild(aether.Ctx(nats=plain.app, name="me", app=APP, log=QUIET), 0, lambda _e, n: n)
         await plain.drain()
         self.assertTrue(plain.bus.is_closed)
+
+    async def test_a_client_over_ctx_nats_of_a_thrall_with_the_kv_grant_reaches_the_others(self):
+        # Calls and casts do not go over the connection such a thrall finds in its Ctx.
+        self.assertIsNot(self.ctx.nats, self.links.bus)
+        await aether.Client(self.ctx.nats, APP).with_(trace="t").cast_confirmed("me", "op")
+        self.assertEqual((await self.js.stream_info(STREAM)).state.messages, 1)
+
+    @unittest.skipUnless(HAS_AIOHTTP, "the aiohttp package missing")
+    async def test_an_sse_stream_of_a_thrall_with_the_kv_grant_hears_the_events(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        sse = aether.SSEStream(self.ctx)
+        http = web.Application()
+        http.router.add_get("/", lambda request: sse.serve_client(request, "test.site.evt"))
+        async with TestClient(TestServer(http)) as browser:
+            response = await browser.get("/")
+            await self.links.bus.flush()
+            await self.links.bus.publish("test.site.evt", b"heard")
+            frame = await asyncio.wait_for(response.content.readuntil(b"heard"), 2)
+            self.assertIn(b"data: heard", frame)
+            sse.close()
+
+    async def test_a_connection_closed_for_good_is_reported_unless_the_thrall_is_ending(self):
+        # Without its streams or the JetStream of the app a thrall would look healthy and do nothing.
+        await (await self.connect("storage", "kv")).drain()
+        self.assertEqual(self.lost, [])
+        await self.links.storage.close()
+        self.assertEqual(self.lost, ["storage"])
+        await self.links.app.close()
+        self.assertEqual(self.lost, ["storage", "kv"])
 
 
 if __name__ == "__main__":

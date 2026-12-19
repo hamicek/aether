@@ -94,9 +94,10 @@ type Client struct {
 
 // NewClient builds a client that addresses thralls in app by default. opts become the defaults of
 // every send (e.g. WithTrace for a client that lives for one request); InApp per send, or a second
-// client, reaches another app.
+// client, reaches another app. nc may be the Ctx.NATS of a thrall, whose calls go over another connection when
+// it has the kv grant.
 func NewClient(nc *nats.Conn, app string, opts ...SendOption) *Client {
-	return &Client{nc: nc, app: app, defaults: sendOpts{}.with(opts)}
+	return &Client{nc: busOf(nc), app: app, defaults: sendOpts{}.with(opts)}
 }
 
 // With returns a copy of the client with further default options, leaving the receiver untouched.

@@ -83,12 +83,15 @@ func rebuildDirectly[S any](ctx *Ctx, initial S, fold func(payload json.RawMessa
 			if err != nil {
 				return state, replayIncomplete(seq, last, fmt.Errorf("read: %w", gaveUp(err)))
 			}
-			status := m.Header.Get("Status")
-			if status == statusNoEvents {
-				return state, nil // the rest was deleted meanwhile
-			}
-			if status != "" && status != statusNoMore {
-				return state, replayIncomplete(seq, last, fmt.Errorf("the server refused to read: %s %s", status, m.Header.Get("Description")))
+			event := isEvent(m)
+			if !event {
+				switch status := m.Header.Get("Status"); status {
+				case statusNoMore:
+				case statusNoEvents:
+					return state, nil // the rest was deleted meanwhile
+				default:
+					return state, replayIncomplete(seq, last, fmt.Errorf("the server refused to read: %s %s", status, m.Header.Get("Description")))
+				}
 			}
 			at, err := placeOf(m)
 			if err != nil {
@@ -98,7 +101,7 @@ func rebuildDirectly[S any](ctx *Ctx, initial S, fold func(payload json.RawMessa
 			if at.previous != previous {
 				return state, replayIncomplete(seq, last, fmt.Errorf("event %d did not arrive", at.previous))
 			}
-			if status == statusNoMore {
+			if !event {
 				if at.pending == 0 {
 					return state, nil
 				}
@@ -122,15 +125,29 @@ type place struct {
 	pending  uint64 // how many events follow
 }
 
+// isEvent tells an event from what the server says about the batch. Its status does not: an event may have
+// been stored with a header of that name.
+func isEvent(m *nats.Msg) bool { return fromServer(m, "Nats-Sequence") != "" }
+
+// fromServer returns the value the server gave a header. It adds its own headers after those the event was
+// stored with, which may have the same names: an event copied from another stream does.
+func fromServer(m *nats.Msg, header string) string {
+	values := m.Header.Values(header)
+	if len(values) == 0 {
+		return ""
+	}
+	return values[len(values)-1]
+}
+
 func placeOf(m *nats.Msg) (p place, err error) {
 	read := func(header string, into *uint64) {
 		if err == nil {
-			if *into, err = strconv.ParseUint(m.Header.Get(header), 10, 64); err != nil {
+			if *into, err = strconv.ParseUint(fromServer(m, header), 10, 64); err != nil {
 				err = fmt.Errorf("event metadata %s: %w", header, err)
 			}
 		}
 	}
-	if m.Header.Get("Status") == "" {
+	if isEvent(m) {
 		read("Nats-Sequence", &p.seq)
 	}
 	read("Nats-Last-Sequence", &p.previous)

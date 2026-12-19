@@ -280,11 +280,13 @@ export async function replayDirectly<S>(
 
 // statusOf returns the status of an answer without an event, undefined for an event.
 function statusOf(m: Msg): number | undefined {
-  return m.headers?.get("Nats-Sequence") ? undefined : (m.headers?.code ?? 0);
+  return m.headers?.last("Nats-Sequence") ? undefined : (m.headers?.code ?? 0);
 }
 
-// numberIn reads a number out of a header; NaN, which equals nothing, when it is not there.
+// numberIn reads a number the server put in a header; NaN, which equals nothing, when it is not there. The
+// server adds its own headers after those the event was stored with, which may have the same names: an event
+// copied from another stream does.
 function numberIn(m: Msg, header: string): number {
-  const value = m.headers?.get(header);
+  const value = m.headers?.last(header);
   return value ? Number(value) : NaN;
 }

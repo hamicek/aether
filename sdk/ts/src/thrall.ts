@@ -1,5 +1,5 @@
 import { ErrorCode, type NatsConnection, type NatsError, type Subscription } from "nats";
-import { decode, encode, ErrorType, type Envelope, type ThrallDescribe } from "./envelope";
+import { decode, encode, ErrorType, stopOrder, type Envelope, type ThrallDescribe } from "./envelope";
 import { subjects } from "./subjects";
 import { drain, open, readEnv, type Env } from "./connection";
 import { receiveOn, scopeKey, unknownCaller, type Identity } from "./identity";
@@ -544,8 +544,8 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
   const ctlSub = nc.subscribe(subjects.ctl(name));
   void (async () => {
     for await (const msg of ctlSub) {
-      const e = decode(msg.data);
-      if (e.op === "drain" || e.op === "shutdown") {
+      const order = stopOrder(msg.data);
+      if (order) {
         // Stop reading first, as the Go SDK does: with the subscriptions closed nothing new is
         // admitted (a caller is told at once that nobody is listening, instead of waiting for a
         // reply that will not come), and with the mailbox closed the durable reader takes nothing
@@ -557,7 +557,7 @@ export async function start<S>(def: ThrallDef<S>): Promise<void> {
         await durableCasts;
         await pool?.drain();
         await mailbox.idle();
-        await def.terminate?.(e.op, state);
+        await def.terminate?.(order, state);
         await drain(links);
         process.exit(0);
       }
@@ -578,7 +578,13 @@ export function subscribeVerb(
   const sub = nc.subscribe(subject);
   void (async () => {
     for await (const msg of sub) {
-      handle(decode(msg.data), msg);
+      let e: Envelope;
+      try {
+        e = decode(msg.data);
+      } catch {
+        continue; // not an envelope; a throw would end the process
+      }
+      handle(e, msg);
     }
   })();
   return sub;

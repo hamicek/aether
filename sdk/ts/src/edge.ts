@@ -8,7 +8,7 @@
 // It is the "model B" edge (you write the code): the counterpart to the declarative built-in HTTP
 // ingress (model A, [[edge.http]], lord-side). State lives in ordinary thralls behind it, via ctx.call/cast.
 
-import { decode } from "./envelope";
+import { stopOrder } from "./envelope";
 import { subjects } from "./subjects";
 import { drain, open, readEnv } from "./connection";
 import { useConnection } from "./client";
@@ -99,8 +99,8 @@ export async function startEdge(def: EdgeDef): Promise<void> {
   const ctlSub = nc.subscribe(subjects.ctl(name));
   void (async () => {
     for await (const msg of ctlSub) {
-      const e = decode(msg.data);
-      if (e.op === "drain" || e.op === "shutdown") {
+      const order = stopOrder(msg.data);
+      if (order) {
         closeStop();
         break;
       }

@@ -532,6 +532,40 @@ func TestIdentityThrallCannotWriteThroughAReply(t *testing.T) {
 	}
 }
 
+// An answer may come where a thrall waits for the orders of its lord, or for what is no envelope yet. It is
+// no order: the thrall goes on and still hears the lord.
+func TestIdentityAnswerIsNoOrderToEnd(t *testing.T) {
+	n := startIdentified(t, "idctl", graph()...)
+	before, ok := registryPID(t, n.eth, "memory")
+	if !ok {
+		t.Fatal("no pid of the memory")
+	}
+	for what, request := range answeredRequests(n.app, "runner") {
+		for _, reply := range []string{wire.Ctl("memory"), wire.Info(n.app, "memory")} {
+			request.Reply = reply
+			if got := n.must("runner", "raw", request); got != "accepted" {
+				t.Errorf("%s answered to %s: %s", what, reply, got)
+			}
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	n.must("memory", "whoami", nil)
+	if pid, _ := registryPID(t, n.eth, "memory"); pid != before {
+		t.Fatalf("the memory was restarted (pid %d, then %d)", before, pid)
+	}
+	drain, err := json.Marshal(wire.Envelope{V: 1, Kind: wire.KindCtl, Op: "drain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.eth.Conn().Publish(wire.Ctl("memory"), drain); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 15*time.Second, "the memory to end on a drain and come back", func() bool {
+		pid, ok := registryPID(t, n.eth, "memory")
+		return ok && pid != before
+	})
+}
+
 func TestIdentityDurableCastKeepsItsCaller(t *testing.T) {
 	specs := graph()
 	specs[0].Durable = true

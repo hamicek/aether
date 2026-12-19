@@ -1,5 +1,5 @@
 import type { NatsConnection, NatsError } from "nats";
-import { jetstreamManagerOf, jetstreamOf } from "./connection";
+import { jetstreamManagerOf, jetstreamOf, linksOf } from "./connection";
 import { decode, encode, ErrorType, type Envelope, type WireError } from "./envelope";
 import { callSubject, castSubject, identityOf, lordCtlSubject, ownerOf, scopeKey } from "./identity";
 import { request } from "./request";
@@ -114,11 +114,16 @@ export function refusalCode(err: unknown): string {
 // default; `defaults.trace` is carried by every send that does not name its own. A Client is
 // immutable. Mirrors the Go SDK's Client.
 export class Client {
+  private readonly nc: NatsConnection;
+
+  // nc may be the ctx.nats of a thrall, whose calls go over another connection when it has the kv grant.
   constructor(
-    private readonly nc: NatsConnection,
+    nc: NatsConnection,
     readonly app: string,
     private readonly defaults: { trace?: string } = {},
-  ) {}
+  ) {
+    this.nc = linksOf(nc).bus;
+  }
 
   // with returns a copy of the client with another default app and/or trace, leaving this one
   // untouched - e.g. binding a per-request trace to a long-lived client: client.with({ trace }).
@@ -384,7 +389,8 @@ async function lordControl(
   opts: CallOpts = {},
 ): Promise<unknown> {
   const req: Envelope = { v: 1, id: nextId(), kind: "ctl", op, payload, ts: Date.now() };
-  const msg = await request(nc, lordCtlSubject(nc), encode(req), opts.timeoutMs ?? 5000);
+  const { bus } = linksOf(nc);
+  const msg = await request(bus, lordCtlSubject(bus), encode(req), opts.timeoutMs ?? 5000);
   const reply = decode(msg.data);
   if (reply.status === "error") throw new CallError(reply.error);
   return reply.payload;

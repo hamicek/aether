@@ -4,7 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { AckPolicy, connect, ErrorCode, nkeys, RetentionPolicy, StorageType, type Msg, type NatsConnection, type Subscription } from "nats";
 import { Client, sendConfirmedCast, startChild, stopChild } from "./client";
-import { connectOptions, open, type Env } from "./connection";
+import { connectOptions, drain, open, type Env, type Links } from "./connection";
 import { newCtx } from "./ctx";
 import { decode, encode, type Envelope } from "./envelope";
 import { ENV_NKEY, ENV_NKEY_KV, ENV_NKEY_STORAGE, ENV_RIGHTS, identified, mayAnswer, NotAllowedError, openMessage, parseFrom, takeIdentity, unknownCaller } from "./identity";
@@ -50,7 +50,7 @@ let storeDir = "";
 let nc: NatsConnection; // somebody without an identity, who can send anything
 let url = "";
 const thralls: Proc[] = [];
-const opened: NatsConnection[] = [];
+const opened: Links[] = [];
 const subs: Subscription[] = []; // of the running test: one left on "aether.>" would answer for every absent target
 
 beforeAll(async () => {
@@ -79,7 +79,7 @@ afterEach(() => {
 
 afterAll(async () => {
   for (const p of thralls) p.kill();
-  for (const c of opened) await c.close();
+  for (const links of opened) await drain(links).catch(() => {}); // a test has closed some already
   if (nc) await nc.close();
   server?.kill();
   if (storeDir) rmSync(storeDir, { recursive: true, force: true });
@@ -88,9 +88,9 @@ afterAll(async () => {
 // as connects this process as the thrall name with the given rights.
 async function as(name: string, rights: Rights = {}): Promise<NatsConnection> {
   const env: Env = { natsUrl: url, app, name, identity: takeIdentity(given(name, rights)) };
-  const { bus: conn } = await open(env, name);
-  opened.push(conn);
-  return conn;
+  const links = await open(env, name);
+  opened.push(links);
+  return links.bus;
 }
 
 // heard collects the messages that come on subject.

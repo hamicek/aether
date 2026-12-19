@@ -311,7 +311,7 @@ def _as_utf8(token: bytes) -> bytes:
     return token if not token or token.isascii() else token.decode("utf-8", "replace").encode()
 
 
-@dataclass(frozen=True)
+@dataclass(eq=False)
 class _Links:
     """The connections of a thrall. Without identities all of them are one. With identities the calls, the
     streams of the runtime and the JetStream of the app are in accounts of their own, and a connection
@@ -320,10 +320,12 @@ class _Links:
     bus: Any  # calls, casts, heartbeats
     storage: Any  # the thrall's mailbox and event log, to read from; None when it may read neither
     app: Any  # what ctx.nats is: the JetStream of the app with the kv grant, else the bus
+    ending: bool = False  # set once the thrall itself closes them
 
     async def drain(self) -> None:
         """End the connections after a drain of the thrall. The bus goes last: the replies of the handlers
         that were just waited for leave over it, also when one of the others is gone already."""
+        self.ending = True
         for nc in (self.storage, self.app):
             if nc is not None and nc is not self.bus and not nc.is_closed:
                 await nc.drain()
@@ -343,8 +345,24 @@ class NoStorageError(Exception):
         super().__init__("the thrall has no connection to its streams")
 
 
-async def _connect(url: str, name: str, error_cb: Optional[Callable[[Exception], Any]] = None) -> _Links:
-    """Connect the thrall that calls itself name, the way the lord's environment says."""
+def _exit_on_lost_connection(name: str) -> Callable[[str, Any], None]:
+    def lost(account: str, reason: Any) -> None:
+        new_logger(component="thrall", app=os.environ.get("AETHER_APP", ""), name=name).error(
+            "connection closed for good - self-terminating for restart", account=account, reason=str(reason))
+        os._exit(1)
+
+    return lost
+
+
+async def _connect(url: str, name: str, error_cb: Optional[Callable[[Exception], Any]] = None,
+                   lost: Optional[Callable[[str, Any], None]] = None) -> _Links:
+    """Connect the thrall that calls itself name, the way the lord's environment says.
+
+    lost is told that a connection other than the bus is closed for good though the thrall is not ending;
+    it ends the process unless a test says otherwise. The bus says so by itself: the heartbeats stop and the
+    lord restarts the thrall. Without its streams or the JetStream of the app the thrall would look healthy
+    and do nothing."""
+    lost = lost or _exit_on_lost_connection(name)
     own = _take_identity()
     if own is not None and own.name != name:
         raise RuntimeError(f'the thrall calls itself "{name}" but the lord gave it the identity of "{own.name}"')
@@ -352,8 +370,17 @@ async def _connect(url: str, name: str, error_cb: Optional[Callable[[Exception],
 
     async def to(account: str) -> _Connection:
         nc = _Connection()
-        await nc.connect(url, **_connect_kwargs(
-            name, os.environ.get("AETHER_NATS_CA"), os.environ.get("AETHER_NATS_NKEY_SEED"), error_cb, own, account))
+
+        async def closed() -> None:
+            # links are missing while the connections are being opened, which fails by itself.
+            if nc.links is not None and not nc.links.ending:
+                lost(account, nc.last_error or "closed by the thrall")
+
+        kwargs = _connect_kwargs(
+            name, os.environ.get("AETHER_NATS_CA"), os.environ.get("AETHER_NATS_NKEY_SEED"), error_cb, own, account)
+        if account != "bus":
+            kwargs["closed_cb"] = closed
+        await nc.connect(url, **kwargs)
         opened.append(nc)
         if own is not None:
             _owners[nc] = own
@@ -453,6 +480,17 @@ def _encode(e: dict) -> bytes:
 
 def _decode(data: bytes) -> dict:
     return json.loads(data)
+
+
+def _stop_order(data: bytes) -> Optional[str]:
+    """The order to end ("drain" or "shutdown") that a message on the thrall's control subject carries.
+    Anybody can have an answer of the NATS server delivered there, so what is not an envelope is no order."""
+    try:
+        e = _decode(data)
+    except (ValueError, RecursionError):
+        return None
+    op = e.get("op") if isinstance(e, dict) else None
+    return op if op in ("drain", "shutdown") else None
 
 
 # --- identities (mirrors sdk/go/thrall/identity.go, internal/identity and the TS identity.ts) ---
@@ -2546,7 +2584,8 @@ class Client:
     immutable. Mirrors the Go SDK's Client."""
 
     def __init__(self, nc: Any, app: str, trace: str = "") -> None:
-        self._nc = nc
+        # nc may be the ctx.nats of a thrall, whose calls go over another connection when it has the kv grant.
+        self._nc = _links_of(nc).bus
         self.app = app
         self._trace = trace
 
@@ -3077,8 +3116,8 @@ async def start(defn: ThrallDef) -> None:
 
     async def ctl_loop() -> None:
         async for msg in ctl_sub.messages:
-            e = _decode(msg.data)
-            if e.get("op") in ("drain", "shutdown"):
+            order = _stop_order(msg.data)
+            if order:
                 # Stop reading first, as the Go SDK does: with the mailbox closed and the
                 # subscriptions gone nothing new is taken (a caller is told at once that nobody is
                 # listening, instead of waiting for a reply that will not come). Then finish all the
@@ -3096,7 +3135,7 @@ async def start(defn: ThrallDef) -> None:
                     await pool.drain()
                 async with lock:
                     if defn.terminate:
-                        defn.terminate(e.get("op"), state)
+                        defn.terminate(order, state)
                 await nc.flush()
                 stop.set()
                 return
@@ -3668,8 +3707,8 @@ async def start_fsm(defn: FSM) -> None:
 
     async def ctl_loop() -> None:
         async for msg in ctl_sub.messages:
-            e = _decode(msg.data)
-            if e.get("op") in ("drain", "shutdown"):
+            order = _stop_order(msg.data)
+            if order:
                 # As start does: stop taking events in, handle every event already admitted (of a
                 # durable batch, the event in hand), then let the machine settle before terminate
                 # sees its final state.
@@ -3681,7 +3720,7 @@ async def start_fsm(defn: FSM) -> None:
                     await asyncio.wait((consumer,))
                 await m.quiesce()
                 if defn.terminate:
-                    defn.terminate(e.get("op"), m.state(), m.data)
+                    defn.terminate(order, m.state(), m.data)
                 stop.set()
                 return
 
@@ -3866,8 +3905,8 @@ async def start_event(defn: EventManager) -> None:
 
     async def ctl_loop() -> None:
         async for msg in ctl_sub.messages:
-            e = _decode(msg.data)
-            if e.get("op") in ("drain", "shutdown"):
+            order = _stop_order(msg.data)
+            if order:
                 # As start does: stop taking events in and let every handler see each event already
                 # admitted (of a durable batch, the event in hand) before terminate.
                 mailbox.close()
@@ -3877,7 +3916,7 @@ async def start_event(defn: EventManager) -> None:
                 if consumer is not None:
                     await asyncio.wait((consumer,))
                 if defn.terminate:
-                    defn.terminate(e.get("op"))
+                    defn.terminate(order)
                 stop.set()
                 return
 
@@ -4182,8 +4221,8 @@ async def start_edge(defn: EdgeDef) -> None:
         # Controlled shutdown from the lord. Unlike the other behaviours (which stop their mailbox and
         # terminate), the edge only signals stop and drains gracefully below.
         async for msg in ctl_sub.messages:
-            e = _decode(msg.data)
-            if e.get("op") in ("drain", "shutdown"):
+            order = _stop_order(msg.data)
+            if order:
                 stop.set()
                 return
 

@@ -99,7 +99,7 @@ func StartEdge(def EdgeDef) error {
 	fail := func(err error) error {
 		closeStop()
 		<-runDone
-		_ = nc.Drain()
+		_ = links.close()
 		return err
 	}
 
@@ -133,12 +133,12 @@ func StartEdge(def EdgeDef) error {
 			def.Stop()
 		}
 		<-runDone
-		return nc.Drain()
+		return links.close()
 	case <-runDone:
 		// The run-loop ended on its own: wind down heartbeat/fencing and drain. Returning runErr makes
 		// a run-loop error an abnormal (non-zero) exit, so the lord restarts per policy; nil is a clean stop.
 		closeStop()
-		_ = nc.Drain()
+		_ = links.close()
 		return runErr
 	}
 }

@@ -8,6 +8,7 @@ import {
   type NatsConnection,
 } from "nats";
 import { bindIdentity, identified, ownerOf, takeIdentity, type Account, type OwnIdentity } from "./identity";
+import { newLogger } from "./log";
 import { newSecret } from "./request";
 import { stateAPI } from "./subjects";
 
@@ -93,8 +94,21 @@ export class NoStorageError extends Error {
   }
 }
 
+// The links a drain is closing.
+const ending = new WeakSet<Links>();
+
+// Lost is told that a connection other than the bus is closed for good though the thrall is not ending. The
+// bus says so by itself: the heartbeats stop and the lord restarts the thrall. Without its streams or the
+// JetStream of the app the thrall would look healthy and do nothing.
+export type Lost = (account: Account, reason: string) => void;
+
+const exitOnLost = (env: Env, name: string): Lost => (account, reason) => {
+  newLogger({ component: "thrall", app: env.app, name }).error("connection closed for good - self-terminating for restart", { account, reason });
+  process.exit(1);
+};
+
 // open connects the thrall that calls itself name.
-export async function open(env: Env, name: string): Promise<Links> {
+export async function open(env: Env, name: string, lost: Lost = exitOnLost(env, name)): Promise<Links> {
   const own = env.identity;
   if (own && own.name !== name) {
     throw new Error(`the thrall calls itself "${name}" but the lord gave it the identity of "${own.name}"`);
@@ -117,6 +131,12 @@ export async function open(env: Env, name: string): Promise<Links> {
         }
       : linksOf(bus);
     for (const nc of opened) linksOfConnection.set(nc, links);
+    for (const [account, nc] of [["storage", links.storage], ["kv", links.app]] as const) {
+      if (!nc || nc === bus) continue;
+      void nc.closed().then((err) => {
+        if (!ending.has(links)) lost(account, String(err ?? "closed by the thrall"));
+      });
+    }
     return links;
   } catch (err) {
     await Promise.all(opened.map((nc) => nc.close()));
@@ -126,7 +146,9 @@ export async function open(env: Env, name: string): Promise<Links> {
 
 // drain ends the connections after a drain of the thrall. The bus goes last: the replies of the handlers
 // that were just waited for leave over it, also when one of the others is gone already.
-export async function drain({ bus, storage, app }: Links): Promise<void> {
+export async function drain(links: Links): Promise<void> {
+  ending.add(links);
+  const { bus, storage, app } = links;
   for (const nc of new Set([storage, app])) {
     if (nc && nc !== bus && !nc.isClosed()) await nc.drain();
   }

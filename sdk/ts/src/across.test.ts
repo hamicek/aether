@@ -2,8 +2,10 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:te
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AckPolicy, connect, nkeys, RetentionPolicy, StorageType, type JetStreamManager, type NatsConnection } from "nats";
-import { sendConfirmedCast } from "./client";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { AckPolicy, connect, headers, nkeys, RetentionPolicy, StorageType, type JetStreamManager, type NatsConnection } from "nats";
+import { Client, sendConfirmedCast } from "./client";
 import { drain, open, type Links } from "./connection";
 import { newCtx } from "./ctx";
 import { DeliveryLedger, openDeliveryLedger } from "./deliveries";
@@ -13,6 +15,7 @@ import { newLogger } from "./log";
 import { Mailbox, mailboxLimitsFromEnv } from "./mailbox";
 import { Puller } from "./pull";
 import { rebuild, replayDirectly, ReplayIncompleteError } from "./rebuild";
+import { SSEStream } from "./stream";
 import { stateAPI, subjects } from "./subjects";
 
 // Tests of a thrall whose streams are in another account, as they are with identities on. The server here is
@@ -37,6 +40,7 @@ let url = "";
 let lord: NatsConnection; // in the account of the state
 let jsm: JetStreamManager; // the lord's
 let links: Links;
+let lost: string[] = []; // the connections "me" reported as closed for good
 
 // service is one passage from an account to the state: what it is there, and what the account calls it.
 const service = (inside: string, streamed = false) => ({ inside, outside: inside.replace("$JS.API", stateAPI), streamed });
@@ -88,6 +92,7 @@ beforeEach(async () => {
   await jsm.streams.add({ name: stream, subjects: [identified.castsFromAnyone(app, "me")], retention: RetentionPolicy.Workqueue, storage: StorageType.Memory });
   await jsm.consumers.add(stream, { durable_name: "me", ack_policy: AckPolicy.Explicit });
   await jsm.streams.add({ name: log, subjects: [subjects.eventLog(app, "me")], storage: StorageType.Memory, allow_direct: true });
+  lost = [];
   links = await connectAsMe(ENV_NKEY_STORAGE, ENV_NKEY_KV);
 });
 
@@ -101,7 +106,7 @@ afterEach(async () => {
 function connectAsMe(...further: string[]): Promise<Links> {
   const seeds = [ENV_NKEY, ...further].map((env) => [env, new TextDecoder().decode(keys[env].getSeed())]);
   const env = { ...Object.fromEntries(seeds), AETHER_APP: app, AETHER_NAME: "me", [ENV_RIGHTS]: '{"calls":["me"],"replay":true}' };
-  return open({ natsUrl: url, app, name: "me", identity: takeIdentity(env) }, "me");
+  return open({ natsUrl: url, app, name: "me", identity: takeIdentity(env) }, "me", (account) => lost.push(account));
 }
 
 async function store(subject: string, ...data: string[]): Promise<void> {
@@ -263,6 +268,19 @@ test.skipIf(!hasServer)("a replay whose connection ends fails", async () => {
   links = await connectAsMe();
 });
 
+// The server adds its headers to those an event was stored with. An event that has some of the same names is
+// an event all the same.
+test.skipIf(!hasServer)("an event stored with headers of the server's names is replayed like any other", async () => {
+  const stored = [["Status", "404"], ["Status", "204"], ["Status", "500"], ["Description", "x"],
+    ["Nats-Sequence", "77"], ["Nats-Sequence", "x"], ["Nats-Last-Sequence", "7"], ["Nats-Num-Pending", "0"]];
+  for (const header of stored) {
+    const h = headers();
+    h.set(header[0], header[1]);
+    await lord.jetstream().publish(subjects.eventLog(app, "me"), JSON.stringify(header), { headers: h });
+  }
+  expect(await replayed()).toEqual(stored);
+});
+
 // --- the connections of a thrall ---
 
 test.skipIf(!hasServer)("a thrall appends, replays and casts with confirmation as it always has", async () => {
@@ -296,4 +314,41 @@ test.skipIf(!hasServer)("a thrall that cannot open all its connections opens non
     AETHER_APP: app, AETHER_NAME: "me", [ENV_RIGHTS]: "{}",
   };
   await expect(open({ natsUrl: url, app, name: "me", identity: takeIdentity(env) }, "me")).rejects.toThrow(/authorization/i);
+});
+
+// Calls and casts do not go over the connection a thrall with the kv grant finds in its Ctx, and neither do the
+// events of the app. What takes that connection finds the right one by itself.
+test.skipIf(!hasServer)("a Client and an SSEStream over ctx.nats of a thrall with the kv grant reach the others", async () => {
+  expect(ctx().nats).not.toBe(links.bus);
+  await new Client(ctx().nats, app).with({ trace: "t" }).castConfirmed("me", "op");
+  expect((await jsm.streams.info(stream)).state.messages).toBe(1);
+
+  const sse = new SSEStream(ctx());
+  const http = createServer((req, res) => void sse.serveClient(req, res, "test.site.evt"));
+  await new Promise<void>((listening) => http.listen(0, "127.0.0.1", listening));
+  // The browser learns of the subscription only from the first event, so there is one until it does.
+  const events = setInterval(() => links.bus.publish("test.site.evt", "heard"), 20);
+  try {
+    const response = await fetch(`http://127.0.0.1:${(http.address() as AddressInfo).port}`);
+    const { value } = await response.body!.getReader().read();
+    expect(text(value!)).toContain("data: heard");
+  } finally {
+    clearInterval(events);
+    sse.close();
+    http.close();
+  }
+});
+
+// Without its streams or the JetStream of the app a thrall would look healthy and do nothing.
+test.skipIf(!hasServer)("a connection closed for good is reported, unless the thrall is ending", async () => {
+  const other = await connectAsMe(ENV_NKEY_STORAGE, ENV_NKEY_KV);
+  await drain(other);
+  await Bun.sleep(50);
+  expect(lost).toEqual([]);
+  await links.storage!.close();
+  await Bun.sleep(50);
+  expect(lost).toEqual(["storage"]);
+  await links.app.close();
+  await Bun.sleep(50);
+  expect(lost).toEqual(["storage", "kv"]);
 });

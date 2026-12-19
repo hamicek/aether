@@ -33,6 +33,7 @@ func TestCrossLanguageIdentity(t *testing.T) {
 				"CannotBeForged":                TestIdentityCannotBeForged,
 				"KVThrallCannotForge":           TestIdentityKVThrallCannotForge,
 				"CannotWriteThroughAReply":      TestIdentityThrallCannotWriteThroughAReply,
+				"AnswerIsNoOrderToEnd":          TestIdentityAnswerIsNoOrderToEnd,
 				"DurableCastKeepsItsCaller":     TestIdentityDurableCastKeepsItsCaller,
 				"IdempotencyKeyIsTheCallersOwn": TestIdentityIdempotencyKeyIsTheCallersOwn,
 				"ConfirmedCastsWithTheSameKey":  TestIdentityConfirmedCastsWithTheSameKey,
