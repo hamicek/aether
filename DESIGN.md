@@ -1041,23 +1041,43 @@ reimplement it. Auth splits into three layers with a clear boundary:
     reply subject, for JetStream's answer, and the target may subscribe to its own casts. It could then
     forge the server's answers to that caller's other JetStream requests, but neither what a fetch
     delivers nor a reply to a call.
-  - *Names are protected, the runtime's state is not.* JetStream answers a request onto its reply
-    subject, and that may be a subject a stream captures. So any identity that may send one request
-    JetStream answers - reading the lease is enough - can append an answer to the event log of another
-    thrall or overwrite a key of a runtime bucket, the lord's lease included. Taking the requests away
-    would cost ordinary thralls the event log, confirmed casts and fencing; the account boundary of §14
-    closes it. The JetStream API itself is out of reach since the server refuses a reply there (embedded
-    since 2.15): before, the empty answer about a missing key was a valid `STREAM.DELETE` and a PubAck a
-    valid `STREAM.PURGE` of any stream.
-  - *The same gap divides thralls into ordinary and trusted.* An ordinary thrall gets only answers whose
-    content it does not choose, and those are not valid messages to a thrall. `kv`, `spawn`, `durable` and `event_log_use = "rebuild"`
-    each allow a request that returns content of the thrall's own making, so such a thrall can have a
-    message delivered under a foreign name. The lord names them in its log. Closing this takes the
-    account boundary of §14.
-  - *`kv` stops short of the runtime's buckets* (liveness lease, singleton locks, registry, delivery
-    ledger), which the thrall may neither write nor administer; a durable one keeps writing the ledger.
-  - *The key is in the environment*, because behind a launcher the lord does not know the thrall's OS
-    user and could not set the owner of a file. Thralls under one OS user can read it from each other.
+  - *The runtime's state is in a NATS account of its own.* JetStream publishes the answer to a request
+    onto its reply subject, whatever the requester may publish to, and that may be a subject a stream
+    captures. Permissions cannot express it: with everything in one account any identity that may send one
+    request - reading the lease is enough - could append an answer to the event log of another thrall or
+    overwrite a key of a runtime bucket. An account boundary can, because an answer comes out in the
+    account of the requester and an import does not pass it on. There are four:
+
+    | Account | Holds | Who connects |
+    |---|---|---|
+    | state (the server's global one) | lease, locks, registry, ledger, mailboxes, event logs | the lord |
+    | bus | calls, casts, heartbeats; no JetStream | everybody |
+    | storage | nothing; requests for a thrall's own log and mailbox start here | `durable`, `event_log_use = "rebuild"` |
+    | kv | the JetStream of the app | `kv` |
+
+    The state imports nothing; the others import the few requests a thrall needs, the JetStream API under
+    `$JS.state.API.` (`wire.StateAPI`). The state stays in the global account so that the streams of a run
+    without identities are found in place. The app's own buckets there are not, and the lord names them.
+  - *Reading stored content has a connection of its own.* A thrall chooses what is in its log, its mailbox
+    and its buckets, so an answer with such content, sent to the subject of a call, would be a call under a
+    foreign name. In the storage and kv accounts nobody listens for calls. Hence up to three connections
+    and a key for each, and only `spawn` leaves a thrall trusted: one that runs any command gets to the
+    keys of others outside the bus. The lord names such thralls in its log.
+  - *The lord creates the consumer of a mailbox, and a log is read without one.* A consumer can be told to
+    deliver anywhere in the account of its stream, over the lease for instance. The replay asks for events by
+    sequence (`DIRECT.GET` in batches). Each answer names the one before it, so a lost event is noticed. It
+    also keeps nothing on the server, however long the thrall takes over an event.
+  - *One cast per request.* To the server an empty message is the end of an answer on its way between
+    accounts, and a stored cast may be empty. In a batch it would cut off the casts behind it until their
+    AckWait, and each cut would count as a failed delivery. The SDKs keep up to 32 single requests open
+    instead. That costs more than half of the durable throughput (Go: 67,000 a second against 150,000).
+  - *Casts cross only for a thrall with a mailbox.* The way through the boundary costs more than plain
+    delivery; opened for everybody it took a quarter of the throughput of all casts.
+  - *What remains.* An answer whose content the thrall does not choose can still be sent to any subject of
+    the calls. It is no valid message to a thrall, but the lord takes anything on a heartbeat subject for a
+    sign of life. And accounts do not limit how much a thrall asks for or stores (§13d).
+  - *The keys are in the environment*, because behind a launcher the lord does not know the thrall's OS
+    user and could not set the owner of a file. Thralls under one OS user can read them from each other.
   - *A child has at most the calls and grants of its parent*, plus the right to call the parent.
   - *All or nothing.* One thrall without limits could send under any name, so there is no per-thrall
     switch, and an SDK that does not know identities is refused rather than let in as unknown.
@@ -1587,7 +1607,7 @@ the options of today's NATS servers, not of future ones: those of servers newer 
 reads from the server's raw answer, but it has to know their names. It covers streams only: a consumer
 in place is attached as it is, see above. And it looks at no other stream: whoever may create streams can
 have one that mirrors an event log, or one that has a mailbox as its source and so takes the casts out of
-it. Closing that takes the account boundary of §14.
+it. With identities on no thrall may, see the account of the state in §11b.
 
 ---
 
@@ -2187,7 +2207,8 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   connections up, an nkey rotation closes a connection using the removed key (it reconnects with the
   new one), and structural changes (listen, role set) still need a restart. Still open: mutual TLS,
   and the account boundary below.
-- **An account boundary against a deliberate misuse of a role identity.** Subject
+- **An account boundary for the roles of `[nats.security]`.** Thrall identities have one (§11b), the
+  roles do not, so it holds only against mistakes there. Subject
   permissions check the subject a client publishes to, not the reply subject of its request (a server
   from 2.14.10 on, or 2.15.3 in the 2.15 line, refuses those under `$JS.`, so streams
   cannot be deleted that way), and JetStream answers every request (API response, PubAck, direct get)
@@ -2197,7 +2218,7 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   liveness lease overwritten to a stored spawn delivered to the lord). No subject rule can express
   this; the boundary that holds is a separate NATS account for the runtime state and the lord's
   control subjects, exporting to the clients' account only what they legitimately use (the data
-  plane, reads of the state). That is a design of its own, not built yet; until then the role tier
+  plane, reads of the state). Until the roles have it the role tier
   guards against mistakes, not against an attacker holding the operator or thrall identity.
 - **Cross-node placement and scheduling - deliberately outside aether.** Which node runs what,
   re-placement on node failure, capacity-aware scheduling and scaling an instance count across nodes

@@ -19,7 +19,8 @@ exec = ["../../bin/identity", "client"]
 
 With `[identity]` on, the lord gives every thrall a key of its own and the bus server lets each do only
 what the manifest says. The server also vouches for the sender, so the vault can rely on
-`ctx.Caller()`. The thralls here are in Go; in TypeScript and Python the same is `ctx.caller`.
+`ctx.Caller()`. The thralls here are in Go; in TypeScript and Python the same is `ctx.caller`. What the
+runtime itself stores, such as the lord's lease and the event logs, no thrall can reach.
 
 ## Run
 

@@ -72,7 +72,7 @@ Everything below is implemented and exercised for real (see the manifests in `ex
 | **Spawn** | ✅ | The lord starts thralls as OS processes, injects the `AETHER_*` env, watches their exit code |
 | **Polyglot SDK** | ✅ | **TS/Bun**, **Python**, **Go** - the same wire contract, indistinguishable to the lord. A thin **C#** client (consume + cast + durable mailbox) for data-processing thralls - see `sdk/csharp` and `examples/csharp-consumer` |
 | **Messaging** | ✅ | `call` (sync request/reply), `cast` (fire-and-forget), a serialized mailbox |
-| **Thrall identities** | ✅ | opt-in for the whole app -> each thrall has a key of its own, may call only what the manifest lists, and a handler knows for certain who is calling (`ctx.Caller()`). Embedded bus; Go, TypeScript and Python - see [Thrall identities](#thrall-identities) |
+| **Thrall identities** | ✅ | opt-in for the whole app -> each thrall has a key of its own, may call only what the manifest lists, and a handler knows for certain who is calling (`ctx.Caller()`). The runtime's own state is out of every thrall's reach. Embedded bus; Go, TypeScript and Python - see [Thrall identities](#thrall-identities) |
 | **Bounded mailbox** | ✅ | every thrall's mailbox is bounded by a count and bytes (default 10,000 messages, 64 MiB, per thrall in the manifest): a call to a full mailbox is refused at once with the retryable `overloaded` error (503 at the ingress), a cast is dropped and counted; visible in `ps`, `describe`, metrics, fleet health and the dashboard. Go + TS + Python - see [Overload](#overload-bounded-mailbox) |
 | **Client** | ✅ | calling a thrall needs only a NATS connection: `thrall.NewClient` / `new Client` / `aether.Client` work outside a handler, address a thrall in another app, carry a trace and an idempotency key; Go adds the typed `CallInto[T]`. Go + TS + Python - see [Calling a thrall](#calling-a-thrall-the-client) |
 | **Typed refusals** | ✅ | `Refuse(code, message)` from a handler -> the caller gets a typed error with a stable machine code, told apart from a failure by type, not by message text; a refusal is not the thrall's last error. Go + TS + Python - see [Refusing a request](#refusing-a-request) |
@@ -477,7 +477,7 @@ durable = false                          # true -> cast over JetStream
 # mailbox_max_bytes = 67108864           # ... and in bytes (default 64 MiB)
 # max_deliver = 5                        # durable only: handler starts before a cast is given up as poison
 # calls  = ["ledger:append", "audit"]    # with [identity] on: whom it may call (see Thrall identities)
-# grants = ["kv", "spawn"]               # with [identity] on: JetStream/KV of its own, children
+# grants = ["kv", "spawn"]               # with [identity] on: JetStream/KV of the app, children
 ```
 
 **When the lord gives up.** A thrall started more than `max` times within `within_ms` is not
@@ -1442,7 +1442,8 @@ Four honest limits:
   stored rollup direct-got into a runtime bucket wipes it; a cast into a durable mailbox whose reply
   is an event log appends to that log. Subject permissions cannot express a rule on reply subjects.
   The boundary that holds is a separate NATS account for the runtime state and the lord's control
-  subjects, which is not built yet (see [ROADMAP.md](./ROADMAP.md)). Until then the role tier
+  subjects. [Thrall identities](#thrall-identities) have it, the roles do not yet (see
+  [ROADMAP.md](./ROADMAP.md)). Until then the role tier
   **guards against mistakes, not against someone deliberately misusing the operator or thrall
   identity**: give those identities only to clients you would trust not to turn against the node.
 
@@ -1524,7 +1525,7 @@ calls = ["memory:append", "registry"]  # one operation of memory, all of registr
 [[thrall]]
 name   = "scheduler"
 exec   = ["./scheduler"]
-grants = ["kv", "spawn"]             # JetStream and KV of its own; starting and stopping children
+grants = ["kv", "spawn"]             # the JetStream and KV of the app; starting and stopping children
 ```
 
 The lord then gives every process it starts a key of its own (nkey), and the server admits nobody else
@@ -1549,35 +1550,38 @@ and lets each do only what its manifest entry says:
   `grants` and `eventLogUse` in TypeScript, `event_log_use` in Python); the calls
   and grants cannot exceed those of the parent, except that the child may call its parent. Once a child is
   stopped or gone, its key opens nothing and every connection made with it is closed.
+- **What the runtime stores is out of reach.** The lord's lease, the registry, the mailboxes and the event
+  logs are in a NATS account that only the lord connects to. A thrall appends to its own event log, and
+  with `event_log_use = "rebuild"` or `durable = true` it reads its own log or mailbox back; it cannot
+  change or delete any of it, nor touch what belongs to another.
+- **`kv` opens a JetStream of the app**, apart from the runtime's. `ctx.NATS` (`ctx.nats`) of such a thrall
+  leads there, so KV and streams work as usual, and everybody with the grant shares them. Calls go through
+  `ctx.Call` and `ctx.Cast`; the subjects of the thralls are not on that connection. Without the grant the
+  connection is that of the calls, and JetStream does not answer on it.
 - **The operator CLI** has an identity of its own, `_operator`. `aether up` keeps its key in
   `.aether-operator.nk` (mode 0600, removed when the node ends) next to `.aether-endpoint`: whoever can read that
   file may call every thrall.
 
 What this does not give you:
 
-- **It protects names, not the runtime's state.** The server does not check where the answer to a request
-  is sent, and JetStream sends its answers wherever the request says. So any thrall, even one with no
-  rights at all, can have such an answer delivered as a command to JetStream itself: delete or purge a
-  stream (an event log, a mailbox, the lord's lease, which brings the whole app down), or put a
-  meaningless record into one. The operator can do the same. It cannot choose the content, so it cannot
-  make another thrall carry out a call or pass for somebody in one; it can fake a heartbeat. Closing this takes a NATS account of its own for the
-  runtime's state ([ROADMAP.md](./ROADMAP.md)); until then run only code you trust not to sabotage the
-  node, and keep an audit trail that has to survive it elsewhere too.
-- **Some rights make a thrall trusted.** `grants` of either kind, `durable` and `event_log_use =
-  "rebuild"` all need JetStream requests that answer with content the thrall can choose, and the server
-  does not check where such an answer is sent. A thrall with one of them could have a message delivered
-  under the name of another. The lord logs which thralls are trusted at start; give these rights only to
-  code you would trust with every name in the app.
+- **`spawn` makes a thrall trusted.** It may have any command run, and a program run by the same user can
+  read the keys of others. The lord logs which thralls are trusted at start; give the right only to code
+  you would trust with every name in the app.
+- **A thrall can make noise.** It can have the server send an answer of JetStream's to another thrall or
+  to the lord. It does not choose the content, so nobody takes it for a call, but as a heartbeat it counts:
+  a thrall that hangs could be kept from being restarted that way.
+- **Nothing here limits how much a thrall takes.** One can flood the server with requests or fill the disk
+  through its own event log. Set the limits of the streams for that.
 - **A confirmed cast can be blocked on purpose.** A mailbox drops a second message with the same id, and
   a thrall that may cast to it can send one with the id another sender is about to use. Keys nobody can
   guess prevent that. The same goes for an event appended under the id of the message it came from
   (`ctx.MsgID`): the sender chooses that id.
-- **Keys travel in the environment.** A process of the same OS user can read another's environment, so
+- **Keys travel in the environment**, one for each account the thrall connects to. A process of the same OS user can read another's environment, so
   thralls that must not trust each other need an OS user each, which a
-  [launcher](#starting-a-thrall-without-a-shell) can give them. The SDK removes the key from its own
+  [launcher](#starting-a-thrall-without-a-shell) can give them. The SDK removes them from its own
   environment, so programs a thrall starts do not inherit it. **On Bun start programs with
   `env: process.env`**: without it `Bun.spawn` hands down the environment the thrall itself was started
-  with, the key included, and so do `spawnSync` and `execSync` in its older versions. A web `Worker`
+  with, the keys included, and so do `spawnSync` and `execSync` in its older versions. A web `Worker`
   also starts with that environment unless it is given one: `new Worker(url, { env: { ...process.env } })`.
 - **No streams for a browser.** A thrall may subscribe to its own subjects only, so an `SSEStream` on a
   bus with identities delivers nothing.
@@ -1587,12 +1591,18 @@ What this does not give you:
 - **Names are stricter**: letters, digits, `_` and `-` in the names of the app and the thralls.
 
 A Python thrall needs the `nkeys` package to sign in: `pip install 'nats-py[nkeys]'`. Go and TypeScript
-need nothing more. In TypeScript, JetStream is opened without its account check, which no thrall has a
-right to: `ctx.nats.jetstream({ checkAPI: false })`.
+need nothing more. **Upgrade the lord and the SDKs together**: with identities on, a thrall whose SDK is of another
+version may find neither its mailbox nor its event log.
+
+A durable thrall takes fewer casts a second with identities on than without, because the server hands them
+over one by one: a thrall in Go took about 67,000 a second instead of 150,000 on a laptop.
 
 Turning identities on or off changes the subject a durable mailbox listens on. The lord replaces an
 empty mailbox on its own. One that still holds casts it keeps and refuses to start, because they would
-be lost: run the app under the old setting until they are handled. Limits you set on the mailbox stay. A runnable example is [`examples/identity/`](./examples/identity/).
+be lost: run the app under the old setting until they are handled. Limits you set on the mailbox stay, and
+so do the event logs. **The buckets and streams of the app do not move**: what it stored without identities is
+out of its reach once they are on, and the other way round. Nothing is deleted, and the lord names what
+it finds when you turn them on. A runnable example is [`examples/identity/`](./examples/identity/).
 
 ## Deliberately deferred
 

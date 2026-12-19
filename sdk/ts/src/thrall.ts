@@ -190,8 +190,8 @@ export interface Ctx {
   // caller is who sent the message being handled, as the bus enforced it: caller.is("runner"),
   // caller.name, caller.operator, or String(caller) for a log. It is unknown on the Ctx from init, for a
   // timer of the thrall's own, and whenever identities are off; never is it a name the sender merely
-  // claimed. The limits are in the manifest: a thrall with a right that makes it a trusted one (durable,
-  // a rebuilt event log, the grants kv and spawn) could still send under a foreign name.
+  // claimed. The limit is in the manifest: a thrall granted spawn runs any command, so it could get to
+  // the key of another and send under its name.
   caller: Identity;
   // singletonEpoch is this thrall's fencing epoch when it is a singleton (0 otherwise), constant
   // for the process lifetime. Singleton fencing only bounds liveness overlap, not write access; for

@@ -50,8 +50,8 @@ func (i Identity) String() string {
 // Caller is who sent the message being handled. It is unknown on the Ctx from Init, for a timer of
 // the thrall's own, and whenever identities are off; never is it a name the sender merely claimed.
 //
-// The limits are in the manifest: a thrall with a right that makes it a trusted one (durable, a
-// rebuilt event log, the grants kv and spawn) could still send under a foreign name.
+// The limit is in the manifest: a thrall granted spawn runs any command, so it could get to the key of
+// another and send under its name.
 func (c *Ctx) Caller() Identity { return c.caller }
 
 // sentBy sets the caller on a Ctx fresh from forMessage.

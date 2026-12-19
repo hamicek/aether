@@ -2522,8 +2522,8 @@ class Ctx:
     # caller is who sent the message being handled, as the bus enforced it: caller.is_("runner"),
     # caller.name, caller.operator, or str(caller) for a log. It is unknown on the Ctx from init, for a
     # timer of the thrall's own, and whenever identities are off; never is it a name the sender merely
-    # claimed. The limits are in the manifest: a thrall with a right that makes it a trusted one (durable,
-    # a rebuilt event log, the grants kv and spawn) could still send under a foreign name.
+    # claimed. The limit is in the manifest: a thrall granted spawn runs any command, so it could get to
+    # the key of another and send under its name.
     caller: Identity = UNKNOWN_CALLER
     # _deadline is the instant (Unix ms) the sender of the message being handled stops waiting for
     # it: the deadline of a call, None for anything else (a cast, a timer, an event, the Ctx from
