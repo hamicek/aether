@@ -190,11 +190,15 @@ func (d *deniedPublishes) countReply(subject string) int {
 	return d.replies[subject]
 }
 
-// all returns a copy of every refused subject with its count.
+// all returns a copy of every refused subject with its count, whichever way it was refused.
 func (d *deniedPublishes) all() map[string]int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return maps.Clone(d.subjects)
+	refused := maps.Clone(d.subjects)
+	for subject, count := range d.replies {
+		refused[subject] += count
+	}
+	return refused
 }
 
 // expect runs an attempt that must be refused and fails the test unless the server reported a
@@ -1088,6 +1092,86 @@ func TestOperatorCannotSnapshotStreams(t *testing.T) {
 	if msg, err := lordCtl.NextMsg(300 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
 		t.Errorf("lord received %q on %q from the operator's snapshot (err %v), want nothing", msgData(msg), wire.LordCtl(), err)
 	}
+}
+
+// TestReplyCannotReachTheJetStreamAPI proves that nobody, the lord included, can have the answer to a
+// request delivered to the JetStream API, where it would delete or purge a stream the requester may
+// not touch: the server refuses the request for its reply subject.
+func TestReplyCannotReachTheJetStreamAPI(t *testing.T) {
+	bus := startRoleBus(t)
+	lord := bus.connect(bus.lordSeed)
+	ljs, err := lord.JetStream(nats.MaxWait(2 * time.Second))
+	if err != nil {
+		t.Fatalf("lord JetStream: %v", err)
+	}
+	log := provisionEventLog(t, ljs, "demo", "worker")
+
+	for role, seed := range map[string]string{"lord": bus.lordSeed, "thrall": bus.thrallSeed, "operator": bus.operatorSeed} {
+		client, denied := bus.connectRecording(seed)
+		for _, request := range []string{"$JS.API.DIRECT.GET." + log, "$JS.API.STREAM.INFO." + log, wire.Cast("demo", "worker")} {
+			for _, reply := range []string{"$JS.API.STREAM.DELETE." + log, "$JS.API.STREAM.PURGE." + log} {
+				denied.expectReply(t, role+": "+request, reply, func() error {
+					return publishAndFlush(client, &nats.Msg{Subject: request, Reply: reply, Data: []byte(`{"seq":1}`)})
+				})
+			}
+		}
+	}
+	if si, err := ljs.StreamInfo(log); err != nil || si.State.Msgs != 1 {
+		t.Errorf("the event log after the attempts holds %v messages (err %v), want 1", storedMsgs(si), err)
+	}
+}
+
+// TestReplyStillReachesADeniedSubject is the limit of the role tier on record: outside the JetStream
+// API the server does not check where a reply goes, so an operator has an answer of JetStream
+// delivered to the lord's control subject and into an event log, neither of which it may publish to.
+// It takes a NATS account for the runtime's state to stop it. If this test ever fails, the guarantee
+// has become stronger and the documentation must follow.
+func TestReplyStillReachesADeniedSubject(t *testing.T) {
+	bus := startRoleBus(t)
+	lord := bus.connect(bus.lordSeed)
+	ljs, err := lord.JetStream(nats.MaxWait(2 * time.Second))
+	if err != nil {
+		t.Fatalf("lord JetStream: %v", err)
+	}
+	log := provisionEventLog(t, ljs, "demo", "worker")
+	ctl, err := lord.SubscribeSync(wire.LordCtl())
+	if err != nil {
+		t.Fatalf("lord subscribe: %v", err)
+	}
+	if err := lord.Flush(); err != nil {
+		t.Fatalf("lord flush: %v", err)
+	}
+
+	operator := bus.connect(bus.operatorSeed)
+	for _, reply := range []string{wire.LordCtl(), wire.EventLog("demo", "worker")} {
+		if err := publishAndFlush(operator, &nats.Msg{Subject: "$JS.API.DIRECT.GET." + log, Reply: reply, Data: []byte(`{"seq":1}`)}); err != nil {
+			t.Fatalf("operator request answered to %s: %v", reply, err)
+		}
+	}
+	if msg, err := ctl.NextMsg(2 * time.Second); err != nil || msgData(msg) != "stored" {
+		t.Errorf("the lord's control subject got %q (err %v), want the stored message", msgData(msg), err)
+	}
+	var si *nats.StreamInfo
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if si, err = ljs.StreamInfo(log); err == nil && si.State.Msgs == 2 {
+			return
+		}
+	}
+	t.Errorf("the event log holds %v messages (err %v), want the answer added to the one stored", storedMsgs(si), err)
+}
+
+// provisionEventLog creates the event log of a thrall with one message, "stored", and returns the name
+// of its stream.
+func provisionEventLog(t *testing.T, js nats.JetStreamContext, app, name string) string {
+	t.Helper()
+	stream, subject := wire.EventLogStream(app, name), wire.EventLog(app, name)
+	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{subject}, AllowDirect: true}); err != nil {
+		t.Fatalf("add stream %q: %v", stream, err)
+	}
+	if _, err := js.Publish(subject, []byte("stored")); err != nil {
+		t.Fatalf("publish to %q: %v", stream, err)
+	}
+	return stream
 }
 
 // TestOperatorObservesRuntime proves the operator keeps what it is for under the deny list, and that

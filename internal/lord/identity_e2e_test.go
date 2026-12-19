@@ -502,6 +502,39 @@ func TestIdentityThrallCannotDeleteAStreamThroughAReply(t *testing.T) {
 	}
 }
 
+// The other limit on record: the server guards the JetStream API against replies, not what the
+// streams capture. So the answer to a request of an ordinary thrall still lands in the log of another
+// one or among the lord's leases. It takes a NATS account for the state to stop it. If this test ever
+// fails, the guarantee has become stronger and the documentation must follow.
+func TestIdentityOrdinaryThrallCanStillWriteThroughAReply(t *testing.T) {
+	n := startIdentified(t, "idwrite", graph()...)
+	js, err := n.eth.Conn().JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []struct {
+		stream, subject string
+		kept            uint64 // a bucket keeps only the last value of a key
+	}{
+		{wire.EventLogStream(n.app, "memory"), wire.EventLog(n.app, "memory"), uint64(len(answeredRequests("", "")))},
+		{"KV_aether_lords", "$KV.aether_lords.another", 1},
+	} {
+		for what, request := range answeredRequests(n.app, "runner") {
+			request.Reply = target.subject
+			if got := n.must("runner", "raw", request); got != "accepted" {
+				t.Errorf("%s answered to %s: %s", what, target.subject, got)
+			}
+		}
+		waitFor(t, 5*time.Second, "the answers in "+target.stream, func() bool {
+			si, err := js.StreamInfo(target.stream, &nats.StreamInfoRequest{SubjectsFilter: target.subject})
+			if err != nil {
+				return false
+			}
+			return si.State.Subjects[target.subject] == target.kept
+		})
+	}
+}
+
 func TestIdentityDurableCastKeepsItsCaller(t *testing.T) {
 	specs := graph()
 	specs[0].Durable = true
