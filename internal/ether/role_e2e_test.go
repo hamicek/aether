@@ -106,7 +106,7 @@ func (b *roleBus) connect(seed string) *nats.Conn {
 // connection, so a test can prove an attempt was refused by the permissions.
 func (b *roleBus) connectRecording(seed string) (*nats.Conn, *deniedPublishes) {
 	b.t.Helper()
-	denied := &deniedPublishes{subjects: make(map[string]int)}
+	denied := &deniedPublishes{subjects: make(map[string]int), replies: make(map[string]int)}
 	return b.dial(seed, denied.record), denied
 }
 
@@ -127,10 +127,12 @@ func (b *roleBus) dial(seed string, onError func(error)) *nats.Conn {
 	return nc
 }
 
-// publishViolation is how nats.go words the error the server raises when it refuses a client a
-// publish (nats-server pubPermissionViolation), up to the quoted subject. nats.go v1.37 hands it to
-// the error handler as a plain error, with no sentinel to match.
-const publishViolation = "nats: Permissions Violation for Publish to "
+// The server words its refusal of a publish one way when the client may not publish to the subject
+// and another when it may not ask for the reply where it did, each up to the quoted subject.
+const (
+	publishViolation = "Permissions Violation for Publish to "
+	replyViolation   = "Permissions Violation for Publish with Reply of "
+)
 
 // deniedPublishes records the subjects the server refused a connection to publish to. A denied
 // JetStream request gets no reply, so on the client it fails only by timing out, which a test
@@ -139,21 +141,24 @@ const publishViolation = "nats: Permissions Violation for Publish to "
 type deniedPublishes struct {
 	mu       sync.Mutex
 	subjects map[string]int
+	replies  map[string]int // refused for the subject the reply was to go to, by that subject
 }
 
-// record counts a publish permission violation by its subject and ignores any other error.
+// record counts a publish the server refused by the subject it was refused for and ignores any other
+// error.
 func (d *deniedPublishes) record(err error) {
-	quoted, ok := strings.CutPrefix(err.Error(), publishViolation)
-	if !ok {
-		return
-	}
-	subject, err := strconv.Unquote(quoted)
-	if err != nil {
+	if !errors.Is(err, nats.ErrPermissionViolation) {
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.subjects[subject]++
+	for violation, refused := range map[string]map[string]int{publishViolation: d.subjects, replyViolation: d.replies} {
+		if _, quoted, ok := strings.Cut(err.Error(), violation); ok {
+			if subject, err := strconv.Unquote(quoted); err == nil {
+				refused[subject]++
+			}
+		}
+	}
 }
 
 // count returns how many publishes to subject the server has refused so far.
@@ -177,11 +182,23 @@ func (d *deniedPublishes) countUnder(prefix string) int {
 	return n
 }
 
-// all returns a copy of every refused subject with its count.
+// countReply returns how many publishes the server has refused so far because their reply was to go
+// to subject.
+func (d *deniedPublishes) countReply(subject string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.replies[subject]
+}
+
+// all returns a copy of every refused subject with its count, whichever way it was refused.
 func (d *deniedPublishes) all() map[string]int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return maps.Clone(d.subjects)
+	refused := maps.Clone(d.subjects)
+	for subject, count := range d.replies {
+		refused[subject] += count
+	}
+	return refused
 }
 
 // expect runs an attempt that must be refused and fails the test unless the server reported a
@@ -199,6 +216,12 @@ func (d *deniedPublishes) expect(t *testing.T, op, subject string, attempt func(
 func (d *deniedPublishes) expectUnder(t *testing.T, op, prefix string, attempt func() error) {
 	t.Helper()
 	d.await(t, op, "a subject under "+strconv.Quote(prefix), func() int { return d.countUnder(prefix) }, attempt)
+}
+
+// expectReply is expect for a publish that must be refused for where its reply was to go.
+func (d *deniedPublishes) expectReply(t *testing.T, op, reply string, attempt func() error) {
+	t.Helper()
+	d.await(t, op, "the reply to "+strconv.Quote(reply), func() int { return d.countReply(reply) }, attempt)
 }
 
 // await runs attempt and waits briefly for count to rise, failing the test if it does not.
@@ -624,8 +647,8 @@ func TestOperatorCannotCreateStreams(t *testing.T) {
 
 // TestOperatorCannotDrainDurableMailbox proves an operator cannot take the casts out of a durable
 // thrall's mailbox: binding to the thrall's durable pull consumer works (it only reads the consumer's
-// info), but fetching from it, acknowledging a cast the thrall holds, deleting the consumer and
-// reconfiguring it through the legacy durable create are refused. The mailbox keeps every cast, the
+// info), but fetching from it, acknowledging a cast the thrall holds, deleting, pausing, resetting or
+// unpinning the consumer and reconfiguring it through the legacy durable create are refused. The mailbox keeps every cast, the
 // consumer keeps its configuration, and the thrall goes on fetching and acknowledging.
 func TestOperatorCannotDrainDurableMailbox(t *testing.T) {
 	bus := startRoleBus(t)
@@ -705,6 +728,20 @@ func TestOperatorCannotDrainDurableMailbox(t *testing.T) {
 				return ojs.DeleteConsumer(mailbox, name)
 			})
 		})
+		for op, body := range map[string]string{
+			"PAUSE": `{"pause_until":"2099-01-01T00:00:00Z"}`,
+			"RESET": `{"seq":100}`,
+			"UNPIN": `{"group":"workers"}`,
+		} {
+			t.Run(strings.ToLower(op)+" consumer", func(t *testing.T) {
+				t.Parallel()
+				subject := "$JS.API.CONSUMER." + op + "." + mailbox + "." + name
+				denied.expect(t, "operator consumer "+op, subject, func() error {
+					_, err := operator.Request(subject, []byte(body), 500*time.Millisecond)
+					return err
+				})
+			})
+		}
 		t.Run("legacy durable create", func(t *testing.T) {
 			t.Parallel()
 			lossy := consumerBefore.Config
@@ -1069,6 +1106,86 @@ func TestOperatorCannotSnapshotStreams(t *testing.T) {
 	if msg, err := lordCtl.NextMsg(300 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
 		t.Errorf("lord received %q on %q from the operator's snapshot (err %v), want nothing", msgData(msg), wire.LordCtl(), err)
 	}
+}
+
+// TestReplyCannotReachTheJetStreamAPI proves that nobody, the lord included, can have the answer to a
+// request delivered to the JetStream API, where it would delete or purge a stream the requester may
+// not touch: the server refuses the request for its reply subject.
+func TestReplyCannotReachTheJetStreamAPI(t *testing.T) {
+	bus := startRoleBus(t)
+	lord := bus.connect(bus.lordSeed)
+	ljs, err := lord.JetStream(nats.MaxWait(2 * time.Second))
+	if err != nil {
+		t.Fatalf("lord JetStream: %v", err)
+	}
+	log := provisionEventLog(t, ljs, "demo", "worker")
+
+	for role, seed := range map[string]string{"lord": bus.lordSeed, "thrall": bus.thrallSeed, "operator": bus.operatorSeed} {
+		client, denied := bus.connectRecording(seed)
+		for _, request := range []string{"$JS.API.DIRECT.GET." + log, "$JS.API.STREAM.INFO." + log, wire.Cast("demo", "worker")} {
+			for _, reply := range []string{"$JS.API.STREAM.DELETE." + log, "$JS.API.STREAM.PURGE." + log} {
+				denied.expectReply(t, role+": "+request, reply, func() error {
+					return publishAndFlush(client, &nats.Msg{Subject: request, Reply: reply, Data: []byte(`{"seq":1}`)})
+				})
+			}
+		}
+	}
+	if si, err := ljs.StreamInfo(log); err != nil || si.State.Msgs != 1 {
+		t.Errorf("the event log after the attempts holds %v messages (err %v), want 1", storedMsgs(si), err)
+	}
+}
+
+// TestReplyStillReachesADeniedSubject is the limit of the role tier on record: outside the JetStream
+// API the server does not check where a reply goes, so an operator has an answer of JetStream
+// delivered to the lord's control subject and into an event log, neither of which it may publish to.
+// It takes a NATS account for the runtime's state to stop it. If this test ever fails, the guarantee
+// has become stronger and the documentation must follow.
+func TestReplyStillReachesADeniedSubject(t *testing.T) {
+	bus := startRoleBus(t)
+	lord := bus.connect(bus.lordSeed)
+	ljs, err := lord.JetStream(nats.MaxWait(2 * time.Second))
+	if err != nil {
+		t.Fatalf("lord JetStream: %v", err)
+	}
+	log := provisionEventLog(t, ljs, "demo", "worker")
+	ctl, err := lord.SubscribeSync(wire.LordCtl())
+	if err != nil {
+		t.Fatalf("lord subscribe: %v", err)
+	}
+	if err := lord.Flush(); err != nil {
+		t.Fatalf("lord flush: %v", err)
+	}
+
+	operator := bus.connect(bus.operatorSeed)
+	for _, reply := range []string{wire.LordCtl(), wire.EventLog("demo", "worker")} {
+		if err := publishAndFlush(operator, &nats.Msg{Subject: "$JS.API.DIRECT.GET." + log, Reply: reply, Data: []byte(`{"seq":1}`)}); err != nil {
+			t.Fatalf("operator request answered to %s: %v", reply, err)
+		}
+	}
+	if msg, err := ctl.NextMsg(2 * time.Second); err != nil || msgData(msg) != "stored" {
+		t.Errorf("the lord's control subject got %q (err %v), want the stored message", msgData(msg), err)
+	}
+	var si *nats.StreamInfo
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if si, err = ljs.StreamInfo(log); err == nil && si.State.Msgs == 2 {
+			return
+		}
+	}
+	t.Errorf("the event log holds %v messages (err %v), want the answer added to the one stored", storedMsgs(si), err)
+}
+
+// provisionEventLog creates the event log of a thrall with one message, "stored", and returns the name
+// of its stream.
+func provisionEventLog(t *testing.T, js nats.JetStreamContext, app, name string) string {
+	t.Helper()
+	stream, subject := wire.EventLogStream(app, name), wire.EventLog(app, name)
+	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{subject}, AllowDirect: true}); err != nil {
+		t.Fatalf("add stream %q: %v", stream, err)
+	}
+	if _, err := js.Publish(subject, []byte("stored")); err != nil {
+		t.Fatalf("publish to %q: %v", stream, err)
+	}
+	return stream
 }
 
 // TestOperatorObservesRuntime proves the operator keeps what it is for under the deny list, and that

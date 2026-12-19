@@ -4,9 +4,9 @@
 # "Deployment (Docker)" section for the recipe.
 
 # ---- build stage ---------------------------------------------------------
-FROM golang:1.23-bookworm AS build
+FROM golang:1.27-bookworm AS build
 
-# The toolchain in the base image already matches go.mod (1.23); never fetch a different one.
+# The toolchain in the base image already matches go.mod (1.27); never fetch a different one.
 ENV GOTOOLCHAIN=local
 WORKDIR /src
 

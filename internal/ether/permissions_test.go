@@ -2,6 +2,14 @@ package ether
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,4 +119,86 @@ func TestRolePermissionsShape(t *testing.T) {
 			t.Errorf("%s publish deny list is empty", r)
 		}
 	}
+}
+
+// TestOperatorOnlyReadsTheJetStreamAPI goes through every JetStream API request the embedded server
+// knows: the operator may send those that read, and none else. It is there for the next server: a
+// request it adds is open to the operator, as its role allows what it does not deny, until somebody
+// decides here which of the two it is.
+func TestOperatorOnlyReadsTheJetStreamAPI(t *testing.T) {
+	reads := []string{
+		"$JS.API.INFO",
+		"$JS.API.STREAM.NAMES", "$JS.API.STREAM.LIST", "$JS.API.STREAM.INFO.*",
+		"$JS.API.STREAM.MSG.GET.*", "$JS.API.DIRECT.GET", "$JS.API.DIRECT.GET.>",
+		"$JS.API.CONSUMER.NAMES.*", "$JS.API.CONSUMER.LIST.*", "$JS.API.CONSUMER.INFO.*.*",
+	}
+	matches := func(subject string, patterns []string) bool {
+		return slices.ContainsFunc(patterns, func(p string) bool { return natsserver.SubjectMatchesFilter(subject, p) })
+	}
+	deny := rolePermissions(RoleOperator).Publish.Deny
+
+	requests := jetStreamRequests(t)
+	for _, read := range reads {
+		if !slices.ContainsFunc(requests, func(r string) bool { return matches(r, []string{read}) }) {
+			t.Errorf("the server has no request %s, so the list of requests is not complete", read)
+		}
+	}
+	for _, request := range requests {
+		switch read, denied := matches(request, reads), matches(request, deny); {
+		case read && denied:
+			t.Errorf("the operator may not send %s, which only reads", request)
+		case !read && !denied:
+			t.Errorf("the operator may send %s: deny it in rolePermissions, or list it here if it only reads", request)
+		}
+	}
+}
+
+// jetStreamRequests returns the subject of every JetStream API request the embedded server knows, with
+// its wildcards filled in. The server does not export them as a list, so they are read from its source.
+func jetStreamRequests(t *testing.T) []string {
+	t.Helper()
+	dir, err := exec.Command("go", "list", "-f", "{{.Dir}}", "github.com/nats-io/nats-server/v2/server").Output()
+	if err != nil {
+		t.Fatalf("the source of the server: %v", err)
+	}
+	const api = "$JS.API."
+	fill := strings.NewReplacer("%s", "x", "*", "x")
+	var requests, prefixes []string
+	files, err := filepath.Glob(filepath.Join(strings.TrimSpace(string(dir)), "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			subject, err := strconv.Unquote(lit.Value)
+			if err != nil || !strings.HasPrefix(subject, api) || subject == api+">" {
+				return true
+			}
+			if prefix := strings.TrimSuffix(subject, ">"); strings.HasSuffix(prefix, ".") {
+				prefixes = append(prefixes, fill.Replace(prefix))
+			} else {
+				requests = append(requests, fill.Replace(subject))
+			}
+			return true
+		})
+	}
+	// A request the source holds only as the start of a subject would go unnoticed.
+	for _, prefix := range prefixes {
+		if !slices.ContainsFunc(requests, func(r string) bool { return strings.HasPrefix(r, prefix) }) {
+			t.Errorf("no request found under %s", prefix)
+		}
+	}
+	slices.Sort(requests)
+	return slices.Compact(requests)
 }

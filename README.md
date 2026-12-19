@@ -846,6 +846,28 @@ instead ([DESIGN.md §13d](./DESIGN.md)).
 How a slow handler and a cast that keeps crashing the thrall are handled:
 [Overload](#overload-bounded-mailbox).
 
+### Upgrading from an embedded NATS 2.10
+
+aether embeds nats-server 2.15 and nats.go 1.55. Up to v0.10 it was 2.10 and 1.37. For a project built
+on aether that means:
+
+- **Go 1.27** to build it; nats-server asks for it. TypeScript and Python thralls need nothing.
+- **A `store_dir` is taken over as it is**: casts waiting in a mailbox, event logs and KV buckets. Going
+  back to the older aether works on the same directory too, though only a copy made beforehand is sure
+  to: NATS does not promise that an older server reads what a newer one wrote.
+- **Only the owner may read the files in `store_dir`** that the new server writes. The old one let the
+  group read them too, so a backup that runs as another user of that group needs a new arrangement.
+- **In Go, errors of a refused publish or subscription read differently.** Match them with
+  `errors.Is(err, nats.ErrPermissionViolation)`, not by their text.
+- **In Go, publishing to a subject with a space in it returns `nats: invalid subject`**, and so does
+  `ctx.NATS.PublishRequest` with an empty reply. Use `Publish` for a message without one.
+- **A request may not name a subject under `$JS.` as its reply.** The server refuses the publish.
+- **JetStream refuses a request with a field it does not know**, where it used to ignore the field. This
+  concerns requests written by hand, not those of the client libraries.
+- **A stream takes at most 1000 consumers**, unless its `max_consumers` says otherwise.
+- **An external NATS may stay on 2.10.** It then lacks the fixes of the newer versions, see the limits
+  in [Security](#security).
+
 ### A stream the lord refuses
 
 If a stream with the name of the mailbox or of the [event log](#event-sourced-rebuild) is already
@@ -870,7 +892,7 @@ nats backup restore stream ./backup --config config.json
 - On an external NATS do it with the lord identity; the operator role may not.
 - **The embedded server stops with the app**, so run a server of your own over its directory for the
   time being: `nats-server -js -sd <store_dir> -a 127.0.0.1 -p <free port>`, and pass
-  `--server nats://127.0.0.1:<port>` to `nats`. Use the version aether embeds (2.10), so that the files
+  `--server nats://127.0.0.1:<port>` to `nats`. Use the version aether embeds (2.15), so that the files
   stay readable to it. With `[nats.leaf]` the streams belong to the account of the site, so that server
   needs a configuration with the same account.
 - If the messages do not matter, deleting the stream is enough: the lord creates a new one.
@@ -1362,27 +1384,35 @@ misusing the operator or thrall identity. The lord connects as the lord, injects
 into thralls, and the operator endpoint carries the operator identity. A reference manifest is [`examples/counter/aether-secure-embedded.toml`](./examples/counter/aether-secure-embedded.toml).
 
 The operator may not create, restore, delete, purge, reconfigure or snapshot a stream, delete one of
-its messages, or create, update, fetch from, acknowledge on or delete a consumer. Creation is on the
-list because JetStream acts through its own internal client, which publish permissions do not reach:
-a stream of the operator's own could RePublish into a runtime KV bucket or onto the lord's control
-subject, and a push consumer delivers to the deliver subject named in its create request, so it
-could carry a message the operator stored in an application's KV bucket onto the lord's control
-subject (a spawn the lord runs), into a runtime KV bucket or onto the lifecycle events. A stream
-snapshot names its deliver subject in the request body the same way. These denies close the paths
-whose destination travels in a stream's configuration or in a request body; a destination given as
-the reply subject of a request stays open (the last limit below). The registry, the fencing leases,
-the delivery ledger, the durable mailboxes and the event logs all live in streams, and a stream name
-is a single subject token that cannot be matched by prefix, so the ban covers every stream, the
-application's own included. JetStream administration belongs to the lord identity (or whoever runs
-NATS); the operator still reads any KV key or stream message by direct get, and stream info (`ps`,
-`describe`, KV `Get`). An operator script that creates, purges, updates, deletes or snapshots
-streams, or creates a consumer, needs the lord identity. A refused JetStream request gets no error
-reply: the server only reports the violation asynchronously, so the client waits out its JetStream
-timeout.
+its messages, or create, update, fetch from, acknowledge on, pause, reset or delete a consumer: of
+the JetStream API it only has what reads. Creation is on the list because JetStream acts through its
+own internal client, which publish permissions do not reach: a stream of the operator's own could
+RePublish into a runtime KV bucket or onto the lord's control subject, and a push consumer delivers
+to the deliver subject named in its create request, so it could carry a message the operator stored
+in an application's KV bucket onto the lord's control subject (a spawn the lord runs), into a
+runtime KV bucket or onto the lifecycle events. A stream snapshot names its deliver subject in the
+request body the same way. These denies close the paths whose destination travels in a stream's
+configuration or in a request body; a destination given as the reply subject of a request stays open
+outside JetStream's own subjects (the last limit below).
+
+The registry, the fencing leases, the delivery ledger, the durable mailboxes and the event logs all
+live in streams, and a stream name is a single subject token that cannot be matched by prefix, so
+the ban covers every stream, the application's own included. JetStream administration belongs to the
+lord identity (or whoever runs NATS); the operator still reads any KV key or stream message by
+direct get, and stream info (`ps`, `describe`, KV `Get`). An operator script that creates, purges,
+updates, deletes or snapshots streams, or creates a consumer, needs the lord identity. A refused
+JetStream request gets no error reply: the server only reports the violation asynchronously, so the
+client waits out its JetStream timeout.
 
 On an **external** bus the policy is yours: deny your operator users the same subjects, including
 `$JS.API.CONSUMER.CREATE.>` and `$JS.API.STREAM.SNAPSHOT.*` (without them, a push consumer or a
-snapshot delivers onto a subject the user is denied). The reply-subject limit below holds there too.
+snapshot delivers onto a subject the user is denied) and `$JS.API.CONSUMER.PAUSE.*.*`,
+`$JS.API.CONSUMER.RESET.*.*` and `$JS.API.CONSUMER.UNPIN.*.*`, which servers have had since 2.11 and
+2.14 (without them, the user can stop or empty a durable mailbox). The whole list is in
+[DESIGN.md §11b](./DESIGN.md); go through it again whenever you upgrade the server, as a new version
+brings new requests. The reply-subject limit below holds there too, and on a server older than 2.14.10 (2.15.3
+in the 2.15 line) the answers reach `$JS.>` as well: there any client that may send one request can
+delete or purge any stream.
 
 Four honest limits:
 
@@ -1395,8 +1425,9 @@ Four honest limits:
 - The operator has no KV `Keys()` or `Watch()`: nats.go runs both over a consumer, which the
   operator may not create. The `aether` CLI needs neither; an operator tool that does runs with the
   lord identity.
-- **The reply subject of a request is not checked.** The server checks the subject a client
-  publishes to against its permissions, never the reply subject the message carries, and JetStream
+- **The reply subject of a request is checked only against JetStream's own subjects.** The server
+  refuses a request whose answer would go to `$JS.>`, so nobody deletes or purges a stream that way.
+  It does not hold any other reply subject against the client's permissions, and JetStream
   publishes every answer (an API response, a PubAck, the stored message a direct get returns) from
   its internal client onto that reply subject. So an operator, and a thrall, can still have
   server-generated content, or a message it stored in a bucket it may write, published onto a

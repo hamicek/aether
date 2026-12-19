@@ -12,7 +12,7 @@
 
 services:
   nats:
-    image: nats:2.10
+    image: nats:2.15
     command: ["-js", "-sd", "/data", "-a", "0.0.0.0", "-p", "4222"]
     volumes:
       - js-data:/data

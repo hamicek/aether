@@ -21,11 +21,12 @@ import (
 // Rights is what one identity may do on the bus. Nothing is implied: a right that is not set here is
 // refused by the server.
 //
-// The server checks the subject a message is published to, never the reply subject it carries, and
-// JetStream publishes its answers there from a client of its own. Even the rights every thrall has (to
-// read the leases) therefore let it have an answer delivered to the JetStream API, where it deletes or
-// purges a stream. Rights keep a thrall from using the name of another; they do not protect the
-// runtime's state from it. That takes a NATS account of its own for the state.
+// The server checks the subject a message is published to. Of the reply subject it carries it only
+// makes sure that it is none of JetStream's own, and JetStream publishes its answers there from a
+// client of its own. Even the rights every thrall has (to read the leases) therefore let it have an
+// answer stored in the event log of another thrall or in a runtime bucket. Rights keep a thrall from
+// using the name of another; they do not protect the runtime's state from it. That takes a NATS
+// account of its own for the state.
 type Rights struct {
 	App  string
 	Name string
@@ -128,6 +129,7 @@ func (r Rights) permissions() *natsserver.Permissions {
 func runtimeState(durable bool) []string {
 	buckets := []string{lordlease.Bucket, singleton.Bucket, registry.Bucket, wire.DeliveryBucket}
 	// A template creates streams under its own name on publish, past the denies by stream name below.
+	// The server embedded now has no templates any more; an older one does.
 	deny := []string{"$JS.API.STREAM.TEMPLATE.CREATE.*"}
 	for _, b := range buckets {
 		if b != wire.DeliveryBucket || !durable {

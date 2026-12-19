@@ -100,7 +100,7 @@ func runIdentityProbe() {
 					return nil, s, err
 				}
 				return serverVerdict(ctx.NATS, func() error {
-					return ctx.NATS.PublishRequest(r.Subject, r.Reply, []byte(r.Data))
+					return ctx.NATS.PublishMsg(&nats.Msg{Subject: r.Subject, Reply: r.Reply, Data: []byte(r.Data)})
 				}), s, nil
 			},
 			"listen": func(p json.RawMessage, s notes, ctx *thrall.Ctx) (any, notes, error) {
@@ -462,25 +462,77 @@ func TestIdentityTrustedThrallCanStillForge(t *testing.T) {
 	})
 }
 
-// The other limit on record: the answer to a request goes where the request says, the JetStream API
-// included, so a thrall without any rights can delete a stream. It takes a NATS account for the state
-// to stop it. If this test ever fails, the guarantee has become stronger and the documentation
-// must follow.
-func TestIdentityOrdinaryThrallCanStillDeleteAStream(t *testing.T) {
+// answeredRequests are the requests of an ordinary thrall that JetStream answers: each of them is a way
+// to have the server publish on the thrall's behalf.
+func answeredRequests(app, self string) map[string]rawSend {
+	return map[string]rawSend{
+		"a missing lease":  {Subject: "$JS.API.DIRECT.GET.KV_aether_lords.$KV.aether_lords.nobody"},
+		"the lord's lease": {Subject: "$JS.API.DIRECT.GET.KV_aether_lords.$KV.aether_lords." + app},
+		"a stream info":    {Subject: "$JS.API.STREAM.INFO.KV_aether_lords"},
+		"its own event":    {Subject: wire.EventLog(app, self), Data: "{}"},
+	}
+}
+
+// The answer to a request goes where the request says. The server refuses a request that names the
+// JetStream API there, which would delete or purge any stream, whatever the answer holds.
+func TestIdentityThrallCannotDeleteAStreamThroughAReply(t *testing.T) {
 	n := startIdentified(t, "idharm", graph()...)
 	js, err := n.eth.Conn().JetStream()
 	if err != nil {
 		t.Fatal(err)
 	}
 	log := wire.EventLogStream(n.app, "memory")
-	if _, err := js.StreamInfo(log); err != nil {
+	n.must("memory", "append", "remember")
+	for what, request := range answeredRequests(n.app, "runner") {
+		for _, reply := range []string{"$JS.API.STREAM.DELETE." + log, "$JS.API.STREAM.PURGE." + log} {
+			request.Reply = reply
+			if got := n.must("runner", "raw", request); !strings.Contains(got, "Publish with Reply of") {
+				t.Errorf("%s answered to %s: %s", what, reply, got)
+			}
+		}
+	}
+	// The server deals with an API request on its own time.
+	time.Sleep(300 * time.Millisecond)
+	si, err := js.StreamInfo(log)
+	if err != nil {
+		t.Fatalf("the memory's log: %v", err)
+	}
+	if si.State.Msgs != 1 {
+		t.Errorf("the memory's log holds %d events, want the one it appended", si.State.Msgs)
+	}
+}
+
+// The other limit on record: the server guards the JetStream API against replies, not what the
+// streams capture. So the answer to a request of an ordinary thrall still lands in the log of another
+// one or among the lord's leases. It takes a NATS account for the state to stop it. If this test ever
+// fails, the guarantee has become stronger and the documentation must follow.
+func TestIdentityOrdinaryThrallCanStillWriteThroughAReply(t *testing.T) {
+	n := startIdentified(t, "idwrite", graph()...)
+	js, err := n.eth.Conn().JetStream()
+	if err != nil {
 		t.Fatal(err)
 	}
-	n.must("registry", "raw", rawSend{Subject: "$JS.API.DIRECT.GET.KV_aether_lords.$KV.aether_lords.nobody", Reply: "$JS.API.STREAM.DELETE." + log})
-	waitFor(t, 5*time.Second, "the memory's log to be deleted", func() bool {
-		_, err := js.StreamInfo(log)
-		return errors.Is(err, nats.ErrStreamNotFound)
-	})
+	for _, target := range []struct {
+		stream, subject string
+		kept            uint64 // a bucket keeps only the last value of a key
+	}{
+		{wire.EventLogStream(n.app, "memory"), wire.EventLog(n.app, "memory"), uint64(len(answeredRequests("", "")))},
+		{"KV_aether_lords", "$KV.aether_lords.another", 1},
+	} {
+		for what, request := range answeredRequests(n.app, "runner") {
+			request.Reply = target.subject
+			if got := n.must("runner", "raw", request); got != "accepted" {
+				t.Errorf("%s answered to %s: %s", what, target.subject, got)
+			}
+		}
+		waitFor(t, 5*time.Second, "the answers in "+target.stream, func() bool {
+			si, err := js.StreamInfo(target.stream, &nats.StreamInfoRequest{SubjectsFilter: target.subject})
+			if err != nil {
+				return false
+			}
+			return si.State.Subjects[target.subject] == target.kept
+		})
+	}
 }
 
 func TestIdentityDurableCastKeepsItsCaller(t *testing.T) {
