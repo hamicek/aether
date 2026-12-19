@@ -178,7 +178,7 @@ func TestTakeOverStream(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer eth.Stop()
-				js, err := eth.Conn().JetStream()
+				js, err := eth.State().JetStream()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -200,7 +200,7 @@ func TestTakeOverStream(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := eth.Conn().Publish(strings.Replace(cfg.Subjects[0], "*", "x", 1), []byte("{}")); err != nil {
+				if err := eth.State().Publish(strings.Replace(cfg.Subjects[0], "*", "x", 1), []byte("{}")); err != nil {
 					t.Fatal(err)
 				}
 
@@ -214,6 +214,9 @@ func TestTakeOverStream(t *testing.T) {
 				}
 				if got := logged.String(); strings.Contains(got, "not in the manifest") != (c.warned != "") || !strings.Contains(got, c.warned) {
 					t.Errorf("want a warning about %q, logged:\n%s", c.warned, got)
+				}
+				if identities && c.refused == "" && l.readsLogDirectly(c.spec) {
+					before.Config.AllowDirect = true // the only way the thrall can read it
 				}
 				after, err := js.StreamInfo(cfg.Name)
 				if err != nil || !after.Created.Equal(before.Created) || !reflect.DeepEqual(after.Config, before.Config) {
@@ -241,7 +244,7 @@ func TestReplaceMailboxOfTheOtherSetting(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(eth.Stop)
-		js, err := eth.Conn().JetStream()
+		js, err := eth.State().JetStream()
 		if err != nil {
 			t.Fatal(err)
 		}

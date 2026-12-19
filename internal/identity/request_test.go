@@ -18,11 +18,11 @@ import (
 
 func connect(t *testing.T, eth *ether.Ether, name string, calls ...identity.Rule) *nats.Conn {
 	t.Helper()
-	seed, err := eth.Identities().Issue(ether.Rights{App: "app", Name: name, Calls: calls})
+	keys, err := eth.Identities().Issue(ether.Rights{App: "app", Name: name, Calls: calls})
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts, err := identity.Options(name, []byte(seed))
+	opts, err := identity.Options(name, []byte(keys.Bus))
 	if err != nil {
 		t.Fatal(err)
 	}

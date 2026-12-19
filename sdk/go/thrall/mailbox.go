@@ -480,7 +480,7 @@ func (mb *mailbox) snapshot() wire.HeartbeatMetrics {
 // It returns finish, the first half of a drain: the mailbox closes, the readers outside it return,
 // and every message already admitted is done - after it, nothing runs any more but what the caller
 // itself starts.
-func listen(nc *nats.Conn, app, name string, durable bool, mb *mailbox, deliver func(*letter),
+func listen(links links, app, name string, durable bool, mb *mailbox, deliver func(*letter),
 	durableCast func(*letter, func()), log *slog.Logger, stop <-chan struct{}) (finish func(), err error) {
 	// The readers outside the mailbox. A durable consumer may be acknowledging the cast it has just
 	// handled when the stop comes; the drain waits for that too.
@@ -498,6 +498,7 @@ func listen(nc *nats.Conn, app, name string, durable bool, mb *mailbox, deliver 
 		mb.wait()
 	}
 
+	nc := links.bus
 	mb.identified = identity.Of(nc) != ""
 	mb.run(deliver)
 	if !durable {
@@ -511,6 +512,6 @@ func listen(nc *nats.Conn, app, name string, durable bool, mb *mailbox, deliver 
 		return finish, err
 	}
 	read(func() { verbLoop(infoSub, stop, func(*nats.Msg) {}) }) // TODO handleInfo
-	read(func() { consumeDurableCast(nc, app, name, log, stop, mb, durableCast) })
+	read(func() { consumeDurableCast(links, app, name, log, stop, mb, durableCast) })
 	return finish, nil
 }

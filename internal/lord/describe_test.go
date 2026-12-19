@@ -19,7 +19,7 @@ import (
 // after a describe-less beat keeps the last-known fields rather than blanking them.
 func TestSetStatusWritesDescribeToRegistry(t *testing.T) {
 	eth := startEmbedded(t)
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		t.Fatalf("registry.Open: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestEscalateEmitsDyingBreath(t *testing.T) {
 // the fields, so its entry keeps the shape it always had.
 func TestSetStatusWritesMailboxToRegistry(t *testing.T) {
 	eth := startEmbedded(t)
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		t.Fatalf("registry.Open: %v", err)
 	}

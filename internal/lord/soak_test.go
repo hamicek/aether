@@ -556,7 +556,7 @@ func durationPercentile(ds []time.Duration, p int) time.Duration {
 // measures how long the supervisor takes to bring it back (a new PID, ready in the
 // registry). It is a real hard crash, distinct from the probe's cooperative exit.
 func runChaos(ctx context.Context, eth *ether.Ether, app string, names []string, seed int64, minGap, maxGap time.Duration) chaosResult {
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		return chaosResult{}
 	}

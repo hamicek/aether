@@ -2,9 +2,8 @@ package ether
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,13 +37,13 @@ func rules(t *testing.T, list ...string) []identity.Rule {
 	return r
 }
 
-func issue(t *testing.T, eth *Ether, r Rights) string {
+func issue(t *testing.T, eth *Ether, r Rights) Keys {
 	t.Helper()
-	seed, err := eth.Identities().Issue(r)
+	keys, err := eth.Identities().Issue(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return seed
+	return keys
 }
 
 func connectAs(t *testing.T, eth *Ether, caller, seed string) *nats.Conn {
@@ -64,7 +63,8 @@ func connectAs(t *testing.T, eth *Ether, caller, seed string) *nats.Conn {
 // A public key is no secret, so knowing one must not be enough to connect with it.
 func TestIdentityNeedsItsKey(t *testing.T) {
 	eth := startWithIdentities(t)
-	seed := issue(t, eth, Rights{App: "app", Name: "a"})
+	keys := issue(t, eth, Rights{App: "app", Name: "a"})
+	seed := keys.Bus
 	owner, err := nkeys.FromSeed([]byte(seed))
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +95,7 @@ func TestIdentityNeedsItsKey(t *testing.T) {
 	}
 	connectAs(t, eth, "a", seed)
 
-	eth.Identities().Withdraw(seed)
+	eth.Identities().Withdraw(keys)
 	opts, err := identity.Options("a", []byte(seed))
 	if err != nil {
 		t.Fatal(err)
@@ -106,10 +106,11 @@ func TestIdentityNeedsItsKey(t *testing.T) {
 	}
 }
 
-// Each right opens its own subjects and no others.
+// Each right opens its own subjects on its own connection and no others.
 func TestRightsAreAnAllowList(t *testing.T) {
 	eth := startWithIdentities(t)
 	const me = "me"
+	api := wire.StateAPI
 	probes := map[string]string{
 		"call a":          wire.CallFrom("app", "a", me, "x"),
 		"call a:one":      wire.CallFrom("app", "a", me, "one"),
@@ -121,50 +122,63 @@ func TestRightsAreAnAllowList(t *testing.T) {
 		"another's log":   wire.EventLog("app", "a"),
 		"own heartbeat":   wire.Heartbeat(me),
 		"event":           wire.Events,
-		"replay":          "$JS.API.CONSUMER.CREATE." + wire.EventLogStream("app", me),
-		"another replay":  "$JS.API.CONSUMER.CREATE." + wire.EventLogStream("app", "a"),
-		"mailbox":         "$JS.API.CONSUMER.MSG.NEXT." + wire.Stream("app", me) + "." + me,
-		"another mailbox": "$JS.API.CONSUMER.MSG.NEXT." + wire.Stream("app", "a") + ".a",
+		"the lease":       api + "DIRECT.GET.KV_aether_lords.$KV.aether_lords.app",
+		"replay":          api + "DIRECT.GET." + wire.EventLogStream("app", me),
+		"another replay":  api + "DIRECT.GET." + wire.EventLogStream("app", "a"),
+		"mailbox":         api + "CONSUMER.MSG.NEXT." + wire.Stream("app", me) + "." + me,
+		"another mailbox": api + "CONSUMER.MSG.NEXT." + wire.Stream("app", "a") + ".a",
+		"a consumer":      api + "CONSUMER.CREATE." + wire.EventLogStream("app", me),
+		"ack":             "$JS.ACK." + wire.Stream("app", me) + "." + me + ".1.1.1.1.0",
+		"another ack":     "$JS.ACK." + wire.Stream("app", "a") + ".a.1.1.1.1.0",
+		"delivery count":  api + "$KV.aether_deliveries.app.me.1",
+		"another count":   api + "$KV.aether_deliveries.app.a.1",
+		"write a lease":   "$KV.aether_lords.app",
+		"and by the API":  api + "$KV.aether_lords.app",
+		"JetStream":       "$JS.API.STREAM.CREATE.own",
 		"kv":              "$KV.own.k",
-		"lease":           "$KV.aether_lords.app",
-		"delivery count":  "$KV.aether_deliveries.app.me.1",
-		"another count":   "$KV.aether_deliveries.app.a.1",
-		"registry":        "$KV.aether_registry.a",
 		"spawn":           wire.LordCtlFrom(me),
 		"spawn as a":      wire.LordCtlFrom("a"),
 	}
-	always := []string{"own heartbeat"}
+	always := []string{"own heartbeat", "the lease"}
 	for name, c := range map[string]struct {
-		rights Rights
-		opens  []string
+		rights           Rights
+		bus, storage, kv []string // what opens on each connection; nil = there is none
 	}{
-		"nothing":       {Rights{}, nil},
-		"a target":      {Rights{Calls: rules(t, "a")}, []string{"call a", "call a:one", "cast a"}},
-		"one operation": {Rights{Calls: rules(t, "a:one")}, []string{"call a:one"}},
-		"everyone":      {Rights{Calls: rules(t, "*")}, []string{"call a", "call a:one", "cast a", "call b"}},
-		"event log":     {Rights{EventLog: true}, []string{"own log"}},
-		"replay":        {Rights{Replay: true}, []string{"replay"}},
-		"durable":       {Rights{Durable: true}, []string{"mailbox", "delivery count"}},
-		"kv":            {Rights{KV: true}, []string{"kv", "replay", "another replay", "mailbox", "another mailbox"}},
-		"spawn":         {Rights{Spawn: true}, []string{"spawn"}},
+		"nothing":       {Rights{}, nil, nil, nil},
+		"a target":      {Rights{Calls: rules(t, "a")}, []string{"call a", "call a:one", "cast a"}, nil, nil},
+		"one operation": {Rights{Calls: rules(t, "a:one")}, []string{"call a:one"}, nil, nil},
+		"everyone":      {Rights{Calls: rules(t, "*")}, []string{"call a", "call a:one", "cast a", "call b"}, nil, nil},
+		"event log":     {Rights{EventLog: true}, []string{"own log"}, nil, nil},
+		"replay":        {Rights{Replay: true}, nil, []string{"replay"}, nil},
+		"durable":       {Rights{Durable: true}, nil, []string{"mailbox", "ack", "delivery count"}, nil},
+		"kv":            {Rights{KV: true}, nil, nil, []string{"kv", "JetStream", "ack", "another ack", "write a lease"}},
+		"spawn":         {Rights{Spawn: true}, []string{"spawn"}, nil, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c.rights.App, c.rights.Name = "app", me
-			nc := connectAs(t, eth, me, issue(t, eth, c.rights))
-			open := map[string]bool{}
-			for _, o := range append(c.opens, always...) {
-				open[o] = true
-			}
-			for what, subject := range probes {
-				before := nc.LastError()
-				if err := nc.Publish(subject, nil); err != nil {
-					t.Fatal(err)
+			keys := issue(t, eth, c.rights)
+			for _, conn := range []struct {
+				name, seed string
+				opens      []string
+			}{{"bus", keys.Bus, append(c.bus, always...)}, {"storage", keys.Storage, c.storage}, {"kv", keys.KV, c.kv}} {
+				if conn.seed == "" {
+					if conn.opens != nil {
+						t.Errorf("no key for %s", conn.name)
+					}
+					continue
 				}
-				if err := nc.Flush(); err != nil {
-					t.Fatal(err)
-				}
-				if passed := nc.LastError() == before; passed != open[what] {
-					t.Errorf("%s (%s): passed = %v, want %v", what, subject, passed, open[what])
+				nc := connectAs(t, eth, me, conn.seed)
+				for what, subject := range probes {
+					before := nc.LastError()
+					if err := nc.Publish(subject, nil); err != nil {
+						t.Fatal(err)
+					}
+					if err := nc.Flush(); err != nil {
+						t.Fatal(err)
+					}
+					if passed := nc.LastError() == before; passed != slices.Contains(conn.opens, what) {
+						t.Errorf("%s on %s (%s): passed = %v", what, conn.name, subject, passed)
+					}
 				}
 			}
 		})
@@ -182,7 +196,7 @@ func TestOperatorCannotReadMailboxes(t *testing.T) {
 	nc := connectAs(t, eth, wire.OperatorCaller, seed)
 	stream := wire.Stream("app", "a")
 	for _, subject := range []string{
-		"$JS.API.DIRECT.GET." + stream, "$JS.API.STREAM.MSG.GET." + stream, "$JS.API.CONSUMER.CREATE." + stream,
+		wire.StateAPI + "DIRECT.GET." + stream, wire.StateAPI + "STREAM.MSG.GET." + stream, wire.StateAPI + "CONSUMER.CREATE." + stream,
 		wire.CallFrom("app", "a", "b", "x"), wire.LordCtl(), wire.LordCtlFrom(wire.OperatorCaller), wire.Ctl("a"),
 	} {
 		before := nc.LastError()
@@ -201,11 +215,12 @@ func TestOperatorCannotReadMailboxes(t *testing.T) {
 // Withdrawing an identity closes what it has open, and nobody else's connection.
 func TestWithdrawClosesConnections(t *testing.T) {
 	eth := startWithIdentities(t)
-	seed := issue(t, eth, Rights{App: "app", Name: "kid"})
-	first, second := connectAs(t, eth, "kid", seed), connectAs(t, eth, "kid", seed)
-	namesake := connectAs(t, eth, "kid", issue(t, eth, Rights{App: "app", Name: "kid"}))
-	eth.Identities().Withdraw(seed)
-	for i, nc := range []*nats.Conn{first, second} {
+	keys := issue(t, eth, Rights{App: "app", Name: "kid", Durable: true, KV: true})
+	withdrawn := []*nats.Conn{connectAs(t, eth, "kid", keys.Bus), connectAs(t, eth, "kid", keys.Bus),
+		connectAs(t, eth, "kid", keys.Storage), connectAs(t, eth, "kid", keys.KV)}
+	namesake := connectAs(t, eth, "kid", issue(t, eth, Rights{App: "app", Name: "kid"}).Bus)
+	eth.Identities().Withdraw(keys)
+	for i, nc := range withdrawn {
 		for deadline := time.Now().Add(5 * time.Second); nc.IsConnected(); time.Sleep(5 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatalf("connection %d outlived its identity", i)
@@ -252,38 +267,19 @@ func TestNoIdentitiesByDefault(t *testing.T) {
 	nc.Close()
 }
 
-// A thrall with the kv grant has JetStream of its own, but not the buckets the runtime lives by: no
-// request of it changes them, and it cannot put its own in the place of a missing one.
+// A thrall with the kv grant has a JetStream of its own and nothing of the runtime's, not even when its
+// bucket or stream has the same name.
 func TestKVGrantLeavesRuntimeStateAlone(t *testing.T) {
 	eth := startWithIdentities(t)
-	lord, err := eth.Conn().JetStream()
+	lord, err := eth.State().JetStream()
 	if err != nil {
 		t.Fatal(err)
 	}
-	nc := connectAs(t, eth, "me", issue(t, eth, Rights{App: "app", Name: "me", KV: true}))
+	mine, err := connectAs(t, eth, "me", issue(t, eth, Rights{App: "app", Name: "me", KV: true}).KV).JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, bucket := range []string{lordlease.Bucket, singleton.Bucket, registry.Bucket, wire.DeliveryBucket} {
-		stream := "KV_" + bucket
-		config := func(change func(*nats.StreamConfig)) []byte {
-			c := nats.StreamConfig{Name: stream, Subjects: []string{"$KV." + bucket + ".>"}, MaxMsgsPerSubject: 1}
-			change(&c)
-			data, err := json.Marshal(c)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return data
-		}
-		mine := config(func(c *nats.StreamConfig) { c.MaxAge, c.Duplicates = time.Hour, time.Minute })
-		forward := config(func(c *nats.StreamConfig) { c.RePublish = &nats.RePublish{Source: ">", Destination: "elsewhere.>"} })
-		ask := func(subject string, body []byte) {
-			if _, err := nc.Request(subject, body, 50*time.Millisecond); err == nil {
-				t.Errorf("%s was answered", subject)
-			}
-		}
-
-		ask("$JS.API.STREAM.CREATE."+stream, mine)
-		if _, err := lord.StreamInfo(stream); !errors.Is(err, nats.ErrStreamNotFound) {
-			t.Fatalf("%s: the thrall created it: %v", bucket, err)
-		}
 		kv, err := lord.CreateKeyValue(&nats.KeyValueConfig{Bucket: bucket})
 		if err != nil {
 			t.Fatal(err)
@@ -291,23 +287,21 @@ func TestKVGrantLeavesRuntimeStateAlone(t *testing.T) {
 		if _, err := kv.Put("k", []byte("v")); err != nil {
 			t.Fatal(err)
 		}
-		before, err := lord.StreamInfo(stream)
+		if _, err := mine.KeyValue(bucket); !errors.Is(err, nats.ErrBucketNotFound) {
+			t.Errorf("%s is there for the thrall: %v", bucket, err)
+		}
+		own, err := mine.CreateKeyValue(&nats.KeyValueConfig{Bucket: bucket})
 		if err != nil {
 			t.Fatal(err)
 		}
-		ask("$JS.API.STREAM.UPDATE."+stream, mine)
-		ask("$JS.API.STREAM.UPDATE."+stream, forward)
-		ask("$JS.API.STREAM.MSG.DELETE."+stream, []byte(`{"seq":1}`))
-		ask("$JS.API.STREAM.SNAPSHOT."+stream, []byte(`{"deliver_subject":"elsewhere"}`))
-		ask("$JS.API.STREAM.PURGE."+stream, nil)
-		ask("$JS.API.STREAM.DELETE."+stream, nil)
-		ask("$KV."+bucket+".k", []byte("forged"))
-		after, err := lord.StreamInfo(stream)
-		if err != nil {
-			t.Fatalf("%s is gone: %v", bucket, err)
+		if _, err := own.Put("k", []byte("forged")); err != nil {
+			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(before.Config, after.Config) || before.State.LastSeq != after.State.LastSeq || after.State.Msgs != 1 {
-			t.Errorf("%s changed:\n%+v %+v\n%+v %+v", bucket, before.Config, before.State, after.Config, after.State)
+		if err := mine.DeleteKeyValue(bucket); err != nil {
+			t.Fatal(err)
+		}
+		if e, err := kv.Get("k"); err != nil || string(e.Value()) != "v" || e.Revision() != 1 {
+			t.Errorf("%s changed: %v %v", bucket, e, err)
 		}
 	}
 }
@@ -315,7 +309,7 @@ func TestKVGrantLeavesRuntimeStateAlone(t *testing.T) {
 // What the grant is for works: buckets and streams of the thrall's own.
 func TestKVGrantGivesJetStreamOfItsOwn(t *testing.T) {
 	eth := startWithIdentities(t)
-	nc := connectAs(t, eth, "me", issue(t, eth, Rights{App: "app", Name: "me", KV: true}))
+	nc := connectAs(t, eth, "me", issue(t, eth, Rights{App: "app", Name: "me", KV: true}).KV)
 	js, err := nc.JetStream(nats.MaxWait(2 * time.Second))
 	if err != nil {
 		t.Fatal(err)

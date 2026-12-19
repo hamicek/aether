@@ -395,7 +395,7 @@ func (l *Lord) pollDurableBacklog() {
 // child's consumer. A consumer that does not exist yet (the thrall has not subscribed) is skipped,
 // not reported as zero.
 func (l *Lord) pollDurableBacklogOnce() {
-	js, err := l.ether.Conn().JetStream()
+	js, err := l.ether.State().JetStream()
 	if err != nil {
 		return
 	}

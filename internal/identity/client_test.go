@@ -21,11 +21,11 @@ func startedAs(t *testing.T, rights string) *nats.Conn {
 	t.Setenv(wire.EnvNkey, newSeed(t))
 	t.Setenv(wire.EnvRights, rights)
 	t.Cleanup(func() { own.Store(nil) })
-	opts, err := FromEnv()
+	c, err := FromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return connWith(t, opts)
+	return connWith(t, c.Bus)
 }
 
 func connWith(t *testing.T, opts []nats.Option) *nats.Conn {
@@ -77,9 +77,9 @@ func TestSpawnAndReplayFollowTheRights(t *testing.T) {
 // Without an identity nothing is refused and the subjects are the plain ones.
 func TestNoIdentity(t *testing.T) {
 	t.Setenv(wire.EnvNkey, "")
-	opts, err := FromEnv()
-	if opts != nil || err != nil {
-		t.Fatalf("FromEnv = %v, %v", opts, err)
+	c, err := FromEnv()
+	if c != nil || err != nil {
+		t.Fatalf("FromEnv = %v, %v", c, err)
 	}
 	nc := connWith(t, nil)
 	if got, err := CallSubject(nc, "app", "memory", "find"); err != nil || got != wire.Call("app", "memory") {
@@ -94,9 +94,13 @@ func TestNoIdentity(t *testing.T) {
 }
 
 func TestFromEnvTakesTheKeyOut(t *testing.T) {
+	t.Setenv(wire.EnvNkeyStorage, newSeed(t))
+	t.Setenv(wire.EnvNkeyKV, newSeed(t))
 	startedAs(t, `{"calls":[]}`)
-	if _, ok := os.LookupEnv(wire.EnvNkey); ok {
-		t.Error("the key stays in the environment, where the programs the thrall starts inherit it")
+	for _, env := range []string{wire.EnvNkey, wire.EnvNkeyStorage, wire.EnvNkeyKV} {
+		if _, ok := os.LookupEnv(env); ok {
+			t.Errorf("%s stays in the environment, where the programs the thrall starts inherit it", env)
+		}
 	}
 }
 

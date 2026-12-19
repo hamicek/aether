@@ -132,7 +132,7 @@ func (l *Lord) issueIdentity(ch *child) error {
 	if err != nil {
 		return err
 	}
-	if ch.identitySeed, err = ids.Issue(rights); err != nil {
+	if ch.identityKeys, err = ids.Issue(rights); err != nil {
 		return err
 	}
 	told, err := json.Marshal(wire.Rights{
@@ -150,8 +150,8 @@ func (l *Lord) issueIdentity(ch *child) error {
 
 // withdrawIdentity ends the identity of a child that is gone for good.
 func (l *Lord) withdrawIdentity(ch *child) {
-	if ids := l.ether.Identities(); ids != nil && ch.identitySeed != "" {
-		ids.Withdraw(ch.identitySeed)
+	if ids := l.ether.Identities(); ids != nil {
+		ids.Withdraw(ch.identityKeys)
 	}
 }
 

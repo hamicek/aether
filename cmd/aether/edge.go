@@ -50,11 +50,13 @@ func edgeCmd(argv []string) {
 	if err != nil {
 		log.Fatalf("edge %q: %v", spec.Name, err)
 	}
+	var credentials []nats.Option
 	if own != nil {
+		credentials = own.Bus
 		// The endpoint file the CLI reads lies in the node's directory too; its key is the operator's.
 		ep.NkeySeed, ep.Operator = "", false
 	}
-	nc := connect(ep, own...)
+	nc := connect(ep, credentials...)
 	defer nc.Close()
 
 	// Bind the port synchronously so a bad address fails loudly (the lord sees the crash), mirroring

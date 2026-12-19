@@ -93,7 +93,7 @@ func TestChildEnvIdentity(t *testing.T) {
 	if got := count(&child{app: "x"}); got != 0 {
 		t.Errorf("%d identity variables with identities off", got)
 	}
-	if got := count(&child{app: "x", identitySeed: "s", identityRights: "{}"}); got != 2 {
+	if got := count(&child{app: "x", identityKeys: ether.Keys{Bus: "s", Storage: "s", KV: "s"}, identityRights: "{}"}); got != 4 {
 		t.Errorf("%d identity variables, want the key and the rights", got)
 	}
 }
@@ -122,7 +122,7 @@ func TestIdentityMailboxOfTheOtherSetting(t *testing.T) {
 		}
 		err = l.provisionStreams()
 		if check != nil {
-			js, jsErr := eth.Conn().JetStream()
+			js, jsErr := eth.State().JetStream()
 			if jsErr != nil {
 				t.Fatal(jsErr)
 			}
@@ -178,6 +178,41 @@ func TestIdentityMailboxOfTheOtherSetting(t *testing.T) {
 	}
 }
 
+// An event log written without identities stays where it was once they are on, and back.
+func TestIdentityEventLogOfTheOtherSetting(t *testing.T) {
+	dir := t.TempDir()
+	for run, on := range []bool{false, true, false} {
+		opts := []ether.StartOption{ether.WithApp("x")}
+		if on {
+			opts = append(opts, ether.WithIdentities())
+		}
+		eth, err := ether.Start(context.Background(), ether.Config{Mode: "embedded", StoreDir: dir}, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := New(&Manifest{App: "x", Strategy: "one_for_one", Identity: Identity{Enabled: on},
+			Thralls: []ThrallSpec{{Name: "a", EventLog: true, EventLogUse: "rebuild"}}}, eth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.provisionStreams(); err != nil {
+			t.Fatal(err)
+		}
+		js, err := eth.State().JetStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := js.Publish(wire.EventLog("x", "a"), []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+		si, err := js.StreamInfo(wire.EventLogStream("x", "a"))
+		if err != nil || si.State.Msgs != uint64(run+1) || on && !si.Config.AllowDirect {
+			t.Errorf("run %d, identities %v: %+v, %v", run+1, on, si, err)
+		}
+		eth.Stop()
+	}
+}
+
 // Every kind of child learns its own rights, so that its SDK can refuse the rest at once, and the log
 // of the lord says which thralls the identities do not hold back, and why.
 func TestIssuedRights(t *testing.T) {
@@ -189,11 +224,11 @@ func TestIssuedRights(t *testing.T) {
 		"all":   `{"calls":[],"spawn":true,"replay":true}`,
 	}
 	for _, ch := range l.children {
-		if ch.identitySeed == "" || ch.identityRights != want[ch.spec.Name] {
+		if ch.identityKeys.Bus == "" || ch.identityRights != want[ch.spec.Name] {
 			t.Errorf("%s: rights %s, want %s", ch.spec.Name, ch.identityRights, want[ch.spec.Name])
 		}
 	}
-	if got := log.String(); !strings.Contains(got, `"rights":"replay, durable, kv, spawn"`) || strings.Contains(got, `"name":"plain"`) {
+	if got := log.String(); !strings.Contains(got, `"rights":"spawn"`) || strings.Contains(got, `"name":"plain"`) {
 		t.Errorf("the lord's word on trusted thralls:\n%s", got)
 	}
 }

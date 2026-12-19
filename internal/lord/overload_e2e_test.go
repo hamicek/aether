@@ -133,7 +133,7 @@ func TestNoisyNeighbourOverloadStaysWithTheFlooder(t *testing.T) {
 	startLord(t, eth, m)
 	waitReady(t, eth, "flooder")
 	waitReady(t, eth, "quiet")
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		t.Fatalf("registry.Open: %v", err)
 	}
@@ -255,7 +255,7 @@ func TestOverloadMemoryStaysBoundedOnARealProcess(t *testing.T) {
 	}
 	startLord(t, eth, m)
 	waitReady(t, eth, name)
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		t.Fatalf("registry.Open: %v", err)
 	}

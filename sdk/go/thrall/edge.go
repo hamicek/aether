@@ -64,16 +64,13 @@ func StartEdge(def EdgeDef) error {
 	}
 
 	log := obs.NewLogger().With(slog.String("component", "thrall"), slog.String("app", app), slog.String("name", name))
-	opts, err := connectOptions(name, log)
+	links, err := connect(url, name, log)
 	if err != nil {
 		return err
 	}
-	nc, err := nats.Connect(url, opts...)
-	if err != nil {
-		return err
-	}
+	nc := links.bus
 	processClient.Store(NewClient(nc, app))
-	ctx := &Ctx{NATS: nc, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
+	ctx := &Ctx{NATS: links.app, links: links, Name: name, App: app, Log: log, SingletonEpoch: singletonEpochFromEnv()}
 
 	if def.Init != nil {
 		if err := def.Init(ctx); err != nil {

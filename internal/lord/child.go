@@ -16,6 +16,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/hamicek/aether/internal/edge"
+	"github.com/hamicek/aether/internal/ether"
 	"github.com/hamicek/aether/internal/lordlease"
 	"github.com/hamicek/aether/internal/obs"
 	"github.com/hamicek/aether/internal/singleton"
@@ -56,9 +57,9 @@ type child struct {
 	// injected as AETHER_EDGE_SPEC. Empty for an ordinary thrall.
 	edgeSpecJSON string
 
-	// identitySeed and identityRights are the child's own identity on a bus with identities: its nkey
-	// seed and its wire.Rights as JSON (both empty = identities are off).
-	identitySeed   string
+	// identityKeys and identityRights are the child's own identity on a bus with identities: its nkey
+	// seeds and its wire.Rights as JSON (both empty = identities are off).
+	identityKeys   ether.Keys
 	identityRights string
 
 	dynamic bool        // started at runtime (ctx.StartChild), not from the manifest
@@ -82,8 +83,8 @@ func (c *child) env() []string {
 	// The mark of a runtime child and the identity are the lord's word about this process, so one the
 	// lord itself inherited (it may run under another lord) is dropped rather than passed on.
 	inherited := slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		return strings.HasPrefix(kv, wire.EnvDynamic+"=") ||
-			strings.HasPrefix(kv, wire.EnvNkey+"=") || strings.HasPrefix(kv, wire.EnvRights+"=")
+		name, _, _ := strings.Cut(kv, "=")
+		return slices.Contains([]string{wire.EnvDynamic, wire.EnvNkey, wire.EnvNkeyStorage, wire.EnvNkeyKV, wire.EnvRights}, name)
 	})
 	env := append(inherited,
 		"AETHER_NATS_URL="+c.natsURL,
@@ -102,8 +103,14 @@ func (c *child) env() []string {
 	if c.nkeySeed != "" {
 		env = append(env, "AETHER_NATS_NKEY_SEED="+c.nkeySeed)
 	}
-	if c.identitySeed != "" {
-		env = append(env, wire.EnvNkey+"="+c.identitySeed, wire.EnvRights+"="+c.identityRights)
+	if c.identityKeys.Bus != "" {
+		env = append(env, wire.EnvNkey+"="+c.identityKeys.Bus, wire.EnvRights+"="+c.identityRights)
+	}
+	if c.identityKeys.Storage != "" {
+		env = append(env, wire.EnvNkeyStorage+"="+c.identityKeys.Storage)
+	}
+	if c.identityKeys.KV != "" {
+		env = append(env, wire.EnvNkeyKV+"="+c.identityKeys.KV)
 	}
 	// Built-in edge server: its route table travels as JSON so the spawned `aether _edge` process
 	// configures itself from the same manifest, without re-reading the file.

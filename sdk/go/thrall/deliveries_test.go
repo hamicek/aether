@@ -330,7 +330,7 @@ func runDurable(t *testing.T, nc *nats.Conn, name string, log *slog.Logger, stat
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		consumeDurableCast(nc, poisonApp, name, log, stop, mb, processCast)
+		consumeDurableCast(oneLink(nc), poisonApp, name, log, stop, mb, processCast)
 	}()
 	select {
 	case <-returned:

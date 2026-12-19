@@ -78,7 +78,7 @@ func TestHeartbeatMissMarksStaleAndRecovers(t *testing.T) {
 
 	waitReady(t, eth, "beater")
 
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		t.Fatalf("registry.Open: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestLivenessStatusWritesAreOrderedBySeq(t *testing.T) {
 		t.Fatalf("lord.New: %v", err)
 	}
 
-	reg, err := registry.Open(eth.Conn())
+	reg, err := registry.Open(eth.State())
 	if err != nil {
 		t.Fatalf("registry.Open: %v", err)
 	}

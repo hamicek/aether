@@ -48,7 +48,7 @@ func doCastConfirmed(nc *nats.Conn, app, trace, target, op string, payload any, 
 	if err != nil {
 		return fmt.Errorf("confirmed cast %w", err)
 	}
-	js, err := nc.JetStream()
+	js, err := identity.StateJetStream(nc)
 	if err != nil {
 		return fmt.Errorf("confirmed cast to %q: %w", target, err)
 	}

@@ -43,7 +43,7 @@ type SSEStream struct {
 
 // NewSSEStream builds a stream bound to the thrall's NATS connection.
 func NewSSEStream(ctx *Ctx) *SSEStream {
-	return &SSEStream{nc: ctx.NATS, done: make(chan struct{})}
+	return &SSEStream{nc: ctx.conns().bus, done: make(chan struct{})}
 }
 
 // Close ends every live ServeClient connection. Call it on drain BEFORE http.Server.Shutdown, which
