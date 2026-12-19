@@ -862,11 +862,6 @@ func soakBus(t *testing.T, cfg soakConfig) (*ether.Ether, ether.Config) {
 // no-loss bar checked by the caller), no crash, no leak. It rotates the cert (a change that keeps
 // live connections) rather than an nkey (which closes the rotated identity's connections - AE-074).
 // It uses t.Errorf (not Fatal) since it runs off the test goroutine. Returns the rotation count.
-//
-// KNOWN: under the Go race detector (-race), reloading while traffic flows trips a data race INSIDE
-// nats-server v2.10.20 (its reloadAuthorization racing message delivery), not aether code. scripts/
-// soak.sh does not use -race (long runs cannot), so the delivered soak is clean; the race is a
-// tracked follow-up (upgrade nats-server, re-check on latest, report upstream if it persists).
 func rotateUnderLoad(ctx context.Context, t *testing.T, eth *ether.Ether, cfg ether.Config, interval time.Duration) int {
 	t.Helper()
 	ticker := time.NewTicker(interval)

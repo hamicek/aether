@@ -995,9 +995,9 @@ reimplement it. Auth splits into three layers with a clear boundary:
   paths whose destination travels in a stream's configuration or a request body. Known limits:
   nats.go runs KV `Keys()` and `Watch()` over a consumer, so the operator has neither; the CLI needs
   no consumer (`ps` reads the registry's keys from its stream's subjects), and an operator tool that
-  needs them runs with the lord identity. More seriously, **the reply subject of a request is not
-  checked**: the server checks a publish's subject against the client's permissions but never its
-  reply subject, and JetStream publishes every answer (an API response, a PubAck, the stored message
+  needs them runs with the lord identity. More seriously, **the reply subject of a request is hardly
+  checked**: the server refuses one under `$JS.`, whoever asks, but holds no other against the
+  client's permissions, and JetStream publishes every answer (an API response, a PubAck, the stored message
   of a direct get) from its internal client onto that reply subject. The operator, and the thrall,
   can therefore still have server-generated content or a message it stored published onto a denied
   subject: an API response into `aether_lords` overwrites the app's liveness lease, so every fenced
@@ -1008,7 +1008,8 @@ reimplement it. Auth splits into three layers with a clear boundary:
   against a deliberate misuse of the operator or thrall identity; the boundary that would hold is a
   separate NATS account (§14). An operator-authored policy for an external bus should deny the same
   subjects to its operator users, `$JS.API.CONSUMER.CREATE.>` and `$JS.API.STREAM.SNAPSHOT.*`
-  included (the reply-subject limit holds there too), and where JetStream domains are in play (a hub
+  included (the reply-subject limit holds there too, and a server older than 2.14.11 or 2.15.3 does not
+  even refuse a reply to the JetStream API, §14), and where JetStream domains are in play (a hub
   with leaf spokes) the domain-prefixed form `$JS.*.API.>` as well, since a request for a spoke's
   domain crosses the leaf connection.
 - **Thrall vs thrall (`[identity]`)** - the roles above still give all thralls one identity. With
@@ -1020,7 +1021,7 @@ reimplement it. Auth splits into three layers with a clear boundary:
   - *The subject is the proof, not the envelope.* The server checks the subject, so the receiver takes
     the caller from it and drops a message whose envelope names another kind or operation. Otherwise
     the right to one operation would open all of them.
-  - *Replies go only into an inbox of the caller.* The server does not check reply subjects, so a
+  - *Replies go only into an inbox of the caller.* The server checks reply subjects only against `$JS.`, so a
     receiver that answered anywhere would publish its reply, with its own rights, wherever the caller
     asked. The lord, which may publish anywhere, checks the same.
   - *Every request has an inbox of its own with 128 random bits in its name.* Everyone may publish into
@@ -1034,11 +1035,13 @@ reimplement it. Auth splits into three layers with a clear boundary:
     forge the server's answers to that caller's other JetStream requests, but neither what a fetch
     delivers nor a reply to a call.
   - *Names are protected, the runtime's state is not.* JetStream answers a request onto its reply
-    subject, and that may be a subject of its own API. The content does not have to mean anything: the
-    empty answer about a missing key is a valid `STREAM.DELETE`, a PubAck is a valid `STREAM.PURGE`. So
-    any identity that may send one request JetStream answers - reading the lease is enough - can
-    delete or purge any stream, or append an answer to it. Taking the requests away would cost
-    ordinary thralls the event log, confirmed casts and fencing; the account boundary of §14 closes it.
+    subject, and that may be a subject a stream captures. So any identity that may send one request
+    JetStream answers - reading the lease is enough - can append an answer to the event log of another
+    thrall or overwrite a key of a runtime bucket, the lord's lease included. Taking the requests away
+    would cost ordinary thralls the event log, confirmed casts and fencing; the account boundary of §14
+    closes it. The JetStream API itself is out of reach since the server refuses a reply there (embedded
+    since 2.15): before, the empty answer about a missing key was a valid `STREAM.DELETE` and a PubAck a
+    valid `STREAM.PURGE` of any stream.
   - *The same gap divides thralls into ordinary and trusted.* An ordinary thrall gets only answers whose
     content it does not choose, and those are not valid messages to a thrall. `kv`, `spawn`, `durable` and `event_log_use = "rebuild"`
     each allow a request that returns content of the thrall's own making, so such a thrall can have a
@@ -2045,8 +2048,8 @@ Stated here so nobody has to discover them:
   its own.
 - **The ledger fails open.** When it cannot be reached (no bucket, a KV error), nothing is ever given
   up; the handler runs uncounted, with one warning per episode. It is not free: a ledger read that
-  gets no answer holds the redelivered cast for up to the JetStream request timeout (5 s), and
-  nats-server 2.10 answers a read of a deleted bucket only that way.
+  gets no answer holds the redelivered cast for up to the JetStream request timeout (5 s). An external
+  nats-server 2.10 answers a read of a deleted bucket only that way; 2.15 refuses it at once.
 - **A failed termination leaves the key**, so the poison cast is given up the moment it comes back
   after `AckWait`. The termination is sent unconfirmed in all three SDKs (like a plain ack): one lost
   on the way brings the cast back with its count already cleared, and it gets another round of
@@ -2178,7 +2181,8 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   new one), and structural changes (listen, role set) still need a restart. Still open: mutual TLS,
   and the account boundary below.
 - **An account boundary against a deliberate misuse of a role identity.** Subject
-  permissions check the subject a client publishes to, never the reply subject of its request, and
+  permissions check the subject a client publishes to, not the reply subject of its request (a server
+  from 2.14.11 or 2.15.3 on refuses those under `$JS.`, so streams cannot be deleted that way), and
   JetStream answers every request (API response, PubAck, direct get) from its internal client onto
   that reply subject. So an operator or a thrall can still have server-generated content or a
   message it stored published onto `aether._lord.ctl`, a per-thrall ctl or heartbeat subject, the

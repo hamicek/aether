@@ -24,7 +24,8 @@ import (
 // group below says what it closes and why.
 //
 // Known limit: the reply subject of a request. The server checks the subject a client publishes to
-// against its publish permissions, never the reply subject the message carries, and JetStream
+// against its publish permissions. Of the reply subject the message carries it refuses only those
+// under $JS., so no stream is deleted or purged that way, and JetStream
 // publishes every answer (an API response, a PubAck, the stored message a direct get returns) from
 // its internal client onto that reply subject. So an operator, and a thrall, can still have
 // server-generated content, or a message it stored in a bucket it may write, published onto a subject
@@ -109,7 +110,7 @@ func rolePermissions(role Role) *natsserver.Permissions {
 	// whose destination travels in a request body; a destination given as a request's reply subject
 	// stays open (see the known limit above rolePermissions).
 	//
-	// Known limit: nats.go (v1.37) runs KV Keys and Watch over an ordered consumer it creates through
+	// Known limit: nats.go runs KV Keys and Watch over an ordered consumer it creates through
 	// $JS.API.CONSUMER.CREATE, so the operator has neither. The aether CLI needs no consumer
 	// (registry.List reads the keys from the subjects the bucket's stream holds, describe reads with a
 	// direct get, events and fleet subscribe); an operator tool that needs Keys or Watch runs with the
