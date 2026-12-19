@@ -3,6 +3,7 @@ package ether
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 
@@ -38,6 +39,11 @@ type accounts struct {
 	mailboxes map[string]bool // the thralls whose casts are let through to the state
 }
 
+// answerLimit is how long the server remembers where an answer goes that has not come or not ended. The end
+// of a longer one can go unnoticed, so every replay leaves some of them behind. Nothing here takes as long:
+// the longest is a fetch from a mailbox, 5 s in TypeScript, and each part of an answer starts the time anew.
+const answerLimit = 15 * time.Second
+
 // divide sets up the accounts of a server that is already running: JetStream can be enabled for an
 // account only then.
 func divide(srv *natsserver.Server, app string) (*accounts, error) {
@@ -69,7 +75,9 @@ func divide(srv *natsserver.Server, app string) (*accounts, error) {
 		{to: a.storage, api: "CONSUMER.MSG.NEXT.*.*"},
 		{to: a.storage, subject: "$JS.ACK.>"},
 		{to: a.storage, api: bucketRead(wire.DeliveryBucket)},
-		{to: a.storage, subject: ledger, as: wire.StateAPI + ledger}, // where a KV client with the prefix writes
+		// A KV client with the prefix of the state writes under it, except for that of Python.
+		{to: a.storage, subject: ledger, as: wire.StateAPI + ledger},
+		{to: a.storage, subject: ledger},
 	} {
 		if err := a.open(p); err != nil {
 			return nil, err
@@ -100,6 +108,9 @@ func (a *accounts) open(p passage) error {
 		outside = inside
 	}
 	if err := a.state.AddServiceExportWithResponse(inside, p.answers, nil); err != nil {
+		return fmt.Errorf("open %s to %s: %w", inside, p.to.Name, err)
+	}
+	if err := a.state.SetServiceExportResponseThreshold(inside, answerLimit); err != nil {
 		return fmt.Errorf("open %s to %s: %w", inside, p.to.Name, err)
 	}
 	if err := p.to.AddServiceImport(a.state, outside, inside); err != nil {

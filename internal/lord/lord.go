@@ -389,7 +389,7 @@ func (l *Lord) renewLordLease(lease *lordlease.Lease) {
 }
 
 func (l *Lord) provisionStreams() error {
-	if err := l.openFoundMailboxes(); err != nil {
+	if err := l.takeStock(); err != nil {
 		return err
 	}
 	for _, ch := range l.children {

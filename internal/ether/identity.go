@@ -123,7 +123,8 @@ func (r Rights) onStorage() *natsserver.Permissions {
 			wire.StateAPI+"CONSUMER.INFO."+stream+"."+r.Name,
 			wire.StateAPI+"CONSUMER.MSG.NEXT."+stream+"."+r.Name,
 			"$JS.ACK."+stream+".>",
-			wire.StateAPI+"$KV."+wire.DeliveryBucket+"."+counts)
+			wire.StateAPI+"$KV."+wire.DeliveryBucket+"."+counts,
+			"$KV."+wire.DeliveryBucket+"."+counts)
 		pub = append(pub, readBucket(wire.DeliveryBucket, counts)...)
 	}
 	if pub == nil {

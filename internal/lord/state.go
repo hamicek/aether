@@ -1,11 +1,14 @@
 package lord
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/hamicek/aether/internal/wire"
 )
@@ -45,31 +48,54 @@ func (l *Lord) handOverMailbox(ch *child) error {
 	return ids.OpenMailbox(ch.spec.Name)
 }
 
-// openFoundMailboxes lets casts through to every durable mailbox an earlier run has left. Its thrall may
-// be one that another starts later on, and a cast that comes before it is stored, as it is without
-// identities.
-func (l *Lord) openFoundMailboxes() error {
+// takeStock looks over the streams earlier runs have left in the state.
+//
+// It lets casts through to every durable mailbox among them. Its thrall may be one that another starts
+// later on, and a cast that comes before it is stored, as it is without identities.
+//
+// What the app has stored there itself, in a run without identities, is out of its reach now: the kv grant
+// leads to another account. The app would only find its buckets empty, so the lord says why.
+func (l *Lord) takeStock() error {
 	ids := l.ether.Identities()
 	if ids == nil {
 		return nil
 	}
-	js, err := l.ether.State().JetStream()
+	js, err := jetstream.New(l.ether.State())
 	if err != nil {
 		return err
 	}
-	for si := range js.Streams() {
+	ctx, cancel := context.WithTimeout(context.Background(), findStreamTimeout)
+	defer cancel()
+	streams := js.ListStreams(ctx)
+	var ofTheApp []string
+	for si := range streams.Info() {
+		if !runtimeStream(si.Config.Name) {
+			ofTheApp = append(ofTheApp, si.Config.Name)
+			continue
+		}
 		if len(si.Config.Subjects) != 1 {
 			continue
 		}
-		name, ok := wire.MailboxOwner(l.manifest.App, si.Config.Subjects[0])
-		if !ok {
-			continue
-		}
-		if err := ids.OpenMailbox(name); err != nil {
-			return err
+		if name, ok := wire.MailboxOwner(l.manifest.App, si.Config.Subjects[0]); ok {
+			if err := ids.OpenMailbox(name); err != nil {
+				return err
+			}
 		}
 	}
+	if err := streams.Err(); err != nil {
+		return fmt.Errorf("list the streams of earlier runs: %w", err)
+	}
+	if len(ofTheApp) > 0 {
+		l.log.Warn("streams of the app from a run without identities are out of its reach: with identities on, the kv grant leads to a JetStream of its own. "+
+			"Nothing is deleted, they are there again once identities are off", slog.Any("streams", ofTheApp))
+	}
 	return nil
+}
+
+// runtimeStream reports whether a stream of the state has a name the runtime gives to its own: mailboxes
+// and event logs are aether_<app>_<thrall>, the buckets KV_aether_<what>.
+func runtimeStream(name string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(name, "KV_"), "aether_")
 }
 
 // readsLogDirectly reports whether the thrall replays its event log by direct reads, which the stream has

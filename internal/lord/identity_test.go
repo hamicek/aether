@@ -213,6 +213,54 @@ func TestIdentityEventLogOfTheOtherSetting(t *testing.T) {
 	}
 }
 
+// What the app stored in a run without identities is out of its reach once they are on, and the lord says
+// so. The runtime's own streams are none of that, nor is anything without identities.
+func TestIdentityLeavesStreamsOfTheAppBehind(t *testing.T) {
+	dir := t.TempDir()
+	for _, run := range []struct {
+		on, warns bool
+	}{{false, false}, {true, true}, {false, false}} {
+		opts := []ether.StartOption{ether.WithApp("x")}
+		if run.on {
+			opts = append(opts, ether.WithIdentities())
+		}
+		eth, err := ether.Start(context.Background(), ether.Config{Mode: "embedded", StoreDir: dir}, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := New(&Manifest{App: "x", Strategy: "one_for_one", Identity: Identity{Enabled: run.on},
+			Thralls: []ThrallSpec{{Name: "a", Durable: true, EventLog: true, EventLogUse: "rebuild"}}}, eth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var log bytes.Buffer
+		l.log = slog.New(slog.NewJSONHandler(&log, nil))
+		if err := l.provisionStreams(); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(log.String(), `"streams":["KV_settings"]`); got != run.warns {
+			t.Errorf("identities %v: the lord says\n%s", run.on, log.String())
+		}
+		js, err := eth.State().JetStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "settings"}); err != nil {
+			t.Fatal(err)
+		}
+		eth.Stop()
+	}
+}
+
+// A lord that cannot learn which mailboxes there are does not start: their casts would be dropped.
+func TestIdentityNeedsToKnowTheMailboxes(t *testing.T) {
+	l, _ := lordWithIdentities(t)
+	l.ether.State().Close()
+	if err := l.takeStock(); err == nil {
+		t.Error("the lord went on without a list of the streams")
+	}
+}
+
 // Every kind of child learns its own rights, so that its SDK can refuse the rest at once, and the log
 // of the lord says which thralls the identities do not hold back, and why.
 func TestIssuedRights(t *testing.T) {

@@ -144,6 +144,7 @@ func TestNoAnswerGetsIntoTheState(t *testing.T) {
 		{"own events", wire.StateAPI + "DIRECT.GET." + log, `{"seq":1,"batch":3}`, s.storage},
 		{"own cast", wire.StateAPI + "CONSUMER.MSG.NEXT." + wire.Stream("app", hostile) + "." + hostile, `{"batch":1,"no_wait":true}`, s.storage},
 		{"own count", wire.StateAPI + "$KV." + wire.DeliveryBucket + ".app." + hostile + ".1", "1", s.storage},
+		{"own count from Python", "$KV." + wire.DeliveryBucket + ".app." + hostile + ".1", "1", s.storage},
 		{"the next cast", ackOfOwn, "+NXT", s.storage},
 		{"own ack", ackOfOwn, "+ACK", s.storage},
 		{"own value", "$JS.API.DIRECT.GET.KV_own.$KV.own.k", "", s.kv},
@@ -271,4 +272,69 @@ func TestPassagesToTheState(t *testing.T) {
 		t.Errorf("the count reads %q", e.Value())
 	}
 	s.must(kv.Delete("app." + hostile + ".7"))
+
+	// As the KV client of Python writes, and only to its own key.
+	ask(s.storage, "$KV."+wire.DeliveryBucket+".app."+hostile+".8", "3")
+	e, err = kv.Get("app." + hostile + ".8")
+	s.must(err)
+	if string(e.Value()) != "3" {
+		t.Errorf("the count written without the prefix reads %q", e.Value())
+	}
+	s.must(s.storage.Publish("$KV."+wire.DeliveryBucket+".app."+victim+".8", []byte("3")))
+	s.must(s.storage.Flush())
+	ledger, err := s.js.KeyValue(wire.DeliveryBucket)
+	s.must(err)
+	if _, err := ledger.Get("app." + victim + ".8"); err == nil {
+		t.Error("a count of the victim's was written")
+	}
+}
+
+// The server does not remember for long where an answer goes that will not end, and asking again after
+// that works. Many of them at once would cost it memory.
+func TestUnfinishedAnswersAreForgotten(t *testing.T) {
+	s := startState(t)
+	acc := s.eth.Identities().accounts.state
+	read := "$JS.API.DIRECT.GET.*"
+	if limit, err := acc.ServiceExportResponseThreshold(read); err != nil || limit != answerLimit {
+		t.Fatalf("the limit is %v, %v", limit, err)
+	}
+	const limit = 200 * time.Millisecond
+	s.must(acc.SetServiceExportResponseThreshold(read, limit))
+
+	log := wire.EventLogStream("app", hostile)
+	const events = 10
+	for range events {
+		_, err := s.js.Publish(wire.EventLog("app", hostile), []byte("event"))
+		s.must(err)
+	}
+	answers, err := s.storage.SubscribeSync(s.storage.NewInbox())
+	s.must(err)
+	replay := func(times int) {
+		t.Helper()
+		for range times {
+			s.must(s.storage.PublishRequest(wire.StateAPI+"DIRECT.GET."+log, answers.Subject, []byte(`{"seq":1,"batch":100}`)))
+			for n := 0; ; n++ {
+				m, err := answers.NextMsg(2 * time.Second)
+				s.must(err)
+				if m.Header.Get("Status") != "" {
+					if n != events {
+						t.Fatalf("%d events, want %d", n, events)
+					}
+					break
+				}
+			}
+		}
+	}
+	replay(50)
+	if acc.NumPendingAllResponses() == 0 {
+		t.Log("the server noticed the end of every answer")
+	}
+	deadline := time.Now().Add(10 * limit)
+	for acc.NumPendingAllResponses() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d answers still remembered", acc.NumPendingAllResponses())
+		}
+		time.Sleep(limit / 10)
+	}
+	replay(1)
 }
