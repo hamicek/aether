@@ -33,8 +33,8 @@ func TestLoopConfirmedLossExitsImmediately(t *testing.T) {
 	defer close(stop)
 	lost := make(chan string, 1)
 
-	// verify returns false -> the epoch was superseded / key gone.
-	go Loop("test", func() (bool, error) { return false, nil }, time.Millisecond, time.Hour, quietLog(), stop, func(r string) { lost <- r })
+	// Another epoch under the key: the authority was replaced.
+	go Loop("test", func() (State, error) { return Superseded, nil }, Policy{Interval: time.Millisecond, Lease: time.Hour}, quietLog(), stop, func(r string) { lost <- r })
 
 	select {
 	case <-lost:
@@ -49,7 +49,7 @@ func TestLoopUnverifiableWaitsForLease(t *testing.T) {
 	lost := make(chan string, 1)
 
 	// verify always errors: onLost must fire only after the lease elapses, not on the first tick.
-	go Loop("test", func() (bool, error) { return false, errors.New("kv down") }, time.Millisecond, 80*time.Millisecond, quietLog(), stop, func(r string) { lost <- r })
+	go Loop("test", func() (State, error) { return Unknown, errors.New("kv down") }, Policy{Interval: time.Millisecond, Lease: 80 * time.Millisecond}, quietLog(), stop, func(r string) { lost <- r })
 
 	select {
 	case <-lost:
@@ -67,7 +67,7 @@ func TestLoopHealthyDoesNotExit(t *testing.T) {
 	stop := make(chan struct{})
 	lost := make(chan string, 1)
 
-	go Loop("test", func() (bool, error) { return true, nil }, time.Millisecond, time.Hour, quietLog(), stop, func(r string) { lost <- r })
+	go Loop("test", func() (State, error) { return Held, nil }, Policy{Interval: time.Millisecond, Lease: time.Hour}, quietLog(), stop, func(r string) { lost <- r })
 
 	select {
 	case <-lost:

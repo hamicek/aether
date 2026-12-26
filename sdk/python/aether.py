@@ -145,6 +145,9 @@ async def _publish_heartbeat(nc, name, mailbox, describe=None) -> None:
 # the lease the grace after which an unverifiable lock is presumed lost.
 _FENCE_LEASE_MS = 3000
 _FENCE_INTERVAL_MS = 1000
+# The bound on one read of the lord's lease, mirrors internal/lordlease. It makes up for the second read
+# (see _fencing): without it an orphan on a dead bus would wait out the client's timeout (5 s) twice.
+_LORD_FENCE_READ_TIMEOUT_MS = 2000
 
 
 def _fence_config_from_env() -> Optional[dict]:
@@ -182,31 +185,49 @@ async def _fencing(
     on_lost: Callable[[str], None],
     lease_ms: int = _FENCE_LEASE_MS,
     interval_ms: int = _FENCE_INTERVAL_MS,
+    recheck: bool = False,
+    read_timeout_ms: Optional[int] = None,
 ) -> None:
     """Run a self-fencing loop independent of the lord: on each tick verify the epoch in the KV.
     On a confirmed loss (epoch superseded or key gone) it calls on_lost at once; when the KV
     cannot be reached it calls on_lost once the lease elapses without a confirmation, bounding
     the window in which the fenced condition may already have failed. on_lost is expected to
-    terminate the process. label prefixes the log lines."""
+    terminate the process. label prefixes the log lines.
+
+    recheck asks for a second read in a row before a missing key, or a failed read past the lease,
+    counts as a loss. It suits the lord's lease, which a living lord renews under the same epoch even
+    after it expired: when the whole machine stops for longer than the TTL, the key expires on wake-up
+    before the lord renews it, and a read under way at the time runs into its timeout. A lock never
+    comes back that way (its holder renews by CAS), so a singleton gives up on the first missing key.
+    read_timeout_ms bounds one read; without it the client's own timeout applies."""
     interval = interval_ms / 1000.0
     lease = lease_ms / 1000.0
+    read_timeout = None if read_timeout_ms is None else read_timeout_ms / 1000.0
     last_confirmed = time.monotonic()
+    # What the reads since last_confirmed said: any of them failed to confirm, and any found no key.
+    doubted = missing = False
     while not stop.is_set():
         try:
-            entry = await kv.get(cfg["key"])
+            entry = await asyncio.wait_for(kv.get(cfg["key"]), read_timeout)
             rec = json.loads(bytes(entry.value))
             if rec.get("epoch") != cfg["epoch"]:
                 on_lost(f"{label} lost (epoch superseded)")
                 return
             last_confirmed = time.monotonic()
+            doubted = missing = False
         except KeyNotFoundError:
-            on_lost(f"{label} lost (key gone)")
-            return
-        except Exception as ex:  # noqa: BLE001  - cannot reach the KV: fail safe after the lease
-            if time.monotonic() - last_confirmed > lease:
-                on_lost(f"{label} unverifiable for over {lease_ms}ms: {ex}")
+            if missing or not recheck:
+                on_lost(f"{label} lost (key gone)")
                 return
-            log.warn(f"{label}: verify failed, within lease", err=str(ex))
+            log.warn(f"{label}: key gone, checking once more")
+            doubted = missing = True
+        except Exception as ex:  # noqa: BLE001  - cannot reach the KV: fail safe after the lease
+            err = str(ex) or type(ex).__name__  # the timeout of wait_for carries no message
+            if time.monotonic() - last_confirmed > lease and (doubted or not recheck):
+                on_lost(f"{label} unverifiable for over {lease_ms}ms: {err}")
+                return
+            log.warn(f"{label}: verify failed, will retry", err=err)
+            doubted = True
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval)
         except asyncio.TimeoutError:
@@ -239,7 +260,8 @@ async def _start_lord_liveness_fencing(
         return None
     kv = await _jetstream(nc).key_value(cfg["bucket"])
     return asyncio.create_task(_fencing("lord-liveness fencing", kv, cfg, log, stop,
-                                        _exit_on_lost("lord-liveness fencing", name, log)))
+                                        _exit_on_lost("lord-liveness fencing", name, log),
+                                        recheck=True, read_timeout_ms=_LORD_FENCE_READ_TIMEOUT_MS))
 
 
 def _exit_on_lost(label: str, name: str, log: Any) -> Callable[[str], None]:

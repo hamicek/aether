@@ -73,8 +73,8 @@ func runFencing(t *testing.T, nc *nats.Conn) (mgr *singleton.Manager, lock *sing
 	lost = make(chan string, 1)
 	stop = make(chan struct{})
 	epoch := lock.Epoch()
-	verify := func() (bool, error) { return mgr.Verify("single", epoch) }
-	go fencing.Loop("singleton fencing", verify, fenceInterval, fenceLease, obs.NewLogger(), stop,
+	verify := func() (fencing.State, error) { return mgr.Verify("single", epoch) }
+	go fencing.Loop("singleton fencing", verify, singleton.FencingPolicy(), obs.NewLogger(), stop,
 		func(reason string) { lost <- reason })
 	t.Cleanup(func() { close(stop) })
 	return mgr, lock, lost, stop
@@ -109,27 +109,34 @@ func TestFencingStaysWhileHeld(t *testing.T) {
 	}
 }
 
+// runLordFencing starts the fencing loop of a thrall whose lord holds a valid lease and returns a
+// channel that receives the loss reason.
+func runLordFencing(t *testing.T, nc *nats.Conn) (mgr *lordlease.Manager, lease *lordlease.Lease, lost chan string) {
+	t.Helper()
+	mgr, err := lordlease.Open(nc)
+	if err != nil {
+		t.Fatalf("open lease manager: %v", err)
+	}
+	lease, err = mgr.Establish("demo", "lord-a")
+	if err != nil {
+		t.Fatalf("establish: %v", err)
+	}
+	lost = make(chan string, 1)
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	epoch := lease.Epoch()
+	verify := func() (fencing.State, error) { return mgr.Verify("demo", epoch) }
+	go fencing.Loop("lord-liveness fencing", verify, lordlease.FencingPolicy(), obs.NewLogger(), stop,
+		func(reason string) { lost <- reason })
+	return mgr, lease, lost
+}
+
 // TestLordLivenessFencingFiresWhenLordReplaced: the same shared fencing loop, driven by the
 // lord-liveness lease, self-terminates a thrall when a replacement lord stamps a new epoch - the
 // crash/fast-restart case for a non-singleton thrall.
 func TestLordLivenessFencingFiresWhenLordReplaced(t *testing.T) {
 	nc, _ := embeddedNATS(t)
-	mgr, err := lordlease.Open(nc)
-	if err != nil {
-		t.Fatalf("open lease manager: %v", err)
-	}
-	lease, err := mgr.Establish("demo", "lord-a")
-	if err != nil {
-		t.Fatalf("establish: %v", err)
-	}
-
-	lost := make(chan string, 1)
-	stop := make(chan struct{})
-	defer close(stop)
-	epoch := lease.Epoch()
-	verify := func() (bool, error) { return mgr.Verify("demo", epoch) }
-	go fencing.Loop("lord-liveness fencing", verify, fenceInterval, fenceLease, obs.NewLogger(), stop,
-		func(reason string) { lost <- reason })
+	mgr, _, lost := runLordFencing(t, nc)
 
 	// A replacement lord (a restart) stamps a new epoch; the running thrall still holds the old.
 	if _, err := mgr.Establish("demo", "lord-b"); err != nil {
@@ -140,6 +147,59 @@ func TestLordLivenessFencingFiresWhenLordReplaced(t *testing.T) {
 	case <-lost:
 	case <-time.After(fenceLease + 2*fenceInterval):
 		t.Fatal("lord-liveness fencing did not fire after the lord was replaced")
+	}
+}
+
+// TestLordLivenessFencingSurvivesAnExpiredLeaseTheLordRenews: a machine that stops for longer than the
+// TTL finds the lease expired on wake-up, though its lord is alive and about to renew it. A thrall that
+// reads the bucket in between must not take that for the lord's death.
+func TestLordLivenessFencingSurvivesAnExpiredLeaseTheLordRenews(t *testing.T) {
+	nc, _ := embeddedNATS(t)
+	js, err := nc.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, lease, lost := runLordFencing(t, nc)
+	kv, err := js.KeyValue(lordlease.Bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The key is gone when the first read comes, one interval in, and back before the second one.
+	if err := kv.Purge("demo"); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	time.Sleep(fenceInterval + fenceInterval/2)
+	if state, err := mgr.Verify("demo", lease.Epoch()); err != nil || state != fencing.Missing {
+		t.Fatalf("the lease reads as %v, %v; want it missing", state, err)
+	}
+	renewed := time.Now()
+	for time.Since(renewed) < fenceLease+fenceInterval {
+		if err := lease.Renew(); err != nil {
+			t.Fatalf("renew: %v", err)
+		}
+		select {
+		case reason := <-lost:
+			t.Fatalf("fencing fired although the lord renewed its lease: %s", reason)
+		case <-time.After(fenceInterval / 2):
+		}
+	}
+}
+
+// TestLordLivenessFencingFiresWhenTheLeaseStaysGone: a lord that died and was not replaced stops
+// renewing, the key expires for good and the thrall ends itself.
+func TestLordLivenessFencingFiresWhenTheLeaseStaysGone(t *testing.T) {
+	nc, _ := embeddedNATS(t)
+	_, _, lost := runLordFencing(t, nc)
+
+	// The TTL, the server's own delay in expiring the key and the two reads that have to miss it.
+	select {
+	case reason := <-lost:
+		if reason != "key gone" {
+			t.Errorf("reason = %q, want the missing key", reason)
+		}
+	case <-time.After(fenceLease + 4*fenceInterval):
+		t.Fatal("lord-liveness fencing did not fire after the lease expired")
 	}
 }
 

@@ -4,6 +4,12 @@
 // thrall periodically reads the key and checks the epoch still matches. A confirmed loss
 // (epoch superseded or key gone) terminates it at once; an unverifiable lock (bus unreachable)
 // terminates it once the lease elapses, bounding any two-instance overlap to the lock TTL.
+//
+// The lord's lease is watched by the same loop, only with a second read before a missing key or a
+// failed read past the lease counts as a loss. A living lord renews an expired lease under the same
+// epoch: when the whole machine stops for longer than the TTL, the key expires on wake-up before the
+// lord renews it, and a read under way at the time runs into its timeout. A lock never comes back
+// that way (its holder renews by CAS), so a singleton gives up on the first missing key.
 
 import { type NatsConnection } from "nats";
 import { jetstreamOf } from "./connection";
@@ -14,6 +20,11 @@ import { type Logger } from "./log";
 // lock is presumed lost.
 export const FENCE_LEASE_MS = 3000;
 export const FENCE_INTERVAL_MS = 1000;
+
+// LORD_FENCE_OPTIONS is how a thrall watches its lord's lease; it mirrors internal/lordlease. The bound
+// on a read makes up for the recheck: without it an orphan on a dead bus would wait out the client's
+// timeout (5 s) twice.
+export const LORD_FENCE_OPTIONS: FenceOptions = { recheck: true, readTimeoutMs: 2000 };
 
 export interface FenceConfig {
   bucket: string;
@@ -45,6 +56,11 @@ function fenceConfigFrom(bucketEnv: string, keyEnv: string, epochEnv: string): F
 export interface FenceOptions {
   leaseMs?: number;
   intervalMs?: number;
+  // recheck asks for a second read in a row before a missing key, or a failed read past the lease,
+  // counts as a loss. A superseded epoch is final either way.
+  recheck?: boolean;
+  // readTimeoutMs bounds one read; without it the client's own timeout applies.
+  readTimeoutMs?: number;
 }
 
 // startFencingIfSingleton starts the fencing loop when the thrall is a singleton (the lord
@@ -77,7 +93,7 @@ export async function startLordLivenessFencing(
   await startFencing(nc, cfg, "lord-liveness fencing", log, (reason) => {
     log.error("lord-liveness fencing: self-terminating", { name, reason });
     process.exit(1);
-  });
+  }, LORD_FENCE_OPTIONS);
 }
 
 const decoder = new TextDecoder();
@@ -95,9 +111,13 @@ export async function startFencing(
 ): Promise<{ stop: () => void }> {
   const leaseMs = opts.leaseMs ?? FENCE_LEASE_MS;
   const intervalMs = opts.intervalMs ?? FENCE_INTERVAL_MS;
+  const recheck = opts.recheck ?? false;
   const kv = await jetstreamOf(nc).views.kv(cfg.bucket);
 
   let lastConfirmed = Date.now();
+  // What the reads since lastConfirmed said: any of them failed to confirm, and any found no key.
+  let doubted = false;
+  let missing = false;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -113,9 +133,14 @@ export async function startFencing(
 
   const tick = async () => {
     try {
-      const entry = await kv.get(cfg.key);
+      const entry = await within(opts.readTimeoutMs, kv.get(cfg.key));
       if (entry === null) {
-        fireLost(`${label} lost (key gone)`);
+        if (missing || !recheck) {
+          fireLost(`${label} lost (key gone)`);
+          return;
+        }
+        log.warn(`${label}: key gone, checking once more`);
+        doubted = missing = true;
         return;
       }
       const rec = JSON.parse(decoder.decode(entry.value)) as { epoch?: number };
@@ -124,13 +149,15 @@ export async function startFencing(
         return;
       }
       lastConfirmed = Date.now();
+      doubted = missing = false;
     } catch (err) {
       // Cannot reach the KV: fail safe only once the lease has fully elapsed.
-      if (Date.now() - lastConfirmed > leaseMs) {
+      if (Date.now() - lastConfirmed > leaseMs && (doubted || !recheck)) {
         fireLost(`${label} unverifiable for over ${leaseMs}ms: ${String(err)}`);
         return;
       }
-      log.warn(`${label}: verify failed, within lease`, { err: String(err) });
+      log.warn(`${label}: verify failed, will retry`, { err: String(err) });
+      doubted = true;
     }
   };
 
@@ -146,4 +173,20 @@ export async function startFencing(
   schedule();
 
   return { stop };
+}
+
+// within rejects when read takes longer than timeoutMs (undefined waits for as long as it takes). An
+// abandoned read ends with the client's own timeout and its answer is dropped.
+async function within<T>(timeoutMs: number | undefined, read: Promise<T>): Promise<T> {
+  if (timeoutMs === undefined) return read;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${timeoutMs}ms`)), timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([read, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

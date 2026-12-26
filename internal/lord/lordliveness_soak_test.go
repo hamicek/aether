@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hamicek/aether/internal/fencing"
 	"github.com/hamicek/aether/internal/lordlease"
 )
 
@@ -85,4 +86,68 @@ func TestSoakLordDeathReapsOrphanThrall(t *testing.T) {
 		t.Errorf("final: expected the current instance pid=%d to be live", curPID)
 	}
 	t.Logf("lord-death orphan fencing: %d rounds, max reap=%s (lease=%s)", rounds, maxReap, lordlease.TTL)
+}
+
+// TestSoakPausedNodeKeepsItsThralls: a machine that stops for longer than the lease TTL (a suspended
+// laptop, a paused VM) wakes up with the lord's lease expired, and the lord needs a moment to renew it.
+// The thrall must not take that moment for the lord's death. The test stops the lord and its thrall
+// while the bus goes on, so the lease is sure to expire, and wakes the thrall first, so it is sure to
+// read the bucket before the lord renews. The same process has to live on.
+func TestSoakPausedNodeKeepsItsThralls(t *testing.T) {
+	const (
+		app       = "pausednode"
+		rounds    = 3
+		headStart = 300 * time.Millisecond // how long the thrall runs before its lord wakes up
+	)
+	eth := startEmbedded(t)
+	started := subscribeLifecycle(t, eth.Conn(), probeStartedSubject)
+	leases, err := lordlease.Open(eth.Conn())
+	if err != nil {
+		t.Fatalf("open lease manager: %v", err)
+	}
+
+	host := startLordHostScope(t, eth.URL(), app, "local")
+	t.Cleanup(func() { killNode(host) })
+	thrallPID := nextLifecycle(t, started, 10*time.Second, "the thrall").PID
+	t.Cleanup(func() { _ = syscall.Kill(thrallPID, syscall.SIGKILL) }) // it may be left stopped
+	signal := func(pid int, sig syscall.Signal) {
+		t.Helper()
+		if err := syscall.Kill(pid, sig); err != nil {
+			t.Fatalf("signal %v to pid %d: %v", sig, pid, err)
+		}
+	}
+
+	// The thrall announces itself from Init, before it starts watching the lease.
+	time.Sleep(lordlease.TTL)
+
+	for round := 0; round < rounds; round++ {
+		signal(host.Process.Pid, syscall.SIGSTOP)
+		signal(thrallPID, syscall.SIGSTOP)
+		waitLeaseGone(t, leases, app)
+
+		signal(thrallPID, syscall.SIGCONT)
+		time.Sleep(headStart)
+		signal(host.Process.Pid, syscall.SIGCONT)
+
+		// Past the point where the thrall would have given up, and its lord started another one.
+		select {
+		case e := <-started:
+			t.Fatalf("round %d: the lord started pid=%d in place of pid=%d, which gave up a living lord", round, e.PID, thrallPID)
+		case <-time.After(lordlease.TTL + time.Second):
+		}
+		if !alive(thrallPID) {
+			t.Fatalf("round %d: the thrall pid=%d did not survive the pause", round, thrallPID)
+		}
+	}
+}
+
+// waitLeaseGone waits until the lease of app expires.
+func waitLeaseGone(t *testing.T, leases *lordlease.Manager, app string) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * lordlease.TTL); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if state, err := leases.Verify(app, 0); err == nil && state == fencing.Missing {
+			return
+		}
+	}
+	t.Fatalf("the lease of %q did not expire", app)
 }

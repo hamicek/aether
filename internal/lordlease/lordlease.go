@@ -6,8 +6,8 @@
 //
 // The lord establishes one lease per app and renews it periodically; the bucket TTL expires
 // the key once the lord stops renewing (a crash). Each thrall carries the lord's epoch and
-// verifies it: a mismatch means the lord was replaced (a fast restart), a missing key means
-// the lord is gone. There is a single writer per key (one lord per app), so unlike the
+// verifies it: a mismatch means the lord was replaced (a fast restart), a key that stays missing
+// means the lord is gone. There is a single writer per key (one lord per app), so unlike the
 // singleton lock no CAS acquire is needed - a plain Put whose revision doubles as the epoch.
 package lordlease
 
@@ -18,6 +18,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/hamicek/aether/internal/fencing"
 	"github.com/hamicek/aether/internal/identity"
 )
 
@@ -28,6 +29,15 @@ const (
 	// is tolerated for up to TTL before a thrall concludes the lord is gone.
 	TTL = 3 * time.Second
 )
+
+// FencingPolicy is how a thrall watches the lease. It rechecks before it gives the lord up, because a
+// living lord renews an expired lease under the same epoch, at once after the machine wakes up. The
+// bound on a read makes up for the recheck: without it an orphan on a dead bus would wait out the
+// client's timeout (5 s) twice. Two reads in a row slower than that bound would also mean a lord too
+// slow to keep the lease alive.
+func FencingPolicy() fencing.Policy {
+	return fencing.Policy{Interval: TTL / 3, Lease: TTL, Recheck: true, ReadTimeout: 2 * time.Second}
+}
 
 // Manager opens the KV bucket of lord-liveness leases.
 type Manager struct {
@@ -139,23 +149,26 @@ func (l *Lease) Renew() error {
 	return err
 }
 
-// Verify reports whether the lease key still carries the given epoch. ok=false with a nil
-// error means the epoch was superseded (a new lord) or the key is gone (the lord is dead); a
-// non-nil error means the KV could not be read (the caller cannot conclude either way, and
-// should tolerate it until the lease window elapses).
-func (m *Manager) Verify(key string, epoch uint64) (ok bool, err error) {
+// Verify reports what the lease key says about the given epoch: held, superseded (a new lord) or
+// missing (the lord is dead, or was stopped for longer than the TTL and has yet to renew). A non-nil
+// error means the KV could not be read (the caller cannot conclude either way, and should tolerate
+// it until the lease window elapses).
+func (m *Manager) Verify(key string, epoch uint64) (fencing.State, error) {
 	entry, err := m.kv.Get(key)
 	if errors.Is(err, nats.ErrKeyNotFound) {
-		return false, nil // expired -> lord gone
+		return fencing.Missing, nil // expired, or never established
 	}
 	if err != nil {
-		return false, err
+		return fencing.Unknown, err
 	}
 	var r record
 	if err := json.Unmarshal(entry.Value(), &r); err != nil {
-		return false, err
+		return fencing.Unknown, err
 	}
-	return r.Epoch == epoch, nil
+	if r.Epoch != epoch {
+		return fencing.Superseded, nil
+	}
+	return fencing.Held, nil
 }
 
 func mustRecord(r record) []byte {
