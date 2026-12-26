@@ -2120,8 +2120,15 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   at all (a partition), it self-terminates once the lock TTL (the lease) elapses without a
   confirmation. This bounds the window in which two instances could run to the lock TTL, even when
   the lord is dead or partitioned and cannot kill the orphan itself. Wired into both the GenServer
-  and FSM start paths in all three SDKs. Proven by `TestSoakSingletonOrphanFencing` (kills only the
-  lord process, leaving the probe orphaned, and asserts it reaps itself).
+  and FSM start paths in all three SDKs. Proven by the SDK fencing unit tests (e.g. Go
+  `TestFencingFiresOnEpochTakeover` and `TestFencingFiresOnPurge`).
+
+  A missing key is final here, unlike with the lord's lease below. The lord renews the lock by CAS on
+  its last revision, so once the key expired the renewal fails, the lord terminates the instance itself
+  and the next acquisition has another epoch; on a shared bus another lord may already hold the lock.
+  So when the whole machine stops for longer than the TTL (a suspended laptop, a paused VM), a
+  singleton - the built-in HTTP edge is one - may be restarted on wake-up: a restart is the lesser evil
+  than two live instances.
 
   **Honest bar: liveness overlap, not write-exclusivity.** This bounds the window in which two
   instances are *alive* to the lock TTL - and that is exactly what the soak measures (a count of
@@ -2145,9 +2152,11 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   reaper. **Every** thrall - not just singletons - is injected with the epoch (`AETHER_LORD_*`) and
   verifies it every TTL/3. Two triggers end an orphan: (a) the **epoch is superseded** - a
   replacement lord stamped a higher one - which fires at once; (b) the lease is **gone or
-  unreachable** - a `NotFound` (the key TTL-expired: the lord stopped renewing) also fires at once,
-  while a *read error* (the KV cannot be reached at all) is tolerated until the lease window elapses,
-  so a brief hiccup does not reap a thrall whose lord is fine. This covers both deployment modes: in
+  unreachable** - a `NotFound` (the key TTL-expired: the lord stopped renewing) fires when the next
+  read, TTL/3 later, does not find the key either, and a *read error* (the KV cannot be reached at
+  all) is tolerated until the lease window elapses and the read before it has failed to confirm the
+  lord too. So neither a brief hiccup nor a stop of the whole machine reaps a thrall whose lord is
+  fine. This covers both deployment modes: in
   **external** mode a dead lord stops renewing, the key expires, and a replacement (if any) supersedes
   the epoch; in **embedded** mode the bus lives *inside* the lord, so a lord crash takes the KV with
   it and the thrall reaps via the unreachable-past-lease path. Wired into all three SDKs and both the
@@ -2156,12 +2165,22 @@ See [ROADMAP.md](./ROADMAP.md) for the maintained list. In short:
   external-bus/epoch-superseded path) and, for the unreachable-bus path, by the SDK fencing unit
   tests (e.g. Go `TestFencingFiresAfterLeaseWhenUnreachable`).
 
+  **Why two reads.** When the whole machine stops for longer than the TTL, one read after the wake-up
+  proves nothing about the lord. The server may expire the key before the lord, which is alive, gets to
+  renew it, and a read that was under way at the time of the stop ends with a timeout long after the
+  lease. The lord renews within TTL/3 of waking up, under the same epoch, so the second read finds the
+  lease again. The price is that with the bus up and no replacement lord an orphan lives TTL/3 longer.
+  With the bus dead it does not: one read of the lease is bounded to 2 s, where the NATS clients would
+  wait 5 s, so two reads take about as long as one did (an orphan of an embedded lord is gone in about
+  6 s). `TestSoakPausedNodeKeepsItsThralls` stops a lord and its thrall and asserts that the same
+  process lives on.
+
   **Trade-offs, spelled out.** (1) *Wider blast radius:* generalizing from singletons to every thrall
   means a KV/bus outage self-terminates the *whole* app, not just singletons. The TTL bounds the
   *detection* latency, not the recovery: while the outage lasts, `permanent` thralls reap, restart,
   re-fence and reap again - a crash-loop for the duration - so the KV must be as available as the app
-  needs to be. The grace is deliberately asymmetric: a genuinely-expired key (lord truly gone) reaps
-  immediately, an unreachable KV is tolerated for the lease. A per-thrall escape hatch,
+  needs to be. The grace is deliberately asymmetric: an expired key reaps on the second read, an
+  unreachable KV is tolerated for the lease. A per-thrall escape hatch,
   `fencing = false`, opts a thrall out of lord-liveness fencing for exactly the case where the blast
   radius is not worth it - a stateless / read-only thrall (e.g. a poller that only publishes) whose
   orphan is harmless. It then does *not* self-terminate on a lost lease, at the cost that it **may
