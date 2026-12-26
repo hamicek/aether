@@ -499,9 +499,9 @@ blip does not take it down - it then **may** outlive its lord, so use it only fo
 nothing. Singleton fencing (one instance within the app) is separate and stays on.
 
 A stop of the whole machine (a suspended laptop, a paused VM) is no such loss: a thrall gives its lord
-up only when two reads in a row do not find the lease, so the lord has time to renew it on wake-up. A singleton, the
-built-in HTTP edge included, may still be restarted after a stop longer than the lock TTL (3 s), because
-its lock has expired in the meantime.
+up only when two reads in a row do not find the lease, so the lord has time to renew it on wake-up. A
+singleton, the built-in HTTP edge included, may still be restarted after a stop longer than the lock
+TTL (3 s), because its lock has expired in the meantime.
 
 **One lord per app** is enforced: a second lord starting for an app another lord is already
 running refuses to start (rather than stomp its lease and crash-loop the tree). Run one lord per
