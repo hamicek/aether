@@ -7,6 +7,8 @@ import (
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+
+	"github.com/hamicek/aether/internal/fencing"
 )
 
 // embeddedManager starts an in-process NATS server with JetStream and returns an opened
@@ -79,12 +81,12 @@ func TestVerifyMatchesOwnEpoch(t *testing.T) {
 		t.Fatalf("establish: %v", err)
 	}
 
-	ok, err := m.Verify("demo", lease.Epoch())
-	if err != nil || !ok {
-		t.Fatalf("verify own epoch: ok=%v err=%v", ok, err)
+	state, err := m.Verify("demo", lease.Epoch())
+	if err != nil || state != fencing.Held {
+		t.Fatalf("verify own epoch: state=%v err=%v", state, err)
 	}
-	if ok, err := m.Verify("demo", lease.Epoch()-1); err != nil || ok {
-		t.Fatalf("verify a stale epoch should be not-alive: ok=%v err=%v", ok, err)
+	if state, err := m.Verify("demo", lease.Epoch()-1); err != nil || state != fencing.Superseded {
+		t.Fatalf("a stale epoch should read as superseded: state=%v err=%v", state, err)
 	}
 }
 
@@ -105,13 +107,13 @@ func TestReestablishRaisesEpoch(t *testing.T) {
 		t.Fatalf("re-establish must raise the epoch: %d -> %d", first.Epoch(), second.Epoch())
 	}
 	// The old lord's epoch no longer verifies against the live lease.
-	if ok, _ := m.Verify("demo", first.Epoch()); ok {
-		t.Fatal("an orphan of the previous lord must not verify against the new lease")
+	if state, err := m.Verify("demo", first.Epoch()); err != nil || state != fencing.Superseded {
+		t.Fatalf("an orphan of the previous lord must read as superseded: state=%v err=%v", state, err)
 	}
 }
 
 // TestVerifyGoneWhenLeaseExpires: once the lord stops renewing, the key TTL-expires and Verify
-// reports not-alive (nil error) - a thrall reads this as "lord dead".
+// reports the key missing (nil error) - a thrall that keeps reading this takes the lord for dead.
 func TestVerifyGoneWhenLeaseExpires(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits out the KV TTL")
@@ -125,8 +127,8 @@ func TestVerifyGoneWhenLeaseExpires(t *testing.T) {
 	// Stop renewing and wait past the TTL; the key must expire.
 	deadline := time.Now().Add(TTL + 3*time.Second)
 	for time.Now().Before(deadline) {
-		ok, err := m.Verify("demo", lease.Epoch())
-		if err == nil && !ok {
+		state, err := m.Verify("demo", lease.Epoch())
+		if err == nil && state == fencing.Missing {
 			return // expired -> lord gone, as expected
 		}
 		time.Sleep(200 * time.Millisecond)

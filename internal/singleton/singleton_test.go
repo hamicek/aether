@@ -7,6 +7,8 @@ import (
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+
+	"github.com/hamicek/aether/internal/fencing"
 )
 
 // embeddedManager starts an in-process NATS server with JetStream and returns an opened
@@ -82,33 +84,33 @@ func TestVerifyTracksOwnership(t *testing.T) {
 	if err := lock.Renew(); err != nil {
 		t.Fatalf("renew: %v", err)
 	}
-	valid, err := m.Verify("svc", lock.Epoch())
+	state, err := m.Verify("svc", lock.Epoch())
 	if err != nil {
 		t.Fatalf("verify held: %v", err)
 	}
-	if !valid {
-		t.Fatalf("held lock should verify against its epoch")
+	if state != fencing.Held {
+		t.Fatalf("held lock should verify against its epoch, state = %v", state)
 	}
 
 	// A stale epoch does not verify.
-	valid, err = m.Verify("svc", lock.Epoch()+1)
+	state, err = m.Verify("svc", lock.Epoch()+1)
 	if err != nil {
 		t.Fatalf("verify stale: %v", err)
 	}
-	if valid {
-		t.Fatalf("a mismatched epoch must not verify")
+	if state != fencing.Superseded {
+		t.Fatalf("a mismatched epoch must read as superseded, state = %v", state)
 	}
 
 	// Once released (key gone), verify reports lost with a nil error.
 	if err := lock.Release(); err != nil {
 		t.Fatalf("release: %v", err)
 	}
-	valid, err = m.Verify("svc", lock.Epoch())
+	state, err = m.Verify("svc", lock.Epoch())
 	if err != nil {
 		t.Fatalf("verify after release: %v", err)
 	}
-	if valid {
-		t.Fatalf("a released lock must not verify")
+	if state != fencing.Missing {
+		t.Fatalf("a released lock must read as missing, state = %v", state)
 	}
 }
 
@@ -133,12 +135,12 @@ func TestReacquireGetsFreshEpoch(t *testing.T) {
 	if second.Epoch() <= first.Epoch() {
 		t.Fatalf("re-acquire epoch must grow: first=%d second=%d", first.Epoch(), second.Epoch())
 	}
-	valid, err := m.Verify("svc", first.Epoch())
+	state, err := m.Verify("svc", first.Epoch())
 	if err != nil {
 		t.Fatalf("verify old epoch: %v", err)
 	}
-	if valid {
-		t.Fatalf("the superseded epoch must not verify after re-acquire")
+	if state != fencing.Superseded {
+		t.Fatalf("the old epoch must read as superseded after re-acquire, state = %v", state)
 	}
 }
 

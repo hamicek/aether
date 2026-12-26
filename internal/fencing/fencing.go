@@ -34,35 +34,102 @@ func ConfigFromEnv(epochEnv, keyEnv string) (Config, bool) {
 	return Config{Key: key, Epoch: epoch}, true
 }
 
-// Loop runs the self-fencing loop until stop is closed. On each tick it calls verify(): a confirmed
-// loss (verify returns false - the epoch was superseded or the key is gone) calls onLost at once.
-// When verify cannot conclude (an error, e.g. the KV is unreachable) it calls onLost only once the
-// lease has fully elapsed with no confirmation, bounding the window in which the fenced condition
-// may already have failed. onLost is expected to terminate the process; label prefixes the logs.
-func Loop(label string, verify func() (bool, error), interval, lease time.Duration, log *slog.Logger, stop <-chan struct{}, onLost func(reason string)) {
+// State is what one read of the KV says about a token.
+type State int
+
+const (
+	// Unknown accompanies an error: the read did not conclude either way.
+	Unknown State = iota
+	// Held means the key still carries the epoch the process was handed.
+	Held
+	// Superseded means the key carries another epoch, so the authority was replaced.
+	Superseded
+	// Missing means there is no key: it expired or was released.
+	Missing
+)
+
+// Policy says when the loop gives a token up. A superseded epoch is final under every policy.
+type Policy struct {
+	// Interval is the pause between two reads, counted from the end of the first one. After a stop of
+	// the whole machine the next read therefore still leaves the authority an interval to renew.
+	Interval time.Duration
+	// Lease is how long reads may keep failing before the token counts as lost.
+	Lease time.Duration
+	// Recheck asks for a second read in a row before a missing key, or a failed read past the lease,
+	// counts as a loss. It suits a token whose owner renews it under the same epoch even after it
+	// expired. Such an owner may be alive and well while one read says otherwise: when the whole
+	// machine stops for longer than the TTL, the key expires on wake-up before the owner renews it,
+	// and a read under way at the time runs into its timeout.
+	Recheck bool
+	// ReadTimeout bounds one read; zero leaves it to the client's own timeout.
+	ReadTimeout time.Duration
+}
+
+// Loop runs the self-fencing loop until stop is closed. It calls verify() every policy.Interval and
+// onLost, at most once, when the token is lost: at once when the epoch was superseded, and by the
+// policy when the key is missing or when the KV has been unreadable for longer than the lease.
+// onLost is expected to terminate the process; label prefixes the logs.
+func Loop(label string, verify func() (State, error), policy Policy, log *slog.Logger, stop <-chan struct{}, onLost func(reason string)) {
 	lastConfirmed := time.Now()
-	t := time.NewTicker(interval)
+	// What the reads since lastConfirmed said: any of them failed to confirm, and any found no key.
+	var doubted, missing bool
+	t := time.NewTimer(policy.Interval)
 	defer t.Stop()
 	for {
 		select {
 		case <-stop:
 			return
 		case <-t.C:
-			ok, err := verify()
-			switch {
-			case err != nil:
-				if time.Since(lastConfirmed) > lease {
-					onLost(fmt.Sprintf("unverifiable for over %s: %v", lease, err))
-					return
-				}
-				log.Warn(label+": verify failed, within lease", slog.Any("err", err))
-			case !ok:
-				onLost("epoch superseded or key gone")
-				return
-			default:
-				lastConfirmed = time.Now()
-			}
 		}
+		state, err := verifyWithin(policy.ReadTimeout, verify)
+		switch {
+		case err != nil:
+			if time.Since(lastConfirmed) > policy.Lease && (doubted || !policy.Recheck) {
+				onLost(fmt.Sprintf("unverifiable for over %s: %v", policy.Lease, err))
+				return
+			}
+			log.Warn(label+": verify failed, will retry", slog.Any("err", err))
+			doubted = true
+		case state == Superseded:
+			onLost("epoch superseded")
+			return
+		case state == Missing:
+			if missing || !policy.Recheck {
+				onLost("key gone")
+				return
+			}
+			log.Warn(label + ": key gone, checking once more")
+			doubted, missing = true, true
+		default:
+			lastConfirmed = time.Now()
+			doubted, missing = false, false
+		}
+		t.Reset(policy.Interval)
+	}
+}
+
+// verifyWithin calls verify and gives up on it after timeout (zero waits for as long as it takes). An
+// abandoned call ends in the background with the client's own timeout and its answer is dropped.
+func verifyWithin(timeout time.Duration, verify func() (State, error)) (State, error) {
+	if timeout <= 0 {
+		return verify()
+	}
+	type answer struct {
+		state State
+		err   error
+	}
+	answers := make(chan answer, 1)
+	go func() {
+		state, err := verify()
+		answers <- answer{state, err}
+	}()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case a := <-answers:
+		return a.state, a.err
+	case <-t.C:
+		return Unknown, fmt.Errorf("no answer within %s", timeout)
 	}
 }
 

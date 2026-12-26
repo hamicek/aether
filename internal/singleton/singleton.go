@@ -13,6 +13,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/hamicek/aether/internal/fencing"
 	"github.com/hamicek/aether/internal/identity"
 )
 
@@ -22,6 +23,13 @@ const (
 	// which triggers failover. The thrall derives its fencing lease window from the same value.
 	TTL = 3 * time.Second
 )
+
+// FencingPolicy is how a singleton watches its lock. Unlike the lord's lease it gives up on the first
+// missing key: the holder renews by CAS, so an expired lock never comes back under the same epoch, and
+// another holder may already have it.
+func FencingPolicy() fencing.Policy {
+	return fencing.Policy{Interval: TTL / 3, Lease: TTL}
+}
 
 // Manager opens the KV bucket of locks.
 type Manager struct {
@@ -106,22 +114,25 @@ func (l *Lock) Release() error {
 	return l.kv.Purge(l.key)
 }
 
-// Verify reports whether the lock key still carries the given fencing epoch. ok=false with
-// a nil error means the epoch was superseded or the key is gone (lock lost); a non-nil error
-// means the KV could not be read (the caller cannot conclude either way).
-func (m *Manager) Verify(key string, epoch uint64) (ok bool, err error) {
+// Verify reports what the lock key says about the given fencing epoch: held, superseded or missing
+// (the lock is lost in both cases). A non-nil error means the KV could not be read (the caller cannot
+// conclude either way).
+func (m *Manager) Verify(key string, epoch uint64) (fencing.State, error) {
 	entry, err := m.kv.Get(key)
 	if errors.Is(err, nats.ErrKeyNotFound) {
-		return false, nil // expired or released -> lock lost
+		return fencing.Missing, nil // expired or released
 	}
 	if err != nil {
-		return false, err
+		return fencing.Unknown, err
 	}
 	var r record
 	if err := json.Unmarshal(entry.Value(), &r); err != nil {
-		return false, err
+		return fencing.Unknown, err
 	}
-	return r.Epoch == epoch, nil
+	if r.Epoch != epoch {
+		return fencing.Superseded, nil
+	}
+	return fencing.Held, nil
 }
 
 func mustRecord(r record) []byte {

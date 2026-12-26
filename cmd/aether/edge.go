@@ -238,8 +238,8 @@ func startEdgeFencing(nc *nats.Conn, name string, logger *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("singleton fencing: open lock bucket: %w", err)
 		}
-		verify := func() (bool, error) { return mgr.Verify(cfg.Key, cfg.Epoch) }
-		go fencing.Loop("singleton fencing", verify, singleton.TTL/3, singleton.TTL, logger, stop,
+		verify := func() (fencing.State, error) { return mgr.Verify(cfg.Key, cfg.Epoch) }
+		go fencing.Loop("singleton fencing", verify, singleton.FencingPolicy(), logger, stop,
 			fencing.ExitOnLost("singleton fencing", name, logger))
 	}
 	if cfg, ok := fencing.ConfigFromEnv("AETHER_LORD_EPOCH", "AETHER_LORD_KEY"); ok {
@@ -247,8 +247,8 @@ func startEdgeFencing(nc *nats.Conn, name string, logger *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("lord-liveness fencing: open lease bucket: %w", err)
 		}
-		verify := func() (bool, error) { return mgr.Verify(cfg.Key, cfg.Epoch) }
-		go fencing.Loop("lord-liveness fencing", verify, lordlease.TTL/3, lordlease.TTL, logger, stop,
+		verify := func() (fencing.State, error) { return mgr.Verify(cfg.Key, cfg.Epoch) }
+		go fencing.Loop("lord-liveness fencing", verify, lordlease.FencingPolicy(), logger, stop,
 			fencing.ExitOnLost("lord-liveness fencing", name, logger))
 	}
 	return nil

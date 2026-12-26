@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hamicek/aether/internal/fencing"
 	"github.com/hamicek/aether/internal/lordlease"
 )
 
@@ -21,14 +22,14 @@ func TestLordLivenessLeaseEstablishedAndRenewed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open lease manager: %v", err)
 	}
-	if ok, err := leases.Verify("demo", l.lordEpoch); err != nil || !ok {
-		t.Fatalf("lease should verify right after Start: ok=%v err=%v", ok, err)
+	if state, err := leases.Verify("demo", l.lordEpoch); err != nil || state != fencing.Held {
+		t.Fatalf("lease should verify right after Start: state=%v err=%v", state, err)
 	}
 	// Past a couple of renew intervals it must still verify - i.e. the lease is being renewed,
 	// not just written once and left to expire.
 	time.Sleep(lordLeaseRenew*2 + 500*time.Millisecond)
-	if ok, err := leases.Verify("demo", l.lordEpoch); err != nil || !ok {
-		t.Fatalf("lease should still verify after renews: ok=%v err=%v", ok, err)
+	if state, err := leases.Verify("demo", l.lordEpoch); err != nil || state != fencing.Held {
+		t.Fatalf("lease should still verify after renews: state=%v err=%v", state, err)
 	}
 }
 
